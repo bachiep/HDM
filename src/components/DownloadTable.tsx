@@ -94,7 +94,13 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
   t,
 }) => {
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
+  const [showDetailsForId, setShowDetailsForId] = useState<string | null>(null);
   const selectedItem = items.find((i) => i.id === selectedId) ?? null;
+  const showStrip =
+    selectedItem !== null &&
+    (selectedItem.status === "downloading" ||
+      selectedItem.status === "verifying" ||
+      showDetailsForId === selectedItem.id);
 
   const statusText = (item: DownloadItem): string => {
     const pct = getItemProgressPercent(item);
@@ -216,8 +222,8 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
         </table>
       </div>
 
-      {/* Compact IDM Bottom Segment & Action Strip when a row is selected */}
-      {selectedItem && (
+      {/* Show IDM Segment & Action Strip only while actively downloading or when inspecting */}
+      {showStrip && selectedItem && (
         <div className="idm-detail-strip">
           <div className="idm-detail-top">
             <div className="idm-detail-meta">
@@ -395,6 +401,16 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
               <ShieldCheck size={14} /> {t("actionVerifyHash")}
             </button>
           )}
+
+          <button
+            type="button"
+            onClick={() => {
+              setShowDetailsForId((prev) => (prev === ctxMenu.item.id ? null : ctxMenu.item.id));
+              setCtxMenu(null);
+            }}
+          >
+            <FileText size={14} /> {t("actionInspect")}
+          </button>
 
           <button
             type="button"

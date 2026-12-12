@@ -89,7 +89,7 @@ export const App: React.FC = () => {
   const [turboJobs, setTurboJobs] = useState<TurboCopyJob[]>([]);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [categoryFilter, setCategoryFilter] = useState<DownloadCategory | null>(null);
-  const [searchQuery, setSearchQuery] = useState("");
+  const [searchQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
 
@@ -460,13 +460,8 @@ export const App: React.FC = () => {
     <div className="idm-app-shell">
       <Toolbar
         activeView={activeView}
-        onToggleTurboCopy={() =>
-          setActiveView((prev) => (prev === "turbocopy" ? "downloads" : "turbocopy"))
-        }
+        onSelectView={setActiveView}
         selectedItem={selectedItem}
-        searchQuery={searchQuery}
-        onSearchChange={setSearchQuery}
-        searchInputRef={searchInputRef}
         language={language}
         onLanguageChange={handleLanguageChange}
         theme={theme}
@@ -497,6 +492,7 @@ export const App: React.FC = () => {
           }
         }}
         onPauseAll={handlePauseAll}
+        onResumeAll={handleResumeAll}
         onDeleteSelected={() => {
           if (selectedItem) setDeleteTarget(selectedItem);
         }}

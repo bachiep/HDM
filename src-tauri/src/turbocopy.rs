@@ -12,8 +12,8 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
-const SMALL_FILE_THRESHOLD: u64 = 4 * 1024 * 1024; // 4 MiB buffered in RAM; larger files stream
-const RAM_BUFFER_SLOTS: usize = 128;
+const SMALL_FILE_THRESHOLD: u64 = 16 * 1024 * 1024; // 16 MiB buffered in RAM read-ahead; larger files stream
+const RAM_BUFFER_SLOTS: usize = 64;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -170,7 +170,7 @@ fn is_fat_like(fs_name: &str) -> bool {
     l == "fat32" || l == "fat" || l == "exfat"
 }
 
-const AIMD_MIN_WRITERS: usize = 2;
+const AIMD_MIN_WRITERS: usize = 1;
 const AIMD_MAX_WRITERS: usize = 12;
 
 /// AIMD (additive-increase / multiplicative-decrease) controller for writer concurrency.
@@ -1324,7 +1324,7 @@ mod tests {
         assert_eq!(aimd_next(6, 10e6, 10.2e6, 1e5, 1.1e5), 6);
         // Bounds 2..=12
         assert_eq!(aimd_next(12, 10e6, 20e6, 1e5, 1e5), 12);
-        assert_eq!(aimd_next(2, 10e6, 1e6, 1e5, 1e5), 2);
+        assert_eq!(aimd_next(1, 10e6, 1e6, 1e5, 1e5), 1);
         assert_eq!(aimd_next(100, 0.0, 1.0, 0.0, 0.0), 12);
     }
 

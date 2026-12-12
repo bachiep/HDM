@@ -59,6 +59,81 @@
   user-select: none;
 }
 
+/* ── Classic 1-Line IDM Menu Bar ───────────────────────────────────────── */
+.idm-chrome-top {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.idm-menubar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 26px;
+  padding: 0 6px;
+  background: var(--idm-bg);
+  border-bottom: 1px solid var(--idm-border-subtle);
+  font-size: 12px;
+}
+
+.idm-menu-wrap {
+  position: relative;
+}
+
+.idm-menu-trigger {
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--idm-text);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.idm-menu-trigger:hover,
+.idm-menu-trigger.open {
+  background: var(--idm-row-hover);
+  border-color: var(--idm-border);
+}
+
+.idm-dropdown {
+  position: absolute;
+  top: 24px;
+  left: 0;
+  z-index: 900;
+  min-width: 180px;
+  background: var(--idm-bg);
+  border: 1px solid var(--idm-border);
+  border-radius: 5px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.16);
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+}
+
+.idm-dropdown button {
+  width: 100%;
+  padding: 6px 10px;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--idm-text);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.idm-dropdown button:hover:not(:disabled) {
+  background: var(--idm-row-hover);
+}
+
+.idm-dropdown button:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+
 /* ── Top IDM Ribbon Toolbar ────────────────────────────────────────────── */
 .idm-toolbar {
   display: flex;

@@ -94,8 +94,8 @@ impl Default for SchedulerConfig {
     }
 }
 
-fn default_true() -> bool {
-    true
+fn default_false() -> bool {
+    false
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -113,7 +113,7 @@ pub struct AppSettings {
     pub ws_token: String,
     #[serde(default)]
     pub scheduler: SchedulerConfig,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_false")]
     pub minimize_to_tray: bool,
 }
 
@@ -130,14 +130,14 @@ impl Default for AppSettings {
             max_concurrent_downloads: 3,
             default_connections: 8,
             speed_limit_kbps: 0,
-            language: "en".to_string(),
-            theme: "dark".to_string(),
+            language: "vi".to_string(),
+            theme: "light".to_string(),
             auto_categorize: true,
             clipboard_watch: true,
             ws_port: 45890,
             ws_token: generate_ws_token(),
             scheduler: SchedulerConfig::default(),
-            minimize_to_tray: true,
+            minimize_to_tray: false,
         }
     }
 }

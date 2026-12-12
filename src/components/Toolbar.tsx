@@ -1,18 +1,12 @@
-import React from "react";
+import React, { useState } from "react";
 import {
-  Film,
   Globe,
-  ListPlus,
-  Moon,
   Pause,
   Play,
   Plus,
-  Search,
   Settings,
   Square,
-  Sun,
   Trash2,
-  Zap,
 } from "lucide-react";
 import type { ActiveView, DownloadItem, Language, ThemeMode } from "../types";
 import type { TranslationKey } from "../i18n";
@@ -20,11 +14,8 @@ import { LANGUAGES } from "../i18n";
 
 interface ToolbarProps {
   activeView: ActiveView;
-  onToggleTurboCopy: () => void;
+  onSelectView: (view: ActiveView) => void;
   selectedItem: DownloadItem | null;
-  searchQuery: string;
-  onSearchChange: (q: string) => void;
-  searchInputRef: React.RefObject<HTMLInputElement>;
   language: Language;
   onLanguageChange: (lang: Language) => void;
   theme: ThemeMode;
@@ -37,19 +28,19 @@ interface ToolbarProps {
   onResumeSelected: () => void;
   onPauseSelected: () => void;
   onPauseAll: () => void;
+  onResumeAll: () => void;
   onDeleteSelected: () => void;
   hasActiveDownloads: boolean;
   hasPausedDownloads: boolean;
   t: (key: TranslationKey) => string;
 }
 
+type OpenMenu = "tasks" | "downloads" | "tools" | "view" | null;
+
 export const Toolbar: React.FC<ToolbarProps> = ({
   activeView,
-  onToggleTurboCopy,
+  onSelectView,
   selectedItem,
-  searchQuery,
-  onSearchChange,
-  searchInputRef,
   language,
   onLanguageChange,
   theme,
@@ -62,11 +53,14 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   onResumeSelected,
   onPauseSelected,
   onPauseAll,
+  onResumeAll,
   onDeleteSelected,
   hasActiveDownloads,
   hasPausedDownloads,
   t,
 }) => {
+  const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
+
   const canResume =
     (selectedItem !== null &&
       selectedItem.status !== "downloading" &&
@@ -74,122 +68,210 @@ export const Toolbar: React.FC<ToolbarProps> = ({
     hasPausedDownloads;
   const canPause = selectedItem !== null && selectedItem.status === "downloading";
 
+  const runAndClose = (fn: () => void) => {
+    setOpenMenu(null);
+    fn();
+  };
+
   return (
-    <header className="idm-toolbar" role="toolbar" aria-label="HDM Toolbar">
-      <div className="idm-toolbar-actions">
-        <button type="button" className="idm-tool-btn" onClick={onOpenAdd}>
-          <Plus size={18} className="ico-add" />
-          <span>{t("addUrl")}</span>
-        </button>
-
-        <button
-          type="button"
-          className="idm-tool-btn"
-          disabled={!canResume}
-          onClick={onResumeSelected}
-        >
-          <Play size={18} className="ico-resume" />
-          <span>{t("actionResume")}</span>
-        </button>
-
-        <button
-          type="button"
-          className="idm-tool-btn"
-          disabled={!canPause}
-          onClick={onPauseSelected}
-        >
-          <Pause size={18} className="ico-stop" />
-          <span>{t("actionPause")}</span>
-        </button>
-
-        <button
-          type="button"
-          className="idm-tool-btn"
-          disabled={!hasActiveDownloads}
-          onClick={onPauseAll}
-        >
-          <Square size={17} className="ico-stopall" />
-          <span>{t("pauseAll")}</span>
-        </button>
-
-        <button
-          type="button"
-          className="idm-tool-btn"
-          disabled={!selectedItem}
-          onClick={onDeleteSelected}
-        >
-          <Trash2 size={18} className="ico-delete" />
-          <span>{t("actionDelete")}</span>
-        </button>
-
-        <div className="idm-toolbar-sep" />
-
-        <button type="button" className="idm-tool-btn" onClick={onOpenMedia}>
-          <Film size={18} className="ico-accent" />
-          <span>{t("mediaYtdlp")}</span>
-        </button>
-
-        <button type="button" className="idm-tool-btn" onClick={onOpenBatch}>
-          <ListPlus size={18} className="ico-accent" />
-          <span>{t("batchImport")}</span>
-        </button>
-
-        <button type="button" className="idm-tool-btn" onClick={onOpenSiteGrabber}>
-          <Globe size={18} className="ico-accent" />
-          <span>{t("siteGrabber")}</span>
-        </button>
-
-        <button
-          type="button"
-          className={`idm-tool-btn ${activeView === "turbocopy" ? "active" : ""}`}
-          onClick={onToggleTurboCopy}
-        >
-          <Zap size={18} className="ico-accent" />
-          <span>{t("navTurboCopy")}</span>
-        </button>
-
-        <div className="idm-toolbar-sep" />
-
-        <button type="button" className="idm-tool-btn" onClick={onOpenSettings}>
-          <Settings size={18} />
-          <span>{t("settings")}</span>
-        </button>
-      </div>
-
-      <div className="idm-toolbar-right">
-        <div className="idm-search-box">
-          <Search size={13} />
-          <input
-            ref={searchInputRef}
-            type="text"
-            value={searchQuery}
-            onChange={(e) => onSearchChange(e.target.value)}
-            placeholder={t("searchPlaceholder")}
-          />
+    <div
+      className="idm-chrome-top"
+      onMouseLeave={() => {
+        if (openMenu) setOpenMenu(null);
+      }}
+    >
+      {/* Classic 1-line IDM Menu Bar */}
+      <nav className="idm-menubar" aria-label="Main Menu">
+        <div className="idm-menu-wrap">
+          <button
+            type="button"
+            className={`idm-menu-trigger ${openMenu === "tasks" ? "open" : ""}`}
+            onClick={() => setOpenMenu(openMenu === "tasks" ? null : "tasks")}
+          >
+            Tasks
+          </button>
+          {openMenu === "tasks" && (
+            <div className="idm-dropdown">
+              <button type="button" onClick={() => runAndClose(onOpenAdd)}>
+                {t("addUrl")}…
+              </button>
+              <button type="button" onClick={() => runAndClose(onOpenBatch)}>
+                {t("batchImport")}…
+              </button>
+              <button type="button" onClick={() => runAndClose(onOpenMedia)}>
+                {t("mediaYtdlp")}…
+              </button>
+              <div className="idm-ctx-sep" />
+              <button type="button" onClick={() => runAndClose(onOpenSiteGrabber)}>
+                {t("siteGrabber")}…
+              </button>
+            </div>
+          )}
         </div>
 
-        <select
-          className="idm-select-compact"
-          value={language}
-          onChange={(e) => onLanguageChange(e.target.value as Language)}
-          aria-label={t("languageLabel")}
-        >
-          {LANGUAGES.map((l) => (
-            <option key={l.code} value={l.code}>
-              {l.code.toUpperCase()}
-            </option>
-          ))}
-        </select>
+        <div className="idm-menu-wrap">
+          <button
+            type="button"
+            className={`idm-menu-trigger ${openMenu === "downloads" ? "open" : ""}`}
+            onClick={() => setOpenMenu(openMenu === "downloads" ? null : "downloads")}
+          >
+            {t("navDownloads")}
+          </button>
+          {openMenu === "downloads" && (
+            <div className="idm-dropdown">
+              <button
+                type="button"
+                disabled={!canResume}
+                onClick={() => runAndClose(onResumeSelected)}
+              >
+                {t("actionResume")}
+              </button>
+              <button
+                type="button"
+                disabled={!canPause}
+                onClick={() => runAndClose(onPauseSelected)}
+              >
+                {t("actionPause")}
+              </button>
+              <div className="idm-ctx-sep" />
+              <button
+                type="button"
+                disabled={!hasPausedDownloads}
+                onClick={() => runAndClose(onResumeAll)}
+              >
+                {t("resumeAll")}
+              </button>
+              <button
+                type="button"
+                disabled={!hasActiveDownloads}
+                onClick={() => runAndClose(onPauseAll)}
+              >
+                {t("pauseAll")}
+              </button>
+              <div className="idm-ctx-sep" />
+              <button type="button" onClick={() => runAndClose(onOpenSettings)}>
+                {t("settings")}…
+              </button>
+            </div>
+          )}
+        </div>
 
-        <button
-          type="button"
-          className="idm-icon-btn"
-          onClick={onToggleTheme}
-          title={theme === "dark" ? t("themeLight") : t("themeDark")}
-        >
-          {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
-        </button>
-      </div>
-    </header>
+        <div className="idm-menu-wrap">
+          <button
+            type="button"
+            className={`idm-menu-trigger ${openMenu === "tools" ? "open" : ""}`}
+            onClick={() => setOpenMenu(openMenu === "tools" ? null : "tools")}
+          >
+            {t("navTools")}
+          </button>
+          {openMenu === "tools" && (
+            <div className="idm-dropdown">
+              <button
+                type="button"
+                onClick={() =>
+                  runAndClose(() =>
+                    onSelectView(activeView === "turbocopy" ? "downloads" : "turbocopy")
+                  )
+                }
+              >
+                {t("navTurboCopy")} {activeView === "turbocopy" ? "✓" : ""}
+              </button>
+              <button type="button" onClick={() => runAndClose(onOpenSiteGrabber)}>
+                {t("siteGrabber")}
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div className="idm-menu-wrap">
+          <button
+            type="button"
+            className={`idm-menu-trigger ${openMenu === "view" ? "open" : ""}`}
+            onClick={() => setOpenMenu(openMenu === "view" ? null : "view")}
+          >
+            View
+          </button>
+          {openMenu === "view" && (
+            <div className="idm-dropdown">
+              <button type="button" onClick={() => runAndClose(onToggleTheme)}>
+                {theme === "dark" ? t("themeLight") : t("themeDark")}
+              </button>
+              <div className="idm-ctx-sep" />
+              {LANGUAGES.map((l) => (
+                <button
+                  key={l.code}
+                  type="button"
+                  onClick={() => runAndClose(() => onLanguageChange(l.code))}
+                >
+                  {l.native} {language === l.code ? "✓" : ""}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      </nav>
+
+      {/* Clean 7-Button Core IDM Toolbar */}
+      <header className="idm-toolbar" role="toolbar" aria-label="HDM Toolbar">
+        <div className="idm-toolbar-actions">
+          <button type="button" className="idm-tool-btn" onClick={onOpenAdd}>
+            <Plus size={19} className="ico-add" />
+            <span>{t("addUrl")}</span>
+          </button>
+
+          <button
+            type="button"
+            className="idm-tool-btn"
+            disabled={!canResume}
+            onClick={onResumeSelected}
+          >
+            <Play size={19} className="ico-resume" />
+            <span>{t("actionResume")}</span>
+          </button>
+
+          <button
+            type="button"
+            className="idm-tool-btn"
+            disabled={!canPause}
+            onClick={onPauseSelected}
+          >
+            <Pause size={19} className="ico-stop" />
+            <span>{t("actionPause")}</span>
+          </button>
+
+          <button
+            type="button"
+            className="idm-tool-btn"
+            disabled={!hasActiveDownloads}
+            onClick={onPauseAll}
+          >
+            <Square size={18} className="ico-stopall" />
+            <span>{t("pauseAll")}</span>
+          </button>
+
+          <button
+            type="button"
+            className="idm-tool-btn"
+            disabled={!selectedItem}
+            onClick={onDeleteSelected}
+          >
+            <Trash2 size={19} className="ico-delete" />
+            <span>{t("actionDelete")}</span>
+          </button>
+
+          <div className="idm-toolbar-sep" />
+
+          <button type="button" className="idm-tool-btn" onClick={onOpenSettings}>
+            <Settings size={19} />
+            <span>{t("settings")}</span>
+          </button>
+
+          <button type="button" className="idm-tool-btn" onClick={onOpenSiteGrabber}>
+            <Globe size={19} className="ico-accent" />
+            <span>{t("siteGrabber")}</span>
+          </button>
+        </div>
+      </header>
+    </div>
   );
 };
