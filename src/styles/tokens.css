@@ -1,0 +1,208 @@
+/* ==========================================================================
+   HDM — Apple HIG & Liquid Glass Design Tokens
+   Two-Layer Architecture:
+     1. Content Layer: Opaque / Tonal surfaces (cards, lists, inspector, forms)
+     2. Functional Layer: Translucent Liquid Glass (toolbar, floating chrome, toasts)
+   Concentric Corner Geometry: R_inner = max(R_outer - P, R_min)
+   ========================================================================== */
+
+:root {
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display",
+    "Segoe UI", "Inter", system-ui, -apple-system, sans-serif;
+  --font-mono: "SF Mono", "Cascadia Code", "JetBrains Mono", ui-monospace, Consolas, monospace;
+
+  /* Concentric Radii System */
+  --r-toolbar: 20px;
+  --pad-toolbar: 8px;
+  --r-toolbar-inner: calc(var(--r-toolbar) - var(--pad-toolbar)); /* 12px */
+
+  --r-modal: 24px;
+  --pad-modal: 12px;
+  --r-modal-inner: calc(var(--r-modal) - var(--pad-modal)); /* 12px */
+
+  --r-card: 16px;
+  --pad-card: 8px;
+  --r-card-inner: calc(var(--r-card) - var(--pad-card)); /* 8px */
+
+  --r-pill: 9999px;
+
+  /* Motion */
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast: 140ms;
+  --dur-med: 220ms;
+}
+
+/* ---------- DARK THEME (Obsidian / Sequoia Slate) ---------- */
+html[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Content Layer — Opaque / Tonal (NEVER blurred) */
+  --bg-canvas: #0d1016;
+  --bg-canvas-accent: radial-gradient(
+      900px 520px at 14% -8%,
+      rgba(10, 132, 255, 0.09),
+      transparent 65%
+    ),
+    radial-gradient(
+      760px 460px at 88% 4%,
+      rgba(52, 199, 89, 0.05),
+      transparent 62%
+    );
+  --surface-sidebar: #12161f;
+  --surface-card: #161b24;
+  --surface-card-hover: #1b222e;
+  --surface-card-selected: #1c2535;
+  --surface-elevated: #1c222e;
+  --surface-inset: #10141c;
+  --surface-input: #10141d;
+
+  /* Functional Layer — Regular Liquid Glass */
+  --glass-bg: rgba(24, 29, 39, 0.82);
+  --glass-bg-strong: rgba(24, 29, 39, 0.90);
+  --glass-specular-top: rgba(255, 255, 255, 0.22);
+  --glass-specular-bottom: rgba(255, 255, 255, 0.06);
+  --glass-sheen-top: rgba(255, 255, 255, 0.045);
+  --glass-shadow: 0 10px 28px -8px rgba(0, 0, 0, 0.45),
+    0 2px 6px rgba(0, 0, 0, 0.25);
+
+  /* Text & Foreground (WCAG AA >= 4.5:1) */
+  --text-primary: #f2f5fa;
+  --text-secondary: #9aa5b8;
+  --text-tertiary: #6d788c;
+  --text-on-accent: #ffffff;
+
+  /* Hairlines & Borders */
+  --border-subtle: rgba(255, 255, 255, 0.08);
+  --border-default: rgba(255, 255, 255, 0.12);
+  --border-strong: rgba(255, 255, 255, 0.20);
+
+  /* Interactive neutral controls */
+  --control-bg: rgba(255, 255, 255, 0.06);
+  --control-bg-hover: rgba(255, 255, 255, 0.11);
+  --control-bg-active: rgba(255, 255, 255, 0.16);
+
+  /* Semantic Apple HIG Accents */
+  --accent: #0a84ff;
+  --accent-hover: #2994ff;
+  --accent-soft: rgba(10, 132, 255, 0.16);
+  --accent-border: rgba(10, 132, 255, 0.36);
+
+  --green: #30d158;
+  --green-soft: rgba(48, 209, 88, 0.15);
+  --amber: #ff9f0a;
+  --amber-soft: rgba(255, 159, 10, 0.16);
+  --red: #ff453a;
+  --red-soft: rgba(255, 69, 58, 0.16);
+  --purple: #bf5af2;
+  --purple-soft: rgba(191, 90, 242, 0.16);
+  --cyan: #64d2ff;
+  --cyan-soft: rgba(100, 210, 255, 0.16);
+
+  /* Chunk segment colors */
+  --chunk-track: rgba(255, 255, 255, 0.07);
+  --chunk-active: #0a84ff;
+  --chunk-done: #30d158;
+  --chunk-paused: #ff9f0a;
+  --chunk-error: #ff453a;
+}
+
+/* ---------- LIGHT THEME (Porcelain / Sequoia Light) ---------- */
+html[data-theme="light"] {
+  color-scheme: light;
+
+  /* Content Layer — Opaque / Tonal */
+  --bg-canvas: #f2f4f8;
+  --bg-canvas-accent: radial-gradient(
+      900px 520px at 14% -8%,
+      rgba(0, 122, 255, 0.08),
+      transparent 65%
+    ),
+    radial-gradient(
+      760px 460px at 88% 4%,
+      rgba(52, 199, 89, 0.06),
+      transparent 62%
+    );
+  --surface-sidebar: #e9edf4;
+  --surface-card: #ffffff;
+  --surface-card-hover: #fafbfe;
+  --surface-card-selected: #eef5ff;
+  --surface-elevated: #ffffff;
+  --surface-inset: #eef1f6;
+  --surface-input: #f7f8fb;
+
+  /* Functional Layer — Regular Liquid Glass */
+  --glass-bg: rgba(252, 253, 255, 0.84);
+  --glass-bg-strong: rgba(252, 253, 255, 0.92);
+  --glass-specular-top: rgba(255, 255, 255, 0.88);
+  --glass-specular-bottom: rgba(15, 23, 42, 0.12);
+  --glass-sheen-top: rgba(255, 255, 255, 0.45);
+  --glass-shadow: 0 8px 24px -6px rgba(15, 23, 42, 0.10),
+    0 1px 3px rgba(15, 23, 42, 0.06);
+
+  /* Text & Foreground (WCAG AA >= 4.5:1) */
+  --text-primary: #111827;
+  --text-secondary: #4b5563;
+  --text-tertiary: #6b7280;
+  --text-on-accent: #ffffff;
+
+  /* Hairlines & Borders */
+  --border-subtle: rgba(15, 23, 42, 0.07);
+  --border-default: rgba(15, 23, 42, 0.11);
+  --border-strong: rgba(15, 23, 42, 0.20);
+
+  /* Interactive neutral controls */
+  --control-bg: rgba(15, 23, 42, 0.05);
+  --control-bg-hover: rgba(15, 23, 42, 0.09);
+  --control-bg-active: rgba(15, 23, 42, 0.14);
+
+  /* Semantic Apple HIG Accents */
+  --accent: #007aff;
+  --accent-hover: #0066d6;
+  --accent-soft: rgba(0, 122, 255, 0.12);
+  --accent-border: rgba(0, 122, 255, 0.30);
+
+  --green: #1f9d45;
+  --green-soft: rgba(31, 157, 69, 0.12);
+  --amber: #c97300;
+  --amber-soft: rgba(201, 115, 0, 0.13);
+  --red: #d92d20;
+  --red-soft: rgba(217, 45, 32, 0.12);
+  --purple: #8b3dff;
+  --purple-soft: rgba(139, 61, 255, 0.12);
+  --cyan: #0284c7;
+  --cyan-soft: rgba(2, 132, 199, 0.12);
+
+  /* Chunk segment colors */
+  --chunk-track: rgba(15, 23, 42, 0.08);
+  --chunk-active: #007aff;
+  --chunk-done: #22a749;
+  --chunk-paused: #d98200;
+  --chunk-error: #d92d20;
+}
+
+/* ---------- Liquid Glass Functional Utility ---------- */
+.liquid-glass {
+  background: linear-gradient(180deg, var(--glass-sheen-top) 0%, transparent 45%),
+    var(--glass-bg);
+  -webkit-backdrop-filter: blur(24px) saturate(140%);
+  backdrop-filter: blur(24px) saturate(140%);
+  border: 1px solid var(--glass-specular-bottom);
+  box-shadow: inset 0 1px 0 0 var(--glass-specular-top), var(--glass-shadow);
+  color: var(--text-primary);
+}
+
+/* ---------- Accessibility Overrides ---------- */
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  .liquid-glass {
+    background: var(--surface-elevated);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    border-color: var(--border-strong);
+  }
+}
+
+/* ---------- Mandatory Tabular Numerals ---------- */
+.tnum {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}

@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <defs>
+    <!-- Deep ocean blue to vibrant cyan squircle gradient -->
+    <linearGradient id="bg-grad" x1="56" y1="40" x2="456" y2="472" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#071B36"/>
+      <stop offset="42%" stop-color="#0B438C"/>
+      <stop offset="82%" stop-color="#0284C7"/>
+      <stop offset="100%" stop-color="#06D6F4"/>
+    </linearGradient>
+
+    <!-- Subtle radial glow behind the arrow -->
+    <radialGradient id="core-glow" cx="50%" cy="46%" r="48%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.34"/>
+      <stop offset="65%" stop-color="#0284C7" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#071B36" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Top-lit Liquid Glass specular sheen -->
+    <linearGradient id="top-sheen" x1="256" y1="24" x2="256" y2="230" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.26"/>
+      <stop offset="45%" stop-color="#BAE6FD" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Specular hairline border -->
+    <linearGradient id="border-grad" x1="256" y1="24" x2="256" y2="488" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E0F2FE" stop-opacity="0.65"/>
+      <stop offset="50%" stop-color="#38BDF8" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#0EA5E9" stop-opacity="0.45"/>
+    </linearGradient>
+
+    <!-- Hyper-arrow crisp white to ice-cyan gradient -->
+    <linearGradient id="arrow-grad" x1="256" y1="108" x2="256" y2="396" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="72%" stop-color="#E0F7FF"/>
+      <stop offset="100%" stop-color="#7DD3FC"/>
+    </linearGradient>
+
+    <!-- Speed lines gradient -->
+    <linearGradient id="speed-grad" x1="256" y1="96" x2="256" y2="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#67E8F9" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.2"/>
+    </linearGradient>
+
+    <!-- Base tray bar gradient -->
+    <linearGradient id="tray-grad" x1="128" y1="404" x2="384" y2="404" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.35"/>
+      <stop offset="50%" stop-color="#E0F2FE" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.35"/>
+    </linearGradient>
+
+    <filter id="arrow-shadow" x="-15%" y="-15%" width="130%" height="135%">
+      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#03152B" flood-opacity="0.42"/>
+    </filter>
+  </defs>
+
+  <!-- Main Squircle Base -->
+  <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#bg-grad)"/>
+  <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#core-glow)"/>
+  <rect x="32" y="32" width="448" height="220" rx="100" fill="url(#top-sheen)"/>
+  <rect x="26" y="26" width="460" height="460" rx="106" stroke="url(#border-grad)" stroke-width="4"/>
+
+  <!-- Dynamic Speed Lines (multi-connection visual motif) -->
+  <g stroke="url(#speed-grad)" stroke-linecap="round">
+    <line x1="168" y1="112" x2="168" y2="196" stroke-width="14"/>
+    <line x1="344" y1="112" x2="344" y2="196" stroke-width="14"/>
+    <line x1="124" y1="154" x2="124" y2="226" stroke-width="10" stroke-opacity="0.65"/>
+    <line x1="388" y1="154" x2="388" y2="226" stroke-width="10" stroke-opacity="0.65"/>
+  </g>
+
+  <!-- Stylized Downward Hyper-Arrow -->
+  <g filter="url(#arrow-shadow)">
+    <!-- Upper segmented speed chevron -->
+    <path d="M220 112 H292 V154 L256 178 L220 154 Z" fill="#A5F3FC" fill-opacity="0.92"/>
+    <!-- Main hyper-arrow body + sharp chevron head -->
+    <path d="M220 182 H292 V252 H346 C355 252 360 263 353 270 L264 368 C259.6 373 252.4 373 248 368 L159 270 C152 263 157 252 166 252 H220 V182 Z" fill="url(#arrow-grad)"/>
+  </g>
+
+  <!-- Crisp Base Dock / Throughput Bar -->
+  <rect x="136" y="396" width="240" height="18" rx="9" fill="url(#tray-grad)"/>
+</svg>

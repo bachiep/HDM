@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" fill="none">
+  <defs>
+    <linearGradient id="banner-bg" x1="0" y1="0" x2="1200" y2="320" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#051326"/>
+      <stop offset="48%" stop-color="#0A274D"/>
+      <stop offset="100%" stop-color="#083B66"/>
+    </linearGradient>
+
+    <radialGradient id="banner-glow-1" cx="18%" cy="50%" r="42%">
+      <stop offset="0%" stop-color="#06D6F4" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#06D6F4" stop-opacity="0"/>
+    </radialGradient>
+
+    <radialGradient id="banner-glow-2" cx="86%" cy="30%" r="45%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="icon-bg" x1="72" y1="68" x2="252" y2="252" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#071B36"/>
+      <stop offset="45%" stop-color="#0B438C"/>
+      <stop offset="85%" stop-color="#0284C7"/>
+      <stop offset="100%" stop-color="#06D6F4"/>
+    </linearGradient>
+
+    <linearGradient id="icon-arrow" x1="162" y1="100" x2="162" y2="220" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#7DD3FC"/>
+    </linearGradient>
+
+    <linearGradient id="glass-pill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.05"/>
+    </linearGradient>
+
+    <linearGradient id="accent-line" x1="300" y1="0" x2="1120" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#06D6F4" stop-opacity="0.9"/>
+      <stop offset="60%" stop-color="#38BDF8" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </linearGradient>
+
+    <pattern id="subtle-grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#BAE6FD" stroke-opacity="0.045" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <!-- Banner Container -->
+  <rect width="1200" height="320" rx="24" fill="url(#banner-bg)"/>
+  <rect width="1200" height="320" rx="24" fill="url(#subtle-grid)"/>
+  <rect width="1200" height="320" rx="24" fill="url(#banner-glow-1)"/>
+  <rect width="1200" height="320" rx="24" fill="url(#banner-glow-2)"/>
+  <rect x="1.5" y="1.5" width="1197" height="317" rx="22.5" stroke="#BAE6FD" stroke-opacity="0.18" stroke-width="1.5"/>
+
+  <!-- Left HDM Squircle Mark -->
+  <g transform="translate(72, 68)">
+    <rect width="184" height="184" rx="44" fill="url(#icon-bg)"/>
+    <rect x="2" y="2" width="180" height="180" rx="42" stroke="#E0F2FE" stroke-opacity="0.45" stroke-width="2"/>
+    <!-- Speed lines -->
+    <line x1="56" y1="36" x2="56" y2="70" stroke="#67E8F9" stroke-width="6" stroke-linecap="round"/>
+    <line x1="128" y1="36" x2="128" y2="70" stroke="#67E8F9" stroke-width="6" stroke-linecap="round"/>
+    <line x1="38" y1="54" x2="38" y2="82" stroke="#67E8F9" stroke-opacity="0.6" stroke-width="4.5" stroke-linecap="round"/>
+    <line x1="146" y1="54" x2="146" y2="82" stroke="#67E8F9" stroke-opacity="0.6" stroke-width="4.5" stroke-linecap="round"/>
+    <!-- Upper chevron -->
+    <path d="M78 36 H106 V53 L92 62 L78 53 Z" fill="#A5F3FC"/>
+    <!-- Hyper-arrow -->
+    <path d="M78 64 H106 V92 H127 C131 92 133 96.5 130 99.5 L95.5 137 C93.6 139 90.4 139 88.5 137 L54 99.5 C51 96.5 53 92 57 92 H78 V64 Z" fill="url(#icon-arrow)"/>
+    <!-- Base dock -->
+    <rect x="46" y="146" width="92" height="8" rx="4" fill="#E0F2FE" fill-opacity="0.9"/>
+  </g>
+
+  <!-- Title & Tagline -->
+  <g transform="translate(300, 82)">
+    <text x="0" y="54" fill="#F8FAFC" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Inter, sans-serif" font-size="60" font-weight="800" letter-spacing="-1.2">HDM</text>
+    <text x="158" y="52" fill="#38BDF8" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Inter, sans-serif" font-size="30" font-weight="600" letter-spacing="-0.3">Hyper Download Manager</text>
+    <text x="0" y="96" fill="#CBD5E1" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Inter, sans-serif" font-size="20" font-weight="400">
+      Multi-connection Rust + Tauri v2 download engine with Liquid Glass UI &amp; MV3 Browser Bridge
+    </text>
+
+    <!-- Accent hairline -->
+    <rect x="0" y="118" width="760" height="2" rx="1" fill="url(#accent-line)"/>
+
+    <!-- Feature Pills -->
+    <g transform="translate(0, 140)" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Inter, sans-serif" font-size="13.5" font-weight="600">
+      <rect x="0" y="0" width="176" height="34" rx="17" fill="url(#glass-pill)" stroke="#7DD3FC" stroke-opacity="0.32"/>
+      <text x="88" y="22" text-anchor="middle" fill="#E0F2FE">Multi-Chunk HTTP/2</text>
+
+      <rect x="190" y="0" width="166" height="34" rx="17" fill="url(#glass-pill)" stroke="#7DD3FC" stroke-opacity="0.32"/>
+      <text x="273" y="22" text-anchor="middle" fill="#E0F2FE">yt-dlp HLS / DASH</text>
+
+      <rect x="370" y="0" width="176" height="34" rx="17" fill="url(#glass-pill)" stroke="#7DD3FC" stroke-opacity="0.32"/>
+      <text x="458" y="22" text-anchor="middle" fill="#E0F2FE">SHA-256 &amp; MD5 Verify</text>
+
+      <rect x="560" y="0" width="174" height="34" rx="17" fill="url(#glass-pill)" stroke="#7DD3FC" stroke-opacity="0.32"/>
+      <text x="647" y="22" text-anchor="middle" fill="#E0F2FE">Chrome / Edge MV3</text>
+    </g>
+  </g>
+</svg>

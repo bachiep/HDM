@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>HDM — Hyper Download Manager</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <!-- Top Liquid Glass Header -->
+      <header class="glass-header">
+        <div class="brand-row">
+          <img src="icons/icon32.png" alt="HDM" class="brand-icon" width="28" height="28" />
+          <div class="brand-text">
+            <span class="brand-title">HDM</span>
+            <span class="brand-subtitle" data-i18n="subtitle">Hyper Download Manager</span>
+          </div>
+        </div>
+        <div class="header-actions">
+          <div class="lang-switch" role="group" aria-label="Language">
+            <button type="button" id="langEnBtn" class="lang-btn active" data-lang="en">EN</button>
+            <button type="button" id="langViBtn" class="lang-btn" data-lang="vi">VI</button>
+          </div>
+        </div>
+      </header>
+
+      <!-- Connection Status Pill -->
+      <section class="glass-card status-card">
+        <div class="status-left">
+          <span id="statusDot" class="status-dot disconnected" aria-hidden="true"></span>
+          <div class="status-meta">
+            <span id="statusLabel" class="status-label">Disconnected</span>
+            <span id="statusDetail" class="status-detail tnum">ws://127.0.0.1:45890</span>
+          </div>
+        </div>
+        <button type="button" id="reconnectBtn" class="pill-btn subtle" data-i18n="reconnect">
+          Reconnect
+        </button>
+      </section>
+
+      <!-- Auto-Intercept Toggle Card -->
+      <section class="glass-card toggle-card">
+        <div class="toggle-row">
+          <div class="toggle-info">
+            <span class="section-title" data-i18n="autoInterceptTitle">Auto-Intercept Downloads</span>
+            <span class="section-hint" data-i18n="autoInterceptHint">
+              Forward matching browser downloads to HDM
+            </span>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="autoInterceptToggle" />
+            <span class="slider"></span>
+          </label>
+        </div>
+        <div class="ext-row">
+          <label for="extensionsInput" class="field-label" data-i18n="extensionsLabel">
+            File Extensions
+          </label>
+          <input
+            type="text"
+            id="extensionsInput"
+            class="glass-input mono"
+            spellcheck="false"
+            placeholder=".zip,.rar,.exe,.mp4,.pdf"
+          />
+        </div>
+      </section>
+
+      <!-- WebSocket Bridge Config Card -->
+      <section class="glass-card config-card">
+        <div class="card-header-row">
+          <span class="section-title" data-i18n="bridgeConfigTitle">Desktop Bridge</span>
+          <span class="badge-chip">127.0.0.1</span>
+        </div>
+        <div class="config-grid">
+          <div class="field-group port-group">
+            <label for="wsPortInput" class="field-label" data-i18n="wsPortLabel">Port</label>
+            <input
+              type="number"
+              id="wsPortInput"
+              class="glass-input tnum"
+              min="1024"
+              max="65535"
+              value="45890"
+            />
+          </div>
+          <div class="field-group token-group">
+            <label for="wsTokenInput" class="field-label" data-i18n="wsTokenLabel">Auth Token</label>
+            <div class="token-input-wrap">
+              <input
+                type="password"
+                id="wsTokenInput"
+                class="glass-input mono"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="Paste token from HDM"
+              />
+              <button type="button" id="toggleTokenBtn" class="icon-btn" title="Show/Hide">
+                👁
+              </button>
+            </div>
+          </div>
+        </div>
+        <div class="config-actions">
+          <span id="saveFeedback" class="feedback-text" aria-live="polite"></span>
+          <button type="button" id="saveConfigBtn" class="pill-btn primary" data-i18n="saveAndConnect">
+            Save &amp; Connect
+          </button>
+        </div>
+      </section>
+
+      <!-- Detected Media Streams Card -->
+      <section class="glass-card media-card">
+        <div class="card-header-row">
+          <div class="media-title-wrap">
+            <span class="section-title" data-i18n="mediaSnifferTitle">Detected Media</span>
+            <span id="mediaCountBadge" class="count-badge tnum">0</span>
+          </div>
+          <div class="media-header-btns">
+            <button type="button" id="sendPageMediaBtn" class="pill-btn accent-sm" data-i18n="sendPageYtdlp">
+              Page (yt-dlp)
+            </button>
+            <button type="button" id="clearMediaBtn" class="pill-btn ghost-sm" data-i18n="clear">
+              Clear
+            </button>
+          </div>
+        </div>
+
+        <div id="mediaList" class="media-list"></div>
+        <div id="mediaEmpty" class="media-empty" data-i18n="noMediaDetected">
+          No HLS/DASH or video/audio streams detected on this tab yet.
+        </div>
+      </section>
+    </div>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

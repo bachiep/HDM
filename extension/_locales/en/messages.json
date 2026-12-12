@@ -1,0 +1,47 @@
+{
+  "extName": {
+    "message": "HDM — Hyper Download Manager",
+    "description": "Extension display name"
+  },
+  "extDescription": {
+    "message": "Intercept browser downloads and sniff HLS/DASH media streams directly into HDM Desktop via secure localhost WebSocket bridge.",
+    "description": "Extension description"
+  },
+  "contextDownloadWithHdm": {
+    "message": "Download with HDM",
+    "description": "Context menu title"
+  },
+  "contextDownloadMediaWithHdm": {
+    "message": "Download Media with HDM (yt-dlp)",
+    "description": "Context menu title for media"
+  },
+  "notifSentTitle": {
+    "message": "Sent to HDM",
+    "description": "Notification title when a download is forwarded"
+  },
+  "notifSentBody": {
+    "message": "Queued in Hyper Download Manager: $FILENAME$",
+    "description": "Notification body",
+    "placeholders": {
+      "filename": {
+        "content": "$1"
+      }
+    }
+  },
+  "notifDisconnectedTitle": {
+    "message": "HDM Not Connected",
+    "description": "Notification title when HDM desktop app is offline"
+  },
+  "notifDisconnectedBody": {
+    "message": "Start HDM desktop app and verify WebSocket port & auth token in the extension popup.",
+    "description": "Notification body when offline"
+  },
+  "notifAuthFailedTitle": {
+    "message": "HDM Authentication Failed",
+    "description": "Notification title when token is invalid"
+  },
+  "notifAuthFailedBody": {
+    "message": "Copy the WebSocket Auth Token from HDM Settings and paste it into the extension popup.",
+    "description": "Notification body when auth fails"
+  }
+}

@@ -1,0 +1,47 @@
+{
+  "extName": {
+    "message": "HDM — Trình Tải Nhanh Siêu Tốc",
+    "description": "Tên tiện ích"
+  },
+  "extDescription": {
+    "message": "Tự động bắt link tải xuống và phát hiện luồng video/âm thanh HLS/DASH gửi trực tiếp sang ứng dụng HDM qua cầu nối WebSocket nội bộ.",
+    "description": "Mô tả tiện ích"
+  },
+  "contextDownloadWithHdm": {
+    "message": "Tải xuống bằng HDM",
+    "description": "Menu chuột phải tải file"
+  },
+  "contextDownloadMediaWithHdm": {
+    "message": "Tải Media bằng HDM (yt-dlp)",
+    "description": "Menu chuột phải tải media"
+  },
+  "notifSentTitle": {
+    "message": "Đã gửi sang HDM",
+    "description": "Tiêu đề thông báo đã gửi"
+  },
+  "notifSentBody": {
+    "message": "Đã thêm vào hàng đợi HDM: $FILENAME$",
+    "description": "Nội dung thông báo đã gửi",
+    "placeholders": {
+      "filename": {
+        "content": "$1"
+      }
+    }
+  },
+  "notifDisconnectedTitle": {
+    "message": "Chưa kết nối HDM",
+    "description": "Tiêu đề thông báo mất kết nối"
+  },
+  "notifDisconnectedBody": {
+    "message": "Hãy mở ứng dụng HDM và kiểm tra cổng WebSocket cùng mã xác thực (Token) trong cửa sổ tiện ích.",
+    "description": "Nội dung thông báo mất kết nối"
+  },
+  "notifAuthFailedTitle": {
+    "message": "Xác thực HDM thất bại",
+    "description": "Tiêu đề thông báo sai token"
+  },
+  "notifAuthFailedBody": {
+    "message": "Hãy sao chép Auth Token từ Cài đặt HDM và dán vào tiện ích mở rộng.",
+    "description": "Nội dung thông báo sai token"
+  }
+}

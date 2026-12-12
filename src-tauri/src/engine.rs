@@ -1,0 +1,2035 @@
+use crate::hasher;
+use crate::models::{AddDownloadRequest, AppSettings, ChunkProgress, DownloadItem, HashResult};
+use crate::storage;
+use crate::ytdlp::{self, YtdlpOutcome};
+use chrono::Utc;
+use futures_util::StreamExt;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, RANGE};
+use reqwest::Client;
+use std::collections::HashMap;
+use std::io::SeekFrom;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter};
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::{watch, Mutex, RwLock};
+use url::Url;
+use uuid::Uuid;
+
+const MIN_CHUNK_SIZE: u64 = 256 * 1024; // 256 KiB minimum per chunk
+const MAX_CONNECTIONS: u8 = 32;
+const CHUNK_RETRY_LIMIT: u8 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlSignal {
+    Run,
+    Pause,
+    Cancel,
+}
+
+#[derive(Debug, Clone)]
+struct ProbeInfo {
+    total_size: Option<u64>,
+    resumable: bool,
+    filename: Option<String>,
+}
+
+struct SpeedSample {
+    last_bytes: u64,
+    last_instant: Instant,
+    smoothed_bps: f64,
+}
+
+struct RateLimiterState {
+    tokens: f64,
+    last_refill: Instant,
+}
+
+pub struct RateLimiter {
+    settings: Arc<RwLock<AppSettings>>,
+    state: Mutex<RateLimiterState>,
+}
+
+impl RateLimiter {
+    pub fn new(settings: Arc<RwLock<AppSettings>>) -> Self {
+        Self {
+            settings,
+            state: Mutex::new(RateLimiterState {
+                tokens: 0.0,
+                last_refill: Instant::now(),
+            }),
+        }
+    }
+
+    pub async fn acquire(&self, bytes: usize) {
+        let limit_kbps = self.settings.read().await.speed_limit_kbps;
+        if limit_kbps == 0 || bytes == 0 {
+            return;
+        }
+
+        let rate_bps = (limit_kbps as f64) * 1024.0;
+        let max_burst = rate_bps.max(65_536.0);
+
+        let sleep_dur = {
+            let mut st = self.state.lock().await;
+            let now = Instant::now();
+            let elapsed = now.duration_since(st.last_refill).as_secs_f64();
+            st.last_refill = now;
+            st.tokens = (st.tokens + elapsed * rate_bps).min(max_burst);
+            st.tokens -= bytes as f64;
+
+            if st.tokens < 0.0 {
+                let wait_secs = (-st.tokens) / rate_bps;
+                Some(Duration::from_secs_f64(wait_secs.min(2.0)))
+            } else {
+                None
+            }
+        };
+
+        if let Some(dur) = sleep_dur {
+            tokio::time::sleep(dur).await;
+        }
+    }
+}
+
+/// Strictly validates that a URL uses `http://` or `https://` with a valid host.
+pub fn validate_url(raw: &str) -> Result<Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("URL cannot be empty".to_string());
+    }
+    let parsed = Url::parse(trimmed).map_err(|e| format!("Invalid URL: {}", e))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => {
+            return Err(format!(
+                "Unsupported URL scheme '{}': only http and https are allowed",
+                other
+            ));
+        }
+    }
+    if parsed.host_str().is_none() {
+        return Err("URL must include a valid host".to_string());
+    }
+    Ok(parsed)
+}
+
+/// Sanitizes a filename against path traversal (`..`, `/`, `\`), control chars,
+/// Windows forbidden characters, and Windows reserved device names.
+pub fn sanitize_filename(raw: &str) -> String {
+    // Take only the last path component across both `/` and `\` separators.
+    let candidate = raw
+        .trim()
+        .rsplit(|c| c == '/' || c == '\\')
+        .next()
+        .unwrap_or("");
+
+    let mut cleaned: String = candidate
+        .chars()
+        .filter(|&c| !c.is_control())
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            _ => c,
+        })
+        .collect();
+
+    // Trim leading/trailing dots and spaces first (handles "...", "..", ".")
+    cleaned = cleaned.trim_matches(|c: char| c == ' ' || c == '.').to_string();
+
+    // Prevent any lingering traversal dots
+    while cleaned.contains("..") {
+        cleaned = cleaned.replace("..", "_");
+    }
+
+    // Trim again after replacement
+    cleaned = cleaned.trim_matches(|c: char| c == ' ' || c == '.').to_string();
+
+    if cleaned.is_empty() || cleaned.chars().all(|c| c == '_') {
+        return "download.bin".to_string();
+    }
+
+    // Guard against Windows reserved device names (e.g. CON, NUL, COM1, LPT1, CON.txt)
+    let stem = cleaned.split('.').next().unwrap_or("");
+    let is_reserved = matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_reserved {
+        cleaned = format!("_{}", cleaned);
+    }
+
+    // Truncate overly long names while preserving file extension
+    if cleaned.len() > 200 {
+        if let Some(dot_idx) = cleaned.rfind('.') {
+            let ext = &cleaned[dot_idx..];
+            if ext.len() <= 20 {
+                let max_base = 200 - ext.len();
+                let mut base_end = max_base.min(dot_idx);
+                while !cleaned.is_char_boundary(base_end) {
+                    base_end -= 1;
+                }
+                cleaned = format!("{}{}", &cleaned[..base_end], ext);
+            } else {
+                let mut end = 200;
+                while !cleaned.is_char_boundary(end) {
+                    end -= 1;
+                }
+                cleaned.truncate(end);
+            }
+        } else {
+            let mut end = 200;
+            while !cleaned.is_char_boundary(end) {
+                end -= 1;
+            }
+            cleaned.truncate(end);
+        }
+    }
+
+    if cleaned.is_empty() {
+        "download.bin".to_string()
+    } else {
+        cleaned
+    }
+}
+
+pub fn normalize_category(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "videos" | "video" => "Videos".to_string(),
+        "audio" | "music" => "Audio".to_string(),
+        "documents" | "document" | "docs" => "Documents".to_string(),
+        "archives" | "archive" => "Archives".to_string(),
+        "programs" | "program" | "apps" => "Programs".to_string(),
+        _ => "Other".to_string(),
+    }
+}
+
+pub fn categorize_filename(filename: &str) -> String {
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    match ext.as_str() {
+        "mp4" | "mkv" | "webm" | "avi" | "mov" | "flv" | "wmv" | "m4v" | "ts" | "m3u8" | "mpd" => {
+            "Videos".to_string()
+        }
+        "mp3" | "flac" | "wav" | "aac" | "ogg" | "m4a" | "opus" | "wma" => "Audio".to_string(),
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "md" | "csv" | "epub"
+        | "rtf" => "Documents".to_string(),
+        "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "zst" | "iso" | "cab" => {
+            "Archives".to_string()
+        }
+        "exe" | "msi" | "dmg" | "pkg" | "deb" | "rpm" | "appimage" | "apk" | "msix" => {
+            "Programs".to_string()
+        }
+        _ => "Other".to_string(),
+    }
+}
+
+pub fn is_media_url(raw_url: &str) -> bool {
+    let lower = raw_url.to_ascii_lowercase();
+    if lower.contains(".m3u8") || lower.contains(".mpd") {
+        return true;
+    }
+    if let Ok(u) = Url::parse(raw_url) {
+        if let Some(host) = u.host_str() {
+            let h = host.to_ascii_lowercase();
+            return h.ends_with("youtube.com")
+                || h == "youtu.be"
+                || h.ends_with("vimeo.com")
+                || h.ends_with("twitch.tv")
+                || h.ends_with("tiktok.com")
+                || h.ends_with("dailymotion.com")
+                || h.ends_with("soundcloud.com");
+        }
+    }
+    false
+}
+
+/// Splits `total_size` bytes into up to `connections` contiguous inclusive byte ranges `[start, end]`.
+pub fn split_chunks(total_size: u64, connections: u8) -> Vec<ChunkProgress> {
+    if total_size == 0 {
+        return Vec::new();
+    }
+
+    let req_conns = connections.clamp(1, MAX_CONNECTIONS) as u64;
+    let max_useful = (total_size / MIN_CHUNK_SIZE).max(1);
+    let count = req_conns.min(max_useful).min(total_size) as u8;
+
+    let base_len = total_size / (count as u64);
+    let remainder = total_size % (count as u64);
+
+    let mut chunks = Vec::with_capacity(count as usize);
+    let mut offset = 0u64;
+
+    for i in 0..count {
+        let extra = if (i as u64) < remainder { 1 } else { 0 };
+        let len = base_len + extra;
+        let start = offset;
+        let end = offset + len - 1;
+        chunks.push(ChunkProgress {
+            id: i,
+            start,
+            end,
+            downloaded: 0,
+            status: "pending".to_string(),
+        });
+        offset = end + 1;
+    }
+
+    chunks
+}
+
+pub fn parse_content_disposition_filename(header_val: &str) -> Option<String> {
+    // Handle RFC 5987 `filename*=UTF-8''...` first
+    for part in header_val.split(';') {
+        let trimmed = part.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("filename*=") {
+            let val = &trimmed["filename*=".len()..].trim();
+            let raw = if let Some(idx) = val.find("''") {
+                &val[idx + 2..]
+            } else {
+                val
+            };
+            let decoded = percent_decode(raw.trim_matches('"'));
+            if !decoded.trim().is_empty() {
+                return Some(sanitize_filename(&decoded));
+            }
+        }
+    }
+
+    // Fallback to standard `filename="..."`
+    for part in header_val.split(';') {
+        let trimmed = part.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("filename=") {
+            let val = trimmed["filename=".len()..].trim().trim_matches('"');
+            if !val.is_empty() {
+                return Some(sanitize_filename(val));
+            }
+        }
+    }
+
+    None
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((h << 4) | l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub fn extract_filename_from_url(url: &Url) -> Option<String> {
+    let seg = url
+        .path_segments()
+        .and_then(|mut s| s.rfind(|part| !part.is_empty()))?;
+    let decoded = percent_decode(seg);
+    let sanitized = sanitize_filename(&decoded);
+    if sanitized.is_empty() || sanitized == "download.bin" {
+        None
+    } else {
+        Some(sanitized)
+    }
+}
+
+fn build_header_map(headers: Option<&HashMap<String, String>>) -> HeaderMap {
+    let mut map = HeaderMap::new();
+    if let Some(hdrs) = headers {
+        for (k, v) in hdrs {
+            if let (Ok(name), Ok(val)) = (
+                HeaderName::from_bytes(k.trim().as_bytes()),
+                HeaderValue::from_str(v.trim()),
+            ) {
+                map.insert(name, val);
+            }
+        }
+    }
+    map
+}
+
+fn parse_total_from_content_range(val: &str) -> Option<u64> {
+    // e.g. "bytes 0-0/123456"
+    let slash_idx = val.rfind('/')?;
+    let total_str = val[slash_idx + 1..].trim();
+    if total_str == "*" {
+        return None;
+    }
+    total_str.parse::<u64>().ok()
+}
+
+fn resolve_unique_save_path(dir: &Path, filename: &str, existing_paths: &[String]) -> (String, PathBuf) {
+    let safe_name = sanitize_filename(filename);
+    let candidate = dir.join(&safe_name);
+    let candidate_str = candidate.to_string_lossy().to_string();
+
+    if !candidate.exists() && !existing_paths.iter().any(|p| p.eq_ignore_ascii_case(&candidate_str)) {
+        return (safe_name, candidate);
+    }
+
+    let path_obj = Path::new(&safe_name);
+    let stem = path_obj
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("download");
+    let ext = path_obj
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{}", e))
+        .unwrap_or_default();
+
+    for idx in 1..=9999u32 {
+        let next_name = format!("{} ({}){}", stem, idx, ext);
+        let next_path = dir.join(&next_name);
+        let next_str = next_path.to_string_lossy().to_string();
+        if !next_path.exists() && !existing_paths.iter().any(|p| p.eq_ignore_ascii_case(&next_str)) {
+            return (next_name, next_path);
+        }
+    }
+
+    let fallback = format!("{}_{}{}", stem, Uuid::new_v4().simple(), ext);
+    let fallback_path = dir.join(&fallback);
+    (fallback, fallback_path)
+}
+
+pub struct DownloadEngine {
+    pub downloads: Arc<RwLock<Vec<DownloadItem>>>,
+    pub settings: Arc<RwLock<AppSettings>>,
+    controls: Arc<Mutex<HashMap<String, watch::Sender<ControlSignal>>>>,
+    client: Client,
+    rate_limiter: Arc<RateLimiter>,
+    app_handle: Arc<RwLock<Option<AppHandle>>>,
+    speed_tracker: Arc<Mutex<HashMap<String, SpeedSample>>>,
+}
+
+impl DownloadEngine {
+    pub fn new() -> Arc<Self> {
+        let settings = Arc::new(RwLock::new(storage::load_settings()));
+        let downloads = Arc::new(RwLock::new(storage::load_downloads()));
+        let rate_limiter = Arc::new(RateLimiter::new(Arc::clone(&settings)));
+
+        let client = Client::builder()
+            .user_agent("HDM/1.0 (Hyper Download Manager)")
+            .connect_timeout(Duration::from_secs(20))
+            .pool_max_idle_per_host(32)
+            .build()
+            .expect("Failed to initialize reqwest HTTP client");
+
+        Arc::new(Self {
+            downloads,
+            settings,
+            controls: Arc::new(Mutex::new(HashMap::new())),
+            client,
+            rate_limiter,
+            app_handle: Arc::new(RwLock::new(None)),
+            speed_tracker: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    pub async fn attach_app_handle(self: &Arc<Self>, handle: AppHandle) {
+        {
+            let mut slot = self.app_handle.write().await;
+            *slot = Some(handle);
+        }
+
+        // Periodic 250ms emitter + speed/ETA calculator while any download is active.
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(250));
+            let mut ticks_since_save = 0u32;
+
+            loop {
+                interval.tick().await;
+                let has_active = engine.update_live_metrics().await;
+                if has_active {
+                    engine.emit_downloads().await;
+                    ticks_since_save += 1;
+                    if ticks_since_save >= 8 {
+                        ticks_since_save = 0;
+                        engine.persist_downloads().await;
+                    }
+                } else {
+                    ticks_since_save = 0;
+                }
+            }
+        });
+    }
+
+    async fn update_live_metrics(&self) -> bool {
+        let now = Instant::now();
+        let mut downloads = self.downloads.write().await;
+        let mut tracker = self.speed_tracker.lock().await;
+        let mut any_active = false;
+
+        for item in downloads.iter_mut() {
+            if item.status == "downloading" {
+                any_active = true;
+                // Only compute speed from downloaded_size delta for HTTP downloads (yt-dlp sets its own if available)
+                if !item.is_media {
+                    let entry = tracker.entry(item.id.clone()).or_insert_with(|| SpeedSample {
+                        last_bytes: item.downloaded_size,
+                        last_instant: now,
+                        smoothed_bps: 0.0,
+                    });
+
+                    let dt = now.duration_since(entry.last_instant).as_secs_f64();
+                    if dt >= 0.1 {
+                        let delta = item.downloaded_size.saturating_sub(entry.last_bytes) as f64;
+                        let inst_bps = delta / dt;
+                        entry.smoothed_bps = if entry.smoothed_bps == 0.0 {
+                            inst_bps
+                        } else {
+                            entry.smoothed_bps * 0.65 + inst_bps * 0.35
+                        };
+                        entry.last_bytes = item.downloaded_size;
+                        entry.last_instant = now;
+                        item.speed_bytes_per_sec = entry.smoothed_bps.round() as u64;
+
+                        item.eta_seconds = match (item.total_size, item.speed_bytes_per_sec) {
+                            (Some(total), bps) if bps > 0 && total >= item.downloaded_size => {
+                                Some((total - item.downloaded_size) / bps)
+                            }
+                            _ => None,
+                        };
+                    }
+                }
+            } else if item.status == "verifying" {
+                any_active = true;
+                item.speed_bytes_per_sec = 0;
+                item.eta_seconds = None;
+            } else {
+                tracker.remove(&item.id);
+            }
+        }
+
+        any_active
+    }
+
+    pub async fn emit_downloads(&self) {
+        let handle = self.app_handle.read().await.clone();
+        if let Some(app) = handle {
+            let snapshot = self.downloads.read().await.clone();
+            let _ = app.emit("downloads-updated", snapshot);
+        }
+    }
+
+    pub async fn persist_downloads(&self) {
+        let snapshot = self.downloads.read().await.clone();
+        let _ = tokio::task::spawn_blocking(move || storage::save_downloads(&snapshot)).await;
+    }
+
+    pub async fn get_downloads(&self) -> Vec<DownloadItem> {
+        self.downloads.read().await.clone()
+    }
+
+    pub async fn get_settings(&self) -> AppSettings {
+        self.settings.read().await.clone()
+    }
+
+    pub async fn update_settings(&self, mut new_settings: AppSettings) -> Result<AppSettings, String> {
+        if new_settings.default_connections == 0 {
+            new_settings.default_connections = 1;
+        } else if new_settings.default_connections > MAX_CONNECTIONS {
+            new_settings.default_connections = MAX_CONNECTIONS;
+        }
+        if new_settings.max_concurrent_downloads == 0 {
+            new_settings.max_concurrent_downloads = 1;
+        }
+        if new_settings.ws_port == 0 {
+            new_settings.ws_port = 45890;
+        }
+        if new_settings.ws_token.trim().is_empty() {
+            new_settings.ws_token = self.settings.read().await.ws_token.clone();
+        }
+
+        storage::save_settings(&new_settings)?;
+        {
+            let mut slot = self.settings.write().await;
+            *slot = new_settings.clone();
+        }
+        Ok(new_settings)
+    }
+
+    pub async fn add_download(
+        self: &Arc<Self>,
+        req: AddDownloadRequest,
+    ) -> Result<DownloadItem, String> {
+        let parsed_url = validate_url(&req.url)?;
+        let settings = self.settings.read().await.clone();
+
+        let is_media = req.use_ytdlp.unwrap_or_else(|| is_media_url(parsed_url.as_str()));
+        let connections = req
+            .connections
+            .unwrap_or(settings.default_connections)
+            .clamp(1, MAX_CONNECTIONS);
+
+        let initial_filename = req
+            .filename
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(sanitize_filename)
+            .or_else(|| extract_filename_from_url(&parsed_url))
+            .unwrap_or_else(|| {
+                if is_media {
+                    "media_download.mp4".to_string()
+                } else {
+                    "download.bin".to_string()
+                }
+            });
+
+        let category = req
+            .category
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_category)
+            .unwrap_or_else(|| {
+                if is_media {
+                    "Videos".to_string()
+                } else {
+                    categorize_filename(&initial_filename)
+                }
+            });
+
+        let base_dir = req
+            .save_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(&settings.default_save_dir));
+
+        let target_dir = if settings.auto_categorize && req.save_dir.is_none() {
+            base_dir.join(&category)
+        } else {
+            base_dir
+        };
+
+        tokio::fs::create_dir_all(&target_dir)
+            .await
+            .map_err(|e| format!("Failed to create target directory {:?}: {}", target_dir, e))?;
+
+        let existing_paths: Vec<String> = self
+            .downloads
+            .read()
+            .await
+            .iter()
+            .map(|d| d.save_path.clone())
+            .collect();
+
+        let (final_filename, save_path_buf) =
+            resolve_unique_save_path(&target_dir, &initial_filename, &existing_paths);
+
+        let item = DownloadItem {
+            id: Uuid::new_v4().to_string(),
+            url: parsed_url.to_string(),
+            filename: final_filename,
+            save_path: save_path_buf.to_string_lossy().to_string(),
+            category,
+            status: "queued".to_string(),
+            total_size: None,
+            downloaded_size: 0,
+            speed_bytes_per_sec: 0,
+            eta_seconds: None,
+            connections: if is_media { 1 } else { connections },
+            resumable: false,
+            is_media,
+            chunks: Vec::new(),
+            expected_hash: req
+                .expected_hash
+                .map(|h| h.trim().to_string())
+                .filter(|h| !h.is_empty()),
+            sha256: None,
+            md5: None,
+            hash_matched: None,
+            error: None,
+            created_at: Utc::now().to_rfc3339(),
+            headers: req.headers,
+        };
+
+        {
+            let mut list = self.downloads.write().await;
+            list.insert(0, item.clone());
+        }
+
+        self.persist_downloads().await;
+        self.emit_downloads().await;
+        self.schedule_queue().await;
+
+        let updated = self
+            .downloads
+            .read()
+            .await
+            .iter()
+            .find(|d| d.id == item.id)
+            .cloned()
+            .unwrap_or(item);
+        Ok(updated)
+    }
+
+    pub async fn pause_download(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        let mut found = false;
+        {
+            let mut list = self.downloads.write().await;
+            if let Some(item) = list.iter_mut().find(|d| d.id == id) {
+                found = true;
+                if item.status == "queued" {
+                    item.status = "paused".to_string();
+                    item.speed_bytes_per_sec = 0;
+                    item.eta_seconds = None;
+                } else if item.status == "downloading" {
+                    item.status = "paused".to_string();
+                    item.speed_bytes_per_sec = 0;
+                    item.eta_seconds = None;
+                }
+            }
+        }
+        if !found {
+            return Err(format!("Download '{}' not found", id));
+        }
+
+        if let Some(tx) = self.controls.lock().await.get(id) {
+            let _ = tx.send(ControlSignal::Pause);
+        }
+
+        self.persist_downloads().await;
+        self.emit_downloads().await;
+        self.schedule_queue().await;
+        Ok(())
+    }
+
+    pub async fn resume_download(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        let should_schedule = {
+            let mut list = self.downloads.write().await;
+            let item = list
+                .iter_mut()
+                .find(|d| d.id == id)
+                .ok_or_else(|| format!("Download '{}' not found", id))?;
+
+            if item.status == "downloading" || item.status == "completed" || item.status == "verifying" {
+                return Ok(());
+            }
+
+            item.status = "queued".to_string();
+            item.error = None;
+            item.speed_bytes_per_sec = 0;
+            item.eta_seconds = None;
+            for c in &mut item.chunks {
+                if c.status == "error" || c.status == "active" {
+                    c.status = "pending".to_string();
+                }
+            }
+            true
+        };
+
+        if should_schedule {
+            self.persist_downloads().await;
+            self.emit_downloads().await;
+            self.schedule_queue().await;
+        }
+        Ok(())
+    }
+
+    pub async fn cancel_download(
+        self: &Arc<Self>,
+        id: &str,
+        delete_file: bool,
+    ) -> Result<(), String> {
+        if let Some(tx) = self.controls.lock().await.remove(id) {
+            let _ = tx.send(ControlSignal::Cancel);
+        }
+
+        let removed = {
+            let mut list = self.downloads.write().await;
+            let pos = list
+                .iter()
+                .position(|d| d.id == id)
+                .ok_or_else(|| format!("Download '{}' not found", id))?;
+            list.remove(pos)
+        };
+
+        if delete_file {
+            // Give active handles a brief moment to close on Windows before unlinking
+            let path = PathBuf::from(&removed.save_path);
+            tokio::spawn(async move {
+                for _ in 0..5 {
+                    if !path.exists() {
+                        break;
+                    }
+                    if tokio::fs::remove_file(&path).await.is_ok() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
+            });
+        }
+
+        self.persist_downloads().await;
+        self.emit_downloads().await;
+        self.schedule_queue().await;
+        Ok(())
+    }
+
+    pub async fn verify_file_hash(self: &Arc<Self>, id: &str) -> Result<HashResult, String> {
+        let (save_path, expected_hash, prev_status) = {
+            let mut list = self.downloads.write().await;
+            let item = list
+                .iter_mut()
+                .find(|d| d.id == id)
+                .ok_or_else(|| format!("Download '{}' not found", id))?;
+
+            let prev = item.status.clone();
+            if prev == "downloading" {
+                return Err("Cannot verify hash while download is still in progress".to_string());
+            }
+            item.status = "verifying".to_string();
+            (item.save_path.clone(), item.expected_hash.clone(), prev)
+        };
+
+        self.emit_downloads().await;
+
+        let result =
+            hasher::compute_file_hashes(Path::new(&save_path), expected_hash.as_deref()).await;
+
+        {
+            let mut list = self.downloads.write().await;
+            if let Some(item) = list.iter_mut().find(|d| d.id == id) {
+                item.status = prev_status;
+                if let Ok(ref res) = result {
+                    item.sha256 = Some(res.sha256.clone());
+                    item.md5 = Some(res.md5.clone());
+                    item.hash_matched = res.matched;
+                }
+            }
+        }
+
+        self.persist_downloads().await;
+        self.emit_downloads().await;
+
+        result
+    }
+
+    pub async fn schedule_queue(self: &Arc<Self>) {
+        let max_concurrent = self.settings.read().await.max_concurrent_downloads.max(1) as usize;
+        let to_start: Vec<String> = {
+            let mut list = self.downloads.write().await;
+            let active_count = list
+                .iter()
+                .filter(|d| d.status == "downloading" || d.status == "verifying")
+                .count();
+
+            if active_count >= max_concurrent {
+                return;
+            }
+
+            let mut slots = max_concurrent - active_count;
+            let mut ids = Vec::new();
+            // Start oldest queued items first (iterating from back since newest is at index 0)
+            for item in list.iter_mut().rev() {
+                if slots == 0 {
+                    break;
+                }
+                if item.status == "queued" {
+                    item.status = "downloading".to_string();
+                    item.error = None;
+                    ids.push(item.id.clone());
+                    slots -= 1;
+                }
+            }
+            ids
+        };
+
+        if !to_start.is_empty() {
+            self.persist_downloads().await;
+            self.emit_downloads().await;
+            for id in to_start {
+                self.spawn_download_worker(id);
+            }
+        }
+    }
+
+    fn spawn_download_worker(self: &Arc<Self>, id: String) {
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            let (tx, rx) = watch::channel(ControlSignal::Run);
+            {
+                let mut map = engine.controls.lock().await;
+                map.insert(id.clone(), tx);
+            }
+
+            let is_media = {
+                engine
+                    .downloads
+                    .read()
+                    .await
+                    .iter()
+                    .find(|d| d.id == id)
+                    .map(|d| d.is_media)
+                    .unwrap_or(false)
+            };
+
+            let outcome = if is_media {
+                engine.run_media_download(&id, rx).await
+            } else {
+                engine.run_http_download(&id, rx).await
+            };
+
+            {
+                let mut map = engine.controls.lock().await;
+                map.remove(&id);
+            }
+
+            match outcome {
+                Ok(ControlSignal::Run) => {
+                    // Finished downloading! Run auto-hash if expected_hash is present.
+                    let auto_hash = {
+                        let mut list = engine.downloads.write().await;
+                        if let Some(item) = list.iter_mut().find(|d| d.id == id) {
+                            item.speed_bytes_per_sec = 0;
+                            item.eta_seconds = Some(0);
+                            if item.expected_hash.is_some() {
+                                item.status = "verifying".to_string();
+                                Some((item.save_path.clone(), item.expected_hash.clone()))
+                            } else {
+                                item.status = "completed".to_string();
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    };
+
+                    if let Some((save_path, expected)) = auto_hash {
+                        engine.emit_downloads().await;
+                        let hash_res =
+                            hasher::compute_file_hashes(Path::new(&save_path), expected.as_deref())
+                                .await;
+                        let mut list = engine.downloads.write().await;
+                        if let Some(item) = list.iter_mut().find(|d| d.id == id) {
+                            match hash_res {
+                                Ok(hr) => {
+                                    item.sha256 = Some(hr.sha256);
+                                    item.md5 = Some(hr.md5);
+                                    item.hash_matched = hr.matched;
+                                    item.status = "completed".to_string();
+                                }
+                                Err(e) => {
+                                    item.status = "completed".to_string();
+                                    item.error = Some(format!("Hash verification failed: {}", e));
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(ControlSignal::Pause) => {
+                    let mut list = engine.downloads.write().await;
+                    if let Some(item) = list.iter_mut().find(|d| d.id == id) {
+                        item.status = "paused".to_string();
+                        item.speed_bytes_per_sec = 0;
+                        item.eta_seconds = None;
+                        for c in &mut item.chunks {
+                            if c.status == "active" {
+                                c.status = "pending".to_string();
+                            }
+                        }
+                    }
+                }
+                Ok(ControlSignal::Cancel) => {
+                    // Already removed by cancel_download
+                }
+                Err(err_msg) => {
+                    let mut list = engine.downloads.write().await;
+                    if let Some(item) = list.iter_mut().find(|d| d.id == id) {
+                        if item.status != "paused" {
+                            item.status = "error".to_string();
+                            item.error = Some(err_msg);
+                            item.speed_bytes_per_sec = 0;
+                            item.eta_seconds = None;
+                        }
+                    }
+                }
+            }
+
+            engine.persist_downloads().await;
+            engine.emit_downloads().await;
+            engine.schedule_queue().await;
+        });
+    }
+
+    async fn run_media_download(
+        self: &Arc<Self>,
+        id: &str,
+        control_rx: watch::Receiver<ControlSignal>,
+    ) -> Result<ControlSignal, String> {
+        let (url, save_path, headers, speed_limit_kbps) = {
+            let list = self.downloads.read().await;
+            let item = list
+                .iter()
+                .find(|d| d.id == id)
+                .ok_or_else(|| "Download not found".to_string())?;
+            let limit = self.settings.read().await.speed_limit_kbps;
+            (
+                item.url.clone(),
+                PathBuf::from(&item.save_path),
+                item.headers.clone(),
+                limit,
+            )
+        };
+
+        let save_dir = save_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        // If user explicitly provided a filename other than placeholder `media_download.mp4`, pass it;
+        // otherwise let yt-dlp name it cleanly from media title.
+        let desired_name = save_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|&n| n != "media_download.mp4")
+            .map(String::from);
+
+        let downloads_ref = Arc::clone(&self.downloads);
+        let id_owned = id.to_string();
+
+        let outcome = ytdlp::run_ytdlp_download(
+            &url,
+            &save_dir,
+            desired_name.as_deref(),
+            headers.as_ref(),
+            speed_limit_kbps,
+            control_rx,
+            move |upd| {
+                if let Ok(mut list) = downloads_ref.try_write() {
+                    if let Some(item) = list.iter_mut().find(|d| d.id == id_owned) {
+                        if let Some(dl) = upd.downloaded_bytes {
+                            item.downloaded_size = dl;
+                        }
+                        if let Some(tot) = upd.total_bytes {
+                            item.total_size = Some(tot);
+                        }
+                        if let Some(spd) = upd.speed_bytes_per_sec {
+                            item.speed_bytes_per_sec = spd;
+                        }
+                        if let Some(eta) = upd.eta_seconds {
+                            item.eta_seconds = Some(eta);
+                        }
+                        if let Some(fp) = upd.final_filepath {
+                            let p = Path::new(&fp);
+                            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                                item.filename = name.to_string();
+                            }
+                            item.save_path = fp;
+                        }
+                    }
+                }
+            },
+        )
+        .await?;
+
+        match outcome {
+            YtdlpOutcome::Completed => Ok(ControlSignal::Run),
+            YtdlpOutcome::Paused => Ok(ControlSignal::Pause),
+            YtdlpOutcome::Cancelled => Ok(ControlSignal::Cancel),
+        }
+    }
+
+    async fn probe_url(
+        &self,
+        url: &str,
+        headers: Option<&HashMap<String, String>>,
+    ) -> Result<ProbeInfo, String> {
+        let header_map = build_header_map(headers);
+
+        // Step 1: Try HEAD request
+        let head_res = self
+            .client
+            .head(url)
+            .headers(header_map.clone())
+            .send()
+            .await;
+
+        let mut total_size: Option<u64> = None;
+        let mut resumable = false;
+        let mut filename: Option<String> = None;
+
+        if let Ok(resp) = head_res {
+            if resp.status().is_success() {
+                if let Some(cl) = resp
+                    .headers()
+                    .get(CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    total_size = Some(cl);
+                }
+
+                if let Some(ar) = resp
+                    .headers()
+                    .get(ACCEPT_RANGES)
+                    .and_then(|v| v.to_str().ok())
+                {
+                    if ar.to_ascii_lowercase().contains("bytes") {
+                        resumable = true;
+                    }
+                }
+
+                if let Some(cd) = resp
+                    .headers()
+                    .get(CONTENT_DISPOSITION)
+                    .and_then(|v| v.to_str().ok())
+                {
+                    filename = parse_content_disposition_filename(cd);
+                }
+            }
+        }
+
+        // Step 2: Fallback to GET Range: bytes=0-0 if HEAD lacked size or range support info
+        if total_size.is_none() || !resumable {
+            let mut range_headers = header_map;
+            range_headers.insert(RANGE, HeaderValue::from_static("bytes=0-0"));
+
+            if let Ok(resp) = self.client.get(url).headers(range_headers).send().await {
+                let status = resp.status();
+                if status == reqwest::StatusCode::PARTIAL_CONTENT {
+                    resumable = true;
+                    if let Some(cr) = resp
+                        .headers()
+                        .get(CONTENT_RANGE)
+                        .and_then(|v| v.to_str().ok())
+                    {
+                        if let Some(tot) = parse_total_from_content_range(cr) {
+                            total_size = Some(tot);
+                        }
+                    }
+                } else if status.is_success() {
+                    if total_size.is_none() {
+                        if let Some(cl) = resp
+                            .headers()
+                            .get(CONTENT_LENGTH)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.parse::<u64>().ok())
+                        {
+                            total_size = Some(cl);
+                        }
+                    }
+                }
+
+                if filename.is_none() {
+                    if let Some(cd) = resp
+                        .headers()
+                        .get(CONTENT_DISPOSITION)
+                        .and_then(|v| v.to_str().ok())
+                    {
+                        filename = parse_content_disposition_filename(cd);
+                    }
+                }
+            }
+        }
+
+        Ok(ProbeInfo {
+            total_size,
+            resumable,
+            filename,
+        })
+    }
+
+    async fn run_http_download(
+        self: &Arc<Self>,
+        id: &str,
+        control_rx: watch::Receiver<ControlSignal>,
+    ) -> Result<ControlSignal, String> {
+        let item_snapshot = {
+            self.downloads
+                .read()
+                .await
+                .iter()
+                .find(|d| d.id == id)
+                .cloned()
+                .ok_or_else(|| "Download not found".to_string())?
+        };
+
+        let is_resuming = item_snapshot.resumable
+            && !item_snapshot.chunks.is_empty()
+            && item_snapshot.total_size.is_some()
+            && Path::new(&item_snapshot.save_path).exists();
+
+        let (save_path, total_size, resumable, chunks) = if is_resuming {
+            (
+                PathBuf::from(&item_snapshot.save_path),
+                item_snapshot.total_size,
+                true,
+                item_snapshot.chunks.clone(),
+            )
+        } else {
+            // Fresh probe
+            let probe = self
+                .probe_url(&item_snapshot.url, item_snapshot.headers.as_ref())
+                .await?;
+
+            let mut updated_save_path = PathBuf::from(&item_snapshot.save_path);
+            let mut updated_filename = item_snapshot.filename.clone();
+
+            // If server returned a Content-Disposition filename and user had generic fallback, adopt it
+            if let Some(server_name) = probe.filename {
+                if item_snapshot.filename == "download.bin" {
+                    let parent = updated_save_path
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| PathBuf::from("."));
+                    let existing_paths: Vec<String> = self
+                        .downloads
+                        .read()
+                        .await
+                        .iter()
+                        .filter(|d| d.id != id)
+                        .map(|d| d.save_path.clone())
+                        .collect();
+                    let (new_name, new_path) =
+                        resolve_unique_save_path(&parent, &server_name, &existing_paths);
+                    updated_filename = new_name;
+                    updated_save_path = new_path;
+                }
+            }
+
+            if let Some(parent) = updated_save_path.parent() {
+                tokio::fs::create_dir_all(parent)
+                    .await
+                    .map_err(|e| format!("Failed to create directory {:?}: {}", parent, e))?;
+            }
+
+            let new_chunks = match (probe.resumable, probe.total_size) {
+                (true, Some(sz)) if sz > 0 => {
+                    // Pre-allocate target file to exact total_size
+                    let prealloc_path = updated_save_path.clone();
+                    tokio::task::spawn_blocking(move || -> Result<(), String> {
+                        let f = std::fs::OpenOptions::new()
+                            .create(true)
+                            .write(true)
+                            .truncate(true)
+                            .open(&prealloc_path)
+                            .map_err(|e| format!("Failed to create target file: {}", e))?;
+                        f.set_len(sz)
+                            .map_err(|e| format!("Failed to pre-allocate {} bytes: {}", sz, e))?;
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|e| format!("Pre-allocation task panicked: {}", e))??;
+
+                    split_chunks(sz, item_snapshot.connections)
+                }
+                (_, Some(sz)) => {
+                    vec![ChunkProgress {
+                        id: 0,
+                        start: 0,
+                        end: sz.saturating_sub(1),
+                        downloaded: 0,
+                        status: "pending".to_string(),
+                    }]
+                }
+                (_, None) => {
+                    vec![ChunkProgress {
+                        id: 0,
+                        start: 0,
+                        end: 0,
+                        downloaded: 0,
+                        status: "pending".to_string(),
+                    }]
+                }
+            };
+
+            {
+                let mut list = self.downloads.write().await;
+                if let Some(item) = list.iter_mut().find(|d| d.id == id) {
+                    item.filename = updated_filename.clone();
+                    item.save_path = updated_save_path.to_string_lossy().to_string();
+                    item.total_size = probe.total_size;
+                    item.resumable = probe.resumable && probe.total_size.is_some();
+                    item.downloaded_size = 0;
+                    item.chunks = new_chunks.clone();
+                }
+            }
+            self.persist_downloads().await;
+            self.emit_downloads().await;
+
+            (
+                updated_save_path,
+                probe.total_size,
+                probe.resumable && probe.total_size.is_some(),
+                new_chunks,
+            )
+        };
+
+        if resumable && total_size.is_some_and(|s| s > 0) && !chunks.is_empty() {
+            self.run_multi_chunk_download(
+                id,
+                &item_snapshot.url,
+                item_snapshot.headers.as_ref(),
+                &save_path,
+                chunks,
+                control_rx,
+            )
+            .await
+        } else {
+            self.run_single_stream_download(
+                id,
+                &item_snapshot.url,
+                item_snapshot.headers.as_ref(),
+                &save_path,
+                control_rx,
+            )
+            .await
+        }
+    }
+
+    async fn run_multi_chunk_download(
+        self: &Arc<Self>,
+        id: &str,
+        url: &str,
+        headers: Option<&HashMap<String, String>>,
+        save_path: &Path,
+        chunks: Vec<ChunkProgress>,
+        control_rx: watch::Receiver<ControlSignal>,
+    ) -> Result<ControlSignal, String> {
+        let mut handles = Vec::new();
+
+        for chunk in chunks {
+            if chunk.status == "done" {
+                continue;
+            }
+            let chunk_len = chunk.end.saturating_sub(chunk.start) + 1;
+            if chunk.downloaded >= chunk_len {
+                continue;
+            }
+
+            let engine = Arc::clone(self);
+            let id_owned = id.to_string();
+            let url_owned = url.to_string();
+            let hdrs_owned = headers.cloned();
+            let path_owned = save_path.to_path_buf();
+            let rx = control_rx.clone();
+
+            handles.push(tokio::spawn(async move {
+                engine
+                    .download_single_chunk(
+                        &id_owned,
+                        &url_owned,
+                        hdrs_owned.as_ref(),
+                        &path_owned,
+                        chunk,
+                        rx,
+                    )
+                    .await
+            }));
+        }
+
+        let mut first_error: Option<String> = None;
+        for h in handles {
+            match h.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    if first_error.is_none() {
+                        first_error = Some(e);
+                    }
+                }
+                Err(join_err) => {
+                    if first_error.is_none() {
+                        first_error = Some(format!("Chunk worker failed: {}", join_err));
+                    }
+                }
+            }
+        }
+
+        let sig = *control_rx.borrow();
+        if sig != ControlSignal::Run {
+            return Ok(sig);
+        }
+
+        if let Some(err) = first_error {
+            return Err(err);
+        }
+
+        Ok(ControlSignal::Run)
+    }
+
+    async fn download_single_chunk(
+        self: &Arc<Self>,
+        download_id: &str,
+        url: &str,
+        headers: Option<&HashMap<String, String>>,
+        save_path: &Path,
+        mut chunk: ChunkProgress,
+        mut control_rx: watch::Receiver<ControlSignal>,
+    ) -> Result<(), String> {
+        let chunk_id = chunk.id;
+        let expected_len = chunk.end.saturating_sub(chunk.start) + 1;
+
+        for attempt in 0..=CHUNK_RETRY_LIMIT {
+            if *control_rx.borrow() != ControlSignal::Run {
+                return Ok(());
+            }
+
+            let current_pos = chunk.start + chunk.downloaded;
+            if current_pos > chunk.end {
+                self.update_chunk_state(download_id, chunk_id, chunk.downloaded, "done")
+                    .await;
+                return Ok(());
+            }
+
+            self.update_chunk_state(download_id, chunk_id, chunk.downloaded, "active")
+                .await;
+
+            let mut hdr_map = build_header_map(headers);
+            let range_val = format!("bytes={}-{}", current_pos, chunk.end);
+            hdr_map.insert(
+                RANGE,
+                HeaderValue::from_str(&range_val)
+                    .map_err(|e| format!("Invalid range header: {}", e))?,
+            );
+
+            let resp = match self.client.get(url).headers(hdr_map).send().await {
+                Ok(r) if r.status() == reqwest::StatusCode::PARTIAL_CONTENT || r.status().is_success() => r,
+                Ok(r) => {
+                    let msg = format!("Chunk {} HTTP error {}", chunk_id, r.status());
+                    if attempt < CHUNK_RETRY_LIMIT {
+                        tokio::time::sleep(Duration::from_millis(400 * (attempt as u64 + 1))).await;
+                        continue;
+                    }
+                    self.update_chunk_state(download_id, chunk_id, chunk.downloaded, "error")
+                        .await;
+                    return Err(msg);
+                }
+                Err(e) => {
+                    if attempt < CHUNK_RETRY_LIMIT {
+                        tokio::time::sleep(Duration::from_millis(400 * (attempt as u64 + 1))).await;
+                        continue;
+                    }
+                    self.update_chunk_state(download_id, chunk_id, chunk.downloaded, "error")
+                        .await;
+                    return Err(format!("Chunk {} request error: {}", chunk_id, e));
+                }
+            };
+
+            let mut file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .open(save_path)
+                .await
+                .map_err(|e| format!("Chunk {} failed to open file: {}", chunk_id, e))?;
+
+            file.seek(SeekFrom::Start(current_pos))
+                .await
+                .map_err(|e| format!("Chunk {} seek error: {}", chunk_id, e))?;
+
+            let mut stream = resp.bytes_stream();
+            let mut stream_err: Option<String> = None;
+
+            loop {
+                if *control_rx.borrow() != ControlSignal::Run {
+                    let _ = file.flush().await;
+                    self.update_chunk_state(download_id, chunk_id, chunk.downloaded, "pending")
+                        .await;
+                    return Ok(());
+                }
+
+                tokio::select! {
+                    biased;
+                    changed = control_rx.changed() => {
+                        if changed.is_ok() && *control_rx.borrow() != ControlSignal::Run {
+                            let _ = file.flush().await;
+                            self.update_chunk_state(download_id, chunk_id, chunk.downloaded, "pending").await;
+                            return Ok(());
+                        }
+                    }
+                    next_bytes = stream.next() => {
+                        match next_bytes {
+                            Some(Ok(bytes)) => {
+                                let remaining = expected_len.saturating_sub(chunk.downloaded) as usize;
+                                let to_write = bytes.len().min(remaining);
+                                if to_write > 0 {
+                                    self.rate_limiter.acquire(to_write).await;
+                                    file.write_all(&bytes[..to_write])
+                                        .await
+                                        .map_err(|e| format!("Chunk {} write error: {}", chunk_id, e))?;
+                                    chunk.downloaded += to_write as u64;
+                                    self.add_chunk_progress(download_id, chunk_id, chunk.downloaded, to_write as u64).await;
+                                }
+                                if chunk.downloaded >= expected_len {
+                                    break;
+                                }
+                            }
+                            Some(Err(e)) => {
+                                stream_err = Some(format!("Chunk {} stream error: {}", chunk_id, e));
+                                break;
+                            }
+                            None => break,
+                        }
+                    }
+                }
+            }
+
+            file.flush()
+                .await
+                .map_err(|e| format!("Chunk {} flush error: {}", chunk_id, e))?;
+
+            if chunk.downloaded >= expected_len {
+                self.update_chunk_state(download_id, chunk_id, chunk.downloaded, "done")
+                    .await;
+                return Ok(());
+            }
+
+            if let Some(err) = stream_err {
+                if attempt < CHUNK_RETRY_LIMIT {
+                    tokio::time::sleep(Duration::from_millis(500 * (attempt as u64 + 1))).await;
+                    continue;
+                }
+                self.update_chunk_state(download_id, chunk_id, chunk.downloaded, "error")
+                    .await;
+                return Err(err);
+            }
+
+            // Stream ended early without error: retry remaining range if attempts remain
+            if attempt < CHUNK_RETRY_LIMIT {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                continue;
+            }
+            self.update_chunk_state(download_id, chunk_id, chunk.downloaded, "error")
+                .await;
+            return Err(format!(
+                "Chunk {} ended prematurely ({}/{})",
+                chunk_id, chunk.downloaded, expected_len
+            ));
+        }
+
+        Ok(())
+    }
+
+    async fn run_single_stream_download(
+        self: &Arc<Self>,
+        download_id: &str,
+        url: &str,
+        headers: Option<&HashMap<String, String>>,
+        save_path: &Path,
+        mut control_rx: watch::Receiver<ControlSignal>,
+    ) -> Result<ControlSignal, String> {
+        self.update_chunk_state(download_id, 0, 0, "active").await;
+
+        let hdr_map = build_header_map(headers);
+        let resp = self
+            .client
+            .get(url)
+            .headers(hdr_map)
+            .send()
+            .await
+            .map_err(|e| format!("HTTP request failed: {}", e))?;
+
+        if !resp.status().is_success() {
+            self.update_chunk_state(download_id, 0, 0, "error").await;
+            return Err(format!("Server returned HTTP {}", resp.status()));
+        }
+
+        let mut file = tokio::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(save_path)
+            .await
+            .map_err(|e| format!("Failed to create file {:?}: {}", save_path, e))?;
+
+        let mut stream = resp.bytes_stream();
+        let mut total_written = 0u64;
+
+        loop {
+            if *control_rx.borrow() != ControlSignal::Run {
+                let _ = file.flush().await;
+                return Ok(*control_rx.borrow());
+            }
+
+            tokio::select! {
+                biased;
+                changed = control_rx.changed() => {
+                    if changed.is_ok() && *control_rx.borrow() != ControlSignal::Run {
+                        let _ = file.flush().await;
+                        return Ok(*control_rx.borrow());
+                    }
+                }
+                next_bytes = stream.next() => {
+                    match next_bytes {
+                        Some(Ok(bytes)) => {
+                            self.rate_limiter.acquire(bytes.len()).await;
+                            file.write_all(&bytes)
+                                .await
+                                .map_err(|e| format!("File write error: {}", e))?;
+                            total_written += bytes.len() as u64;
+                            self.add_chunk_progress(download_id, 0, total_written, bytes.len() as u64).await;
+                        }
+                        Some(Err(e)) => {
+                            self.update_chunk_state(download_id, 0, total_written, "error").await;
+                            return Err(format!("Stream error: {}", e));
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+
+        file.flush()
+            .await
+            .map_err(|e| format!("Failed to flush output file: {}", e))?;
+
+        {
+            let mut list = self.downloads.write().await;
+            if let Some(item) = list.iter_mut().find(|d| d.id == download_id) {
+                if item.total_size.is_none() {
+                    item.total_size = Some(total_written);
+                }
+                if let Some(c) = item.chunks.first_mut() {
+                    c.end = total_written.saturating_sub(1);
+                    c.downloaded = total_written;
+                    c.status = "done".to_string();
+                }
+            }
+        }
+
+        Ok(ControlSignal::Run)
+    }
+
+    async fn update_chunk_state(
+        &self,
+        download_id: &str,
+        chunk_id: u8,
+        downloaded: u64,
+        status: &str,
+    ) {
+        let mut list = self.downloads.write().await;
+        if let Some(item) = list.iter_mut().find(|d| d.id == download_id) {
+            if let Some(chunk) = item.chunks.iter_mut().find(|c| c.id == chunk_id) {
+                chunk.downloaded = downloaded;
+                chunk.status = status.to_string();
+            }
+        }
+    }
+
+    async fn add_chunk_progress(
+        &self,
+        download_id: &str,
+        chunk_id: u8,
+        chunk_downloaded: u64,
+        delta: u64,
+    ) {
+        let mut list = self.downloads.write().await;
+        if let Some(item) = list.iter_mut().find(|d| d.id == download_id) {
+            if let Some(chunk) = item.chunks.iter_mut().find(|c| c.id == chunk_id) {
+                chunk.downloaded = chunk_downloaded;
+            }
+            item.downloaded_size = item.downloaded_size.saturating_add(delta);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_url_security() {
+        assert!(validate_url("https://example.com/file.zip").is_ok());
+        assert!(validate_url("http://127.0.0.1:8080/test.iso").is_ok());
+
+        // Reject dangerous / non-HTTP schemes
+        assert!(validate_url("file:///C:/Windows/System32/cmd.exe").is_err());
+        assert!(validate_url("javascript:alert(1)").is_err());
+        assert!(validate_url("ftp://example.com/file.zip").is_err());
+        assert!(validate_url("data:text/plain;base64,SGVsbG8=").is_err());
+        assert!(validate_url("--exec=calc.exe").is_err());
+        assert!(validate_url("").is_err());
+    }
+
+    #[test]
+    fn test_sanitize_filename_traversal_and_reserved() {
+        assert_eq!(sanitize_filename("../../etc/passwd"), "passwd");
+        assert_eq!(sanitize_filename("..\\..\\Windows\\system32\\cmd.exe"), "cmd.exe");
+        assert_eq!(sanitize_filename("normal_file-1.2.zip"), "normal_file-1.2.zip");
+        assert_eq!(sanitize_filename("bad:name*with?chars<>.txt"), "bad_name_with_chars__.txt");
+        assert_eq!(sanitize_filename("CON"), "_CON");
+        assert_eq!(sanitize_filename("con.txt"), "_con.txt");
+        assert_eq!(sanitize_filename("NUL.zip"), "_NUL.zip");
+        assert_eq!(sanitize_filename("..."), "download.bin");
+        assert_eq!(sanitize_filename("   \x00\x07  "), "download.bin");
+    }
+
+    #[test]
+    fn test_split_chunks_coverage_and_bounds() {
+        // Large file: 10 MiB split across 8 connections
+        let total = 10 * 1024 * 1024 + 3;
+        let chunks = split_chunks(total, 8);
+        assert_eq!(chunks.len(), 8);
+        assert_eq!(chunks.first().unwrap().start, 0);
+        assert_eq!(chunks.last().unwrap().end, total - 1);
+
+        let mut covered = 0u64;
+        for i in 0..chunks.len() {
+            if i > 0 {
+                assert_eq!(chunks[i].start, chunks[i - 1].end + 1);
+            }
+            covered += chunks[i].end - chunks[i].start + 1;
+        }
+        assert_eq!(covered, total);
+
+        // Small file (< MIN_CHUNK_SIZE) clamps to 1 chunk
+        let small = split_chunks(1024, 16);
+        assert_eq!(small.len(), 1);
+        assert_eq!(small[0].start, 0);
+        assert_eq!(small[0].end, 1023);
+
+        // Zero-byte file produces empty chunk list
+        assert!(split_chunks(0, 8).is_empty());
+    }
+
+    #[test]
+    fn test_content_disposition_parsing() {
+        assert_eq!(
+            parse_content_disposition_filename("attachment; filename=\"ubuntu-24.04.iso\""),
+            Some("ubuntu-24.04.iso".to_string())
+        );
+        assert_eq!(
+            parse_content_disposition_filename("attachment; filename*=UTF-8''my%20video%20file.mp4"),
+            Some("my video file.mp4".to_string())
+        );
+        assert_eq!(
+            parse_content_disposition_filename("attachment; filename=\"../../evil.exe\""),
+            Some("evil.exe".to_string())
+        );
+    }
+
+    #[test]
+    fn test_categorize_filename() {
+        assert_eq!(categorize_filename("movie.mkv"), "Videos");
+        assert_eq!(categorize_filename("track.flac"), "Audio");
+        assert_eq!(categorize_filename("report.pdf"), "Documents");
+        assert_eq!(categorize_filename("backup.tar.gz"), "Archives");
+        assert_eq!(categorize_filename("installer.msi"), "Programs");
+        assert_eq!(categorize_filename("unknown.xyz"), "Other");
+        assert_eq!(normalize_category("../../Windows/System32"), "Other");
+        assert_eq!(normalize_category("videos"), "Videos");
+        assert_eq!(normalize_category("Archives"), "Archives");
+    }
+
+    #[tokio::test]
+    async fn test_e2e_pause_and_resume_download() {
+        use sha2::{Digest, Sha256};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let payload_len = 1_572_864usize; // 1.5 MiB (4 chunks)
+        let payload: Arc<Vec<u8>> = Arc::new(
+            (0..payload_len)
+                .map(|i| ((i * 19 + 7) % 253) as u8)
+                .collect(),
+        );
+        let expected_sha = hex::encode(Sha256::digest(&payload[..]));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv_payload = Arc::clone(&payload);
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let data = Arc::clone(&srv_payload);
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 4096];
+                    let Ok(n) = socket.read(&mut req_buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let is_head = first_line.starts_with("HEAD ");
+                    let range_hdr = req
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                        .and_then(|l| l.split_once(':').map(|(_, v)| v.trim().to_string()));
+
+                    if is_head {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                            data.len()
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    } else if let Some(r) = range_hdr {
+                        let spec = r.trim_start_matches("bytes=");
+                        let (s_str, e_str) = spec.split_once('-').unwrap_or(("0", ""));
+                        let start: usize = s_str.parse().unwrap_or(0);
+                        let end: usize = if e_str.is_empty() {
+                            data.len() - 1
+                        } else {
+                            e_str.parse().unwrap_or(data.len() - 1).min(data.len() - 1)
+                        };
+                        let slice = &data[start..=end];
+                        let header = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                            start,
+                            end,
+                            data.len(),
+                            slice.len()
+                        );
+                        if socket.write_all(header.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        // Throttle slightly so pause can reliably catch mid-transfer
+                        for chunk in slice.chunks(16 * 1024) {
+                            if socket.write_all(chunk).await.is_err() {
+                                return;
+                            }
+                            tokio::time::sleep(Duration::from_millis(8)).await;
+                        }
+                    }
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let temp_dir = std::env::temp_dir().join(format!("hdm_pause_e2e_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let engine = DownloadEngine::new();
+        let req = AddDownloadRequest {
+            url: format!("http://{}/pause_resume.bin", addr),
+            filename: Some("pause_resume.bin".to_string()),
+            save_dir: Some(temp_dir.to_string_lossy().to_string()),
+            connections: Some(4),
+            category: Some("../../evil".to_string()), // Also verifies allowlist normalization
+            expected_hash: Some(expected_sha.clone()),
+            use_ytdlp: Some(false),
+            headers: None,
+        };
+
+        let added = engine.add_download(req).await.unwrap();
+        assert_eq!(added.category, "Other");
+        let id = added.id.clone();
+
+        // Wait until some bytes have been downloaded mid-flight
+        let mid_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < mid_deadline {
+            if let Some(it) = engine.get_downloads().await.into_iter().find(|d| d.id == id) {
+                if it.downloaded_size >= 64 * 1024 && it.status == "downloading" {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Pause mid-flight
+        engine.pause_download(&id).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let paused_item = engine
+            .get_downloads()
+            .await
+            .into_iter()
+            .find(|d| d.id == id)
+            .expect("Item missing after pause");
+        assert_eq!(paused_item.status, "paused");
+        assert!(paused_item.downloaded_size > 0);
+        assert!(paused_item.downloaded_size < payload_len as u64);
+
+        // Resume and wait for completion + SHA-256 verification
+        engine.resume_download(&id).await.unwrap();
+
+        let done_deadline = Instant::now() + Duration::from_secs(20);
+        let mut final_item = None;
+        while Instant::now() < done_deadline {
+            if let Some(it) = engine.get_downloads().await.into_iter().find(|d| d.id == id) {
+                if it.status == "completed" || it.status == "error" {
+                    final_item = Some(it);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let item = final_item.expect("Resumed download did not finish in time");
+        assert_eq!(item.status, "completed", "error: {:?}", item.error);
+        assert_eq!(item.downloaded_size, payload_len as u64);
+        assert_eq!(item.sha256.as_deref(), Some(expected_sha.as_str()));
+        assert_eq!(item.hash_matched, Some(true));
+
+        let _ = engine.cancel_download(&id, true).await;
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_e2e_multi_chunk_range_download_and_hash_verify() {
+        use sha2::{Digest, Sha256};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Generate 1.5 MiB deterministic payload so 4 chunks (>= 256 KiB each) are spawned
+        let payload_len = 1_572_864usize;
+        let payload: Arc<Vec<u8>> = Arc::new(
+            (0..payload_len)
+                .map(|i| ((i * 31 + 17) % 251) as u8)
+                .collect(),
+        );
+        let expected_sha = hex::encode(Sha256::digest(&payload[..]));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv_payload = Arc::clone(&payload);
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let data = Arc::clone(&srv_payload);
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 4096];
+                    let Ok(n) = socket.read(&mut req_buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let is_head = first_line.starts_with("HEAD ");
+                    let range_hdr = req
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                        .and_then(|l| l.split_once(':').map(|(_, v)| v.trim().to_string()));
+
+                    if is_head {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nContent-Disposition: attachment; filename=\"e2e_test.bin\"\r\nConnection: close\r\n\r\n",
+                            data.len()
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    } else if let Some(r) = range_hdr {
+                        // Parse "bytes=start-end"
+                        let spec = r.trim_start_matches("bytes=");
+                        let (s_str, e_str) = spec.split_once('-').unwrap_or(("0", ""));
+                        let start: usize = s_str.parse().unwrap_or(0);
+                        let end: usize = if e_str.is_empty() {
+                            data.len() - 1
+                        } else {
+                            e_str.parse().unwrap_or(data.len() - 1).min(data.len() - 1)
+                        };
+                        let slice = &data[start..=end];
+                        let header = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                            start,
+                            end,
+                            data.len(),
+                            slice.len()
+                        );
+                        let _ = socket.write_all(header.as_bytes()).await;
+                        let _ = socket.write_all(slice).await;
+                    } else {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                            data.len()
+                        );
+                        let _ = socket.write_all(header.as_bytes()).await;
+                        let _ = socket.write_all(&data).await;
+                    }
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let temp_dir = std::env::temp_dir().join(format!("hdm_e2e_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let engine = DownloadEngine::new();
+        let req = AddDownloadRequest {
+            url: format!("http://{}/e2e_test.bin", addr),
+            filename: Some("e2e_test.bin".to_string()),
+            save_dir: Some(temp_dir.to_string_lossy().to_string()),
+            connections: Some(4),
+            category: Some("Other".to_string()),
+            expected_hash: Some(expected_sha.clone()),
+            use_ytdlp: Some(false),
+            headers: None,
+        };
+
+        let added = engine.add_download(req).await.unwrap();
+        let id = added.id.clone();
+
+        // Poll until completed (max 15s)
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut final_item = None;
+        while Instant::now() < deadline {
+            if let Some(it) = engine.get_downloads().await.into_iter().find(|d| d.id == id) {
+                if it.status == "completed" || it.status == "error" {
+                    final_item = Some(it);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let item = final_item.expect("Download did not finish before timeout");
+        assert_eq!(item.status, "completed", "error: {:?}", item.error);
+        assert_eq!(item.resumable, true);
+        assert_eq!(item.chunks.len(), 4);
+        assert_eq!(item.downloaded_size, payload_len as u64);
+        assert_eq!(item.sha256.as_deref(), Some(expected_sha.as_str()));
+        assert_eq!(item.hash_matched, Some(true));
+
+        // Cleanup
+        let _ = engine.cancel_download(&id, true).await;
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        server_task.abort();
+    }
+}

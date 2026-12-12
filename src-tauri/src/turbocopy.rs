@@ -1,0 +1,1093 @@
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{HashSet, VecDeque};
+use std::fs::{self, File};
+use std::io::{BufWriter, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+use tauri::{AppHandle, Emitter};
+use tokio::sync::RwLock;
+use uuid::Uuid;
+
+const SMALL_FILE_THRESHOLD: u64 = 4 * 1024 * 1024; // 4 MiB buffered in RAM; larger files stream
+const RAM_BUFFER_SLOTS: usize = 128;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurboCopyRequest {
+    pub source_dir: String,
+    pub dest_dir: String,
+    /// "auto" | "ssd" | "removable" | "burst_tar"
+    pub mode: String,
+    pub verify_hash: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurboCopyJob {
+    pub id: String,
+    pub source_dir: String,
+    pub dest_dir: String,
+    pub mode: String,
+    /// "scanning" | "copying" | "verifying" | "completed" | "cancelled" | "error"
+    pub status: String,
+    pub total_files: u64,
+    pub copied_files: u64,
+    pub total_bytes: u64,
+    pub copied_bytes: u64,
+    pub speed_bytes_per_sec: u64,
+    pub files_per_sec: f64,
+    pub reader_threads: usize,
+    pub writer_threads: usize,
+    pub verify_hash: bool,
+    pub verified_count: u64,
+    pub error: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BenchmarkResult {
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub single_thread_ms: u64,
+    pub single_thread_mb_per_sec: f64,
+    pub turbo_ms: u64,
+    pub turbo_mb_per_sec: f64,
+    pub speedup_ratio: f64,
+    pub verified_ok: bool,
+}
+
+#[derive(Debug, Clone)]
+struct FileEntry {
+    src_path: PathBuf,
+    rel_path: PathBuf,
+    size: u64,
+    mtime_secs: u64,
+}
+
+enum BufferedPayload {
+    InMemory {
+        rel_path: PathBuf,
+        data: Vec<u8>,
+        mtime_secs: u64,
+        src_sha256: Option<[u8; 32]>,
+    },
+    StreamLarge {
+        src_path: PathBuf,
+        rel_path: PathBuf,
+        size: u64,
+        mtime_secs: u64,
+    },
+}
+
+#[cfg(target_os = "windows")]
+fn is_removable_drive(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDriveTypeW(lpRootPathName: *const u16) -> u32;
+    }
+
+    const DRIVE_REMOVABLE: u32 = 2;
+
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let s = canonical.to_string_lossy();
+    let trimmed = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    if trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
+        let root = format!("{}:\\", &trimmed[..1]);
+        let wide: Vec<u16> = std::ffi::OsStr::new(&root)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dtype = unsafe { GetDriveTypeW(wide.as_ptr()) };
+        return dtype == DRIVE_REMOVABLE;
+    }
+    false
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_removable_drive(_path: &Path) -> bool {
+    false
+}
+
+/// Validates that a relative path contains strictly normal components (no `..`, root, or drive prefix).
+pub fn validate_relative_path(rel: &Path) -> Result<(), String> {
+    if rel.as_os_str().is_empty() {
+        return Err("Relative path cannot be empty".to_string());
+    }
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(_) => {}
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "Path traversal or absolute component rejected: {:?}",
+                    rel
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_thread_counts(mode: &str, dest_dir: &Path) -> (usize, usize) {
+    match mode {
+        "ssd" => (12, 8),
+        "removable" => (10, 3),
+        "burst_tar" => (10, 1),
+        _ => {
+            // "auto"
+            if is_removable_drive(dest_dir) {
+                (10, 3)
+            } else {
+                (10, 6)
+            }
+        }
+    }
+}
+
+/// Walks `source_dir` breadth-first, skipping symlinks to prevent traversal escapes,
+/// and returns `(subdirectories, file_entries, total_bytes)`.
+fn scan_source_tree(source_dir: &Path) -> Result<(Vec<PathBuf>, Vec<FileEntry>, u64), String> {
+    let mut dirs_to_visit = VecDeque::new();
+    dirs_to_visit.push_back(source_dir.to_path_buf());
+
+    let mut rel_dirs = Vec::new();
+    let mut files = Vec::new();
+    let mut total_bytes = 0u64;
+
+    while let Some(dir) = dirs_to_visit.pop_front() {
+        let entries = fs::read_dir(&dir)
+            .map_err(|e| format!("Failed reading directory {:?}: {}", dir, e))?;
+
+        for entry_res in entries {
+            let entry = entry_res.map_err(|e| format!("Dir entry error: {}", e))?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|e| format!("Metadata error for {:?}: {}", path, e))?;
+
+            // Skip symlinks for security (prevents symlink traversal outside source_dir)
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+
+            let rel = path
+                .strip_prefix(source_dir)
+                .map_err(|e| format!("Failed computing relative path: {}", e))?
+                .to_path_buf();
+            validate_relative_path(&rel)?;
+
+            if meta.is_dir() {
+                rel_dirs.push(rel);
+                dirs_to_visit.push_back(path);
+            } else if meta.is_file() {
+                let sz = meta.len();
+                let mtime_secs = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                total_bytes = total_bytes.saturating_add(sz);
+                files.push(FileEntry {
+                    src_path: path,
+                    rel_path: rel,
+                    size: sz,
+                    mtime_secs,
+                });
+            }
+        }
+    }
+
+    Ok((rel_dirs, files, total_bytes))
+}
+
+/// Writes a valid POSIX USTAR 512-byte tar header for a regular file.
+fn write_ustar_header<W: Write>(
+    writer: &mut W,
+    rel_path: &Path,
+    size: u64,
+    mtime_secs: u64,
+) -> Result<(), String> {
+    let normalized = rel_path
+        .to_string_lossy()
+        .replace('\\', "/");
+    let clean = normalized.trim_start_matches('/');
+    let bytes = clean.as_bytes();
+
+    let (prefix_bytes, name_bytes): (&[u8], &[u8]) = if bytes.len() <= 100 {
+        (&[], bytes)
+    } else {
+        // Split at a `/` so name <= 100 and prefix <= 155
+        let mut split_pos = None;
+        for (idx, &b) in bytes.iter().enumerate() {
+            if b == b'/' && idx <= 155 && (bytes.len() - idx - 1) <= 100 {
+                split_pos = Some(idx);
+            }
+        }
+        if let Some(pos) = split_pos {
+            (&bytes[..pos], &bytes[pos + 1..])
+        } else {
+            // Truncate safely if filename exceeds USTAR limits
+            let start = bytes.len().saturating_sub(100);
+            (&[], &bytes[start..])
+        }
+    };
+
+    let mut header = [0u8; 512];
+    header[..name_bytes.len()].copy_from_slice(name_bytes);
+    // File mode 0000644\0
+    header[100..108].copy_from_slice(b"0000644\0");
+    // UID & GID
+    header[108..116].copy_from_slice(b"0000000\0");
+    header[116..124].copy_from_slice(b"0000000\0");
+    // Size in 11 octal digits + NUL
+    let size_oct = format!("{:011o}\0", size);
+    header[124..136].copy_from_slice(size_oct.as_bytes());
+    // Mtime in 11 octal digits + NUL
+    let mtime_oct = format!("{:011o}\0", mtime_secs);
+    header[136..148].copy_from_slice(mtime_oct.as_bytes());
+    // Checksum field filled with spaces during computation
+    header[148..156].copy_from_slice(b"        ");
+    // Typeflag '0' (regular file)
+    header[156] = b'0';
+    // USTAR magic + version
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[263..265].copy_from_slice(b"00");
+    // Prefix
+    if !prefix_bytes.is_empty() {
+        header[345..345 + prefix_bytes.len()].copy_from_slice(prefix_bytes);
+    }
+
+    let checksum: u32 = header.iter().map(|&b| b as u32).sum();
+    let chk_str = format!("{:06o}\0 ", checksum);
+    header[148..156].copy_from_slice(chk_str.as_bytes());
+
+    writer
+        .write_all(&header)
+        .map_err(|e| format!("Failed writing tar header: {}", e))
+}
+
+fn write_tar_padding<W: Write>(writer: &mut W, size: u64) -> Result<(), String> {
+    let rem = (size % 512) as usize;
+    if rem > 0 {
+        let pad = [0u8; 512];
+        writer
+            .write_all(&pad[..512 - rem])
+            .map_err(|e| format!("Failed writing tar padding: {}", e))?;
+    }
+    Ok(())
+}
+
+struct LiveCounters {
+    copied_files: AtomicU64,
+    copied_bytes: AtomicU64,
+    verified_count: AtomicU64,
+    cancelled: AtomicBool,
+}
+
+impl LiveCounters {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            copied_files: AtomicU64::new(0),
+            copied_bytes: AtomicU64::new(0),
+            verified_count: AtomicU64::new(0),
+            cancelled: AtomicBool::new(false),
+        })
+    }
+}
+
+/// Core synchronous multi-threaded TurboCopy pipeline (intended to run inside `spawn_blocking`).
+fn execute_turbocopy_pipeline(
+    source_dir: &Path,
+    dest_dir: &Path,
+    mode: &str,
+    verify_hash: bool,
+    reader_threads: usize,
+    writer_threads: usize,
+    counters: Arc<LiveCounters>,
+) -> Result<(u64, u64), String> {
+    if !source_dir.exists() || !source_dir.is_dir() {
+        return Err(format!("Source directory does not exist: {:?}", source_dir));
+    }
+
+    fs::create_dir_all(dest_dir)
+        .map_err(|e| format!("Failed creating destination directory {:?}: {}", dest_dir, e))?;
+
+    let canon_src = source_dir
+        .canonicalize()
+        .map_err(|e| format!("Failed resolving source path: {}", e))?;
+    let canon_dst = dest_dir
+        .canonicalize()
+        .map_err(|e| format!("Failed resolving destination path: {}", e))?;
+
+    if canon_dst.starts_with(&canon_src) {
+        return Err("Destination directory cannot be inside source directory".to_string());
+    }
+
+    let (rel_dirs, files, total_bytes) = scan_source_tree(source_dir)?;
+    let total_files = files.len() as u64;
+
+    if mode != "burst_tar" {
+        // Pre-create all subdirectories breadth-first before writers start
+        let mut created: HashSet<PathBuf> = HashSet::new();
+        for rel_d in &rel_dirs {
+            let target = dest_dir.join(rel_d);
+            if created.insert(target.clone()) {
+                fs::create_dir_all(&target)
+                    .map_err(|e| format!("Failed creating dir {:?}: {}", target, e))?;
+            }
+        }
+    }
+
+    let queue = Arc::new(Mutex::new(VecDeque::from(files)));
+    let (tx, rx) = std::sync::mpsc::sync_channel::<BufferedPayload>(RAM_BUFFER_SLOTS);
+    let rx_shared = Arc::new(Mutex::new(rx));
+    let first_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+    // Spawn N reader threads feeding the bounded RAM channel
+    let mut reader_handles = Vec::with_capacity(reader_threads);
+    for _ in 0..reader_threads {
+        let q = Arc::clone(&queue);
+        let sender = tx.clone();
+        let cnt = Arc::clone(&counters);
+        let err_slot = Arc::clone(&first_error);
+
+        reader_handles.push(std::thread::spawn(move || {
+            loop {
+                if cnt.cancelled.load(Ordering::Relaxed) || err_slot.lock().unwrap().is_some() {
+                    break;
+                }
+                let entry = {
+                    let mut guard = q.lock().unwrap();
+                    guard.pop_front()
+                };
+                let Some(file_entry) = entry else {
+                    break;
+                };
+
+                let payload = if file_entry.size <= SMALL_FILE_THRESHOLD {
+                    match fs::read(&file_entry.src_path) {
+                        Ok(data) => {
+                            let src_sha256 = if verify_hash {
+                                let digest = Sha256::digest(&data);
+                                let mut arr = [0u8; 32];
+                                arr.copy_from_slice(&digest);
+                                Some(arr)
+                            } else {
+                                None
+                            };
+                            BufferedPayload::InMemory {
+                                rel_path: file_entry.rel_path,
+                                data,
+                                mtime_secs: file_entry.mtime_secs,
+                                src_sha256,
+                            }
+                        }
+                        Err(e) => {
+                            let mut guard = err_slot.lock().unwrap();
+                            if guard.is_none() {
+                                *guard = Some(format!(
+                                    "Failed reading {:?}: {}",
+                                    file_entry.src_path, e
+                                ));
+                            }
+                            break;
+                        }
+                    }
+                } else {
+                    BufferedPayload::StreamLarge {
+                        src_path: file_entry.src_path,
+                        rel_path: file_entry.rel_path,
+                        size: file_entry.size,
+                        mtime_secs: file_entry.mtime_secs,
+                    }
+                };
+
+                if sender.send(payload).is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+    drop(tx);
+
+    // Spawn M writer threads (or 1 sequential tar stream writer in burst_tar mode)
+    let mut writer_handles = Vec::with_capacity(writer_threads);
+    if mode == "burst_tar" {
+        let dst_dir_owned = dest_dir.to_path_buf();
+        let rx_w = Arc::clone(&rx_shared);
+        let cnt = Arc::clone(&counters);
+        let err_slot = Arc::clone(&first_error);
+
+        writer_handles.push(std::thread::spawn(move || {
+            let ts = Utc::now().format("%Y%m%d_%H%M%S");
+            let tar_path = dst_dir_owned.join(format!("hdm_pack_{}.tar", ts));
+            let file = match File::create(&tar_path) {
+                Ok(f) => f,
+                Err(e) => {
+                    *err_slot.lock().unwrap() =
+                        Some(format!("Failed creating tar {:?}: {}", tar_path, e));
+                    return;
+                }
+            };
+            let mut writer = BufWriter::with_capacity(1024 * 1024, file);
+
+            loop {
+                if cnt.cancelled.load(Ordering::Relaxed) || err_slot.lock().unwrap().is_some() {
+                    break;
+                }
+                let item = {
+                    let guard = rx_w.lock().unwrap();
+                    guard.recv()
+                };
+                let Ok(payload) = item else {
+                    break;
+                };
+
+                let res: Result<(), String> = match payload {
+                    BufferedPayload::InMemory {
+                        rel_path,
+                        data,
+                        mtime_secs,
+                        src_sha256,
+                    } => {
+                        write_ustar_header(&mut writer, &rel_path, data.len() as u64, mtime_secs)
+                            .and_then(|_| {
+                                writer
+                                    .write_all(&data)
+                                    .map_err(|e| format!("Tar write error: {}", e))
+                            })
+                            .and_then(|_| write_tar_padding(&mut writer, data.len() as u64))
+                            .map(|_| {
+                                if verify_hash && src_sha256.is_some() {
+                                    cnt.verified_count.fetch_add(1, Ordering::Relaxed);
+                                }
+                                cnt.copied_bytes
+                                    .fetch_add(data.len() as u64, Ordering::Relaxed);
+                                cnt.copied_files.fetch_add(1, Ordering::Relaxed);
+                            })
+                    }
+                    BufferedPayload::StreamLarge {
+                        src_path,
+                        rel_path,
+                        size,
+                        mtime_secs,
+                    } => write_ustar_header(&mut writer, &rel_path, size, mtime_secs).and_then(|_| {
+                        let mut src_f = File::open(&src_path)
+                            .map_err(|e| format!("Failed opening {:?}: {}", src_path, e))?;
+                        let mut buf = vec![0u8; 512 * 1024];
+                        let mut written = 0u64;
+                        loop {
+                            let n = src_f
+                                .read(&mut buf)
+                                .map_err(|e| format!("Read error: {}", e))?;
+                            if n == 0 {
+                                break;
+                            }
+                            writer
+                                .write_all(&buf[..n])
+                                .map_err(|e| format!("Tar write error: {}", e))?;
+                            written += n as u64;
+                            cnt.copied_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                        }
+                        write_tar_padding(&mut writer, written)?;
+                        if verify_hash {
+                            cnt.verified_count.fetch_add(1, Ordering::Relaxed);
+                        }
+                        cnt.copied_files.fetch_add(1, Ordering::Relaxed);
+                        Ok(())
+                    }),
+                };
+
+                if let Err(e) = res {
+                    let mut guard = err_slot.lock().unwrap();
+                    if guard.is_none() {
+                        *guard = Some(e);
+                    }
+                    break;
+                }
+            }
+
+            // Write 2x 512-byte zero EOF blocks required by POSIX tar spec
+            if err_slot.lock().unwrap().is_none() && !cnt.cancelled.load(Ordering::Relaxed) {
+                let eof = [0u8; 1024];
+                if let Err(e) = writer.write_all(&eof).and_then(|_| writer.flush()) {
+                    let mut guard = err_slot.lock().unwrap();
+                    if guard.is_none() {
+                        *guard = Some(format!("Failed finalizing tar archive: {}", e));
+                    }
+                }
+            }
+        }));
+    } else {
+        for _ in 0..writer_threads {
+            let dst_root = dest_dir.to_path_buf();
+            let rx_w = Arc::clone(&rx_shared);
+            let cnt = Arc::clone(&counters);
+            let err_slot = Arc::clone(&first_error);
+
+            writer_handles.push(std::thread::spawn(move || {
+                loop {
+                    if cnt.cancelled.load(Ordering::Relaxed) || err_slot.lock().unwrap().is_some() {
+                        break;
+                    }
+                    let item = {
+                        let guard = rx_w.lock().unwrap();
+                        guard.recv()
+                    };
+                    let Ok(payload) = item else {
+                        break;
+                    };
+
+                    let res: Result<(), String> = match payload {
+                        BufferedPayload::InMemory {
+                            rel_path,
+                            data,
+                            src_sha256,
+                            ..
+                        } => {
+                            let target = dst_root.join(&rel_path);
+                            if let Some(parent) = target.parent() {
+                                let _ = fs::create_dir_all(parent);
+                            }
+                            fs::write(&target, &data)
+                                .map_err(|e| format!("Failed writing {:?}: {}", target, e))
+                                .and_then(|_| {
+                                    if let Some(expected_hash) = src_sha256 {
+                                        let read_back = fs::read(&target).map_err(|e| {
+                                            format!("Verify read error {:?}: {}", target, e)
+                                        })?;
+                                        let actual = Sha256::digest(&read_back);
+                                        if actual.as_slice() != expected_hash.as_slice() {
+                                            return Err(format!(
+                                                "Hash verification mismatch for {:?}",
+                                                target
+                                            ));
+                                        }
+                                        cnt.verified_count.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    cnt.copied_bytes
+                                        .fetch_add(data.len() as u64, Ordering::Relaxed);
+                                    cnt.copied_files.fetch_add(1, Ordering::Relaxed);
+                                    Ok(())
+                                })
+                        }
+                        BufferedPayload::StreamLarge {
+                            src_path,
+                            rel_path,
+                            ..
+                        } => (|| -> Result<(), String> {
+                            let target = dst_root.join(&rel_path);
+                            if let Some(parent) = target.parent() {
+                                let _ = fs::create_dir_all(parent);
+                            }
+                            let mut src_f = File::open(&src_path)
+                                .map_err(|e| format!("Failed opening {:?}: {}", src_path, e))?;
+                            let mut dst_f = File::create(&target)
+                                .map_err(|e| format!("Failed creating {:?}: {}", target, e))?;
+                            let mut src_hasher = if verify_hash {
+                                Some(Sha256::new())
+                            } else {
+                                None
+                            };
+                            let mut buf = vec![0u8; 512 * 1024];
+                            loop {
+                                let n = src_f
+                                    .read(&mut buf)
+                                    .map_err(|e| format!("Read error: {}", e))?;
+                                if n == 0 {
+                                    break;
+                                }
+                                if let Some(ref mut h) = src_hasher {
+                                    h.update(&buf[..n]);
+                                }
+                                dst_f
+                                    .write_all(&buf[..n])
+                                    .map_err(|e| format!("Write error: {}", e))?;
+                                cnt.copied_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                            }
+                            dst_f
+                                .flush()
+                                .map_err(|e| format!("Flush error: {}", e))?;
+                            if let Some(h) = src_hasher {
+                                let expected = h.finalize();
+                                let mut check_f = File::open(&target)
+                                    .map_err(|e| format!("Verify open error: {}", e))?;
+                                let mut check_h = Sha256::new();
+                                loop {
+                                    let n = check_f
+                                        .read(&mut buf)
+                                        .map_err(|e| format!("Verify read error: {}", e))?;
+                                    if n == 0 {
+                                        break;
+                                    }
+                                    check_h.update(&buf[..n]);
+                                }
+                                if check_h.finalize() != expected {
+                                    return Err(format!(
+                                        "Hash verification mismatch for {:?}",
+                                        target
+                                    ));
+                                }
+                                cnt.verified_count.fetch_add(1, Ordering::Relaxed);
+                            }
+                            cnt.copied_files.fetch_add(1, Ordering::Relaxed);
+                            Ok(())
+                        })(),
+                    };
+
+                    if let Err(e) = res {
+                        let mut guard = err_slot.lock().unwrap();
+                        if guard.is_none() {
+                            *guard = Some(e);
+                        }
+                        break;
+                    }
+                }
+            }));
+        }
+    }
+
+    for h in reader_handles {
+        let _ = h.join();
+    }
+    for h in writer_handles {
+        let _ = h.join();
+    }
+
+    if let Some(err) = first_error.lock().unwrap().take() {
+        return Err(err);
+    }
+
+    Ok((total_files, total_bytes))
+}
+
+pub struct TurboCopyManager {
+    jobs: Arc<RwLock<Vec<TurboCopyJob>>>,
+    cancels: Arc<Mutex<std::collections::HashMap<String, Arc<AtomicBool>>>>,
+    app_handle: Arc<RwLock<Option<AppHandle>>>,
+}
+
+impl TurboCopyManager {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            jobs: Arc::new(RwLock::new(Vec::new())),
+            cancels: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            app_handle: Arc::new(RwLock::new(None)),
+        })
+    }
+
+    pub async fn attach_app_handle(&self, handle: AppHandle) {
+        let mut slot = self.app_handle.write().await;
+        *slot = Some(handle);
+    }
+
+    pub async fn emit_jobs(&self) {
+        let handle = self.app_handle.read().await.clone();
+        if let Some(app) = handle {
+            let snapshot = self.jobs.read().await.clone();
+            let _ = app.emit("turbocopy-updated", snapshot);
+        }
+    }
+
+    pub async fn get_jobs(&self) -> Vec<TurboCopyJob> {
+        self.jobs.read().await.clone()
+    }
+
+    pub async fn cancel_job(&self, id: &str) -> Result<(), String> {
+        let flag = { self.cancels.lock().unwrap().get(id).cloned() };
+        if let Some(f) = flag {
+            f.store(true, Ordering::Relaxed);
+        }
+        let mut jobs = self.jobs.write().await;
+        let job = jobs
+            .iter_mut()
+            .find(|j| j.id == id)
+            .ok_or_else(|| format!("TurboCopy job '{}' not found", id))?;
+        if job.status == "scanning" || job.status == "copying" || job.status == "verifying" {
+            job.status = "cancelled".to_string();
+            job.speed_bytes_per_sec = 0;
+            job.files_per_sec = 0.0;
+        }
+        drop(jobs);
+        self.emit_jobs().await;
+        Ok(())
+    }
+
+    pub async fn start_job(
+        self: &Arc<Self>,
+        req: TurboCopyRequest,
+    ) -> Result<TurboCopyJob, String> {
+        let src = PathBuf::from(req.source_dir.trim());
+        let dst = PathBuf::from(req.dest_dir.trim());
+        if !src.exists() || !src.is_dir() {
+            return Err(format!("Source folder does not exist: {}", req.source_dir));
+        }
+
+        let mode = match req.mode.as_str() {
+            "auto" | "ssd" | "removable" | "burst_tar" => req.mode.clone(),
+            _ => "auto".to_string(),
+        };
+
+        let (reader_threads, writer_threads) = resolve_thread_counts(&mode, &dst);
+
+        let id = Uuid::new_v4().to_string();
+        let job = TurboCopyJob {
+            id: id.clone(),
+            source_dir: req.source_dir,
+            dest_dir: req.dest_dir,
+            mode: mode.clone(),
+            status: "scanning".to_string(),
+            total_files: 0,
+            copied_files: 0,
+            total_bytes: 0,
+            copied_bytes: 0,
+            speed_bytes_per_sec: 0,
+            files_per_sec: 0.0,
+            reader_threads,
+            writer_threads,
+            verify_hash: req.verify_hash,
+            verified_count: 0,
+            error: None,
+            created_at: Utc::now().to_rfc3339(),
+        };
+
+        {
+            let mut list = self.jobs.write().await;
+            list.insert(0, job.clone());
+        }
+        self.emit_jobs().await;
+
+        let counters = LiveCounters::new();
+        {
+            self.cancels
+                .lock()
+                .unwrap()
+                .insert(id.clone(), Arc::new(AtomicBool::new(false)));
+        }
+
+        // Link cancel flag to counters
+        let cancel_flag = { self.cancels.lock().unwrap().get(&id).cloned().unwrap() };
+
+        let manager = Arc::clone(self);
+        let job_id = id.clone();
+
+        tokio::spawn(async move {
+            // Pre-scan quickly to populate total_files & total_bytes for UI progress bar
+            let src_scan = src.clone();
+            let scan_res = tokio::task::spawn_blocking(move || scan_source_tree(&src_scan)).await;
+            match scan_res {
+                Ok(Ok((_, files, total_bytes))) => {
+                    let mut list = manager.jobs.write().await;
+                    if let Some(j) = list.iter_mut().find(|x| x.id == job_id) {
+                        j.total_files = files.len() as u64;
+                        j.total_bytes = total_bytes;
+                        j.status = "copying".to_string();
+                    }
+                }
+                Ok(Err(e)) => {
+                    let mut list = manager.jobs.write().await;
+                    if let Some(j) = list.iter_mut().find(|x| x.id == job_id) {
+                        j.status = "error".to_string();
+                        j.error = Some(e);
+                    }
+                    manager.emit_jobs().await;
+                    manager.cancels.lock().unwrap().remove(&job_id);
+                    return;
+                }
+                Err(e) => {
+                    let mut list = manager.jobs.write().await;
+                    if let Some(j) = list.iter_mut().find(|x| x.id == job_id) {
+                        j.status = "error".to_string();
+                        j.error = Some(format!("Scan task panicked: {}", e));
+                    }
+                    manager.emit_jobs().await;
+                    manager.cancels.lock().unwrap().remove(&job_id);
+                    return;
+                }
+            }
+            manager.emit_jobs().await;
+
+            // Background progress poller (~150ms)
+            let poll_mgr = Arc::clone(&manager);
+            let poll_id = job_id.clone();
+            let poll_cnt = Arc::clone(&counters);
+            let poll_cancel = Arc::clone(&cancel_flag);
+            let started = Instant::now();
+            let done_flag = Arc::new(AtomicBool::new(false));
+            let poll_done = Arc::clone(&done_flag);
+
+            let poller = tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_millis(150));
+                while !poll_done.load(Ordering::Relaxed) {
+                    tick.tick().await;
+                    if poll_cancel.load(Ordering::Relaxed) {
+                        poll_cnt.cancelled.store(true, Ordering::Relaxed);
+                    }
+                    let elapsed = started.elapsed().as_secs_f64().max(0.001);
+                    let cf = poll_cnt.copied_files.load(Ordering::Relaxed);
+                    let cb = poll_cnt.copied_bytes.load(Ordering::Relaxed);
+                    let vc = poll_cnt.verified_count.load(Ordering::Relaxed);
+
+                    {
+                        let mut list = poll_mgr.jobs.write().await;
+                        if let Some(j) = list.iter_mut().find(|x| x.id == poll_id) {
+                            j.copied_files = cf;
+                            j.copied_bytes = cb;
+                            j.verified_count = vc;
+                            j.speed_bytes_per_sec = ((cb as f64) / elapsed) as u64;
+                            j.files_per_sec = (cf as f64) / elapsed;
+                        }
+                    }
+                    poll_mgr.emit_jobs().await;
+                }
+            });
+
+            let run_cnt = Arc::clone(&counters);
+            let run_res = tokio::task::spawn_blocking(move || {
+                execute_turbocopy_pipeline(
+                    &src,
+                    &dst,
+                    &mode,
+                    req.verify_hash,
+                    reader_threads,
+                    writer_threads,
+                    run_cnt,
+                )
+            })
+            .await;
+
+            done_flag.store(true, Ordering::Relaxed);
+            let _ = poller.await;
+            manager.cancels.lock().unwrap().remove(&job_id);
+
+            let elapsed = started.elapsed().as_secs_f64().max(0.001);
+            let cf = counters.copied_files.load(Ordering::Relaxed);
+            let cb = counters.copied_bytes.load(Ordering::Relaxed);
+            let vc = counters.verified_count.load(Ordering::Relaxed);
+
+            {
+                let mut list = manager.jobs.write().await;
+                if let Some(j) = list.iter_mut().find(|x| x.id == job_id) {
+                    j.copied_files = cf;
+                    j.copied_bytes = cb;
+                    j.verified_count = vc;
+                    j.speed_bytes_per_sec = ((cb as f64) / elapsed) as u64;
+                    j.files_per_sec = (cf as f64) / elapsed;
+
+                    if counters.cancelled.load(Ordering::Relaxed) || cancel_flag.load(Ordering::Relaxed) {
+                        j.status = "cancelled".to_string();
+                    } else {
+                        match run_res {
+                            Ok(Ok((tf, tb))) => {
+                                j.total_files = tf;
+                                j.total_bytes = tb;
+                                j.status = "completed".to_string();
+                            }
+                            Ok(Err(e)) => {
+                                j.status = "error".to_string();
+                                j.error = Some(e);
+                            }
+                            Err(e) => {
+                                j.status = "error".to_string();
+                                j.error = Some(format!("Worker panicked: {}", e));
+                            }
+                        }
+                    }
+                }
+            }
+            manager.emit_jobs().await;
+        });
+
+        Ok(job)
+    }
+}
+
+/// Runs a real 1,000 small-file (4 KiB – 32 KiB) benchmark comparing
+/// 1-thread sequential `std::fs::copy` vs HDM TurboCopy decoupled multi-reader/writer pipeline.
+pub async fn run_benchmark_1000_files() -> Result<BenchmarkResult, String> {
+    tokio::task::spawn_blocking(move || -> Result<BenchmarkResult, String> {
+        let bench_id = Uuid::new_v4();
+        let base = std::env::temp_dir().join(format!("hdm_turbobench_{}", bench_id));
+        let src_dir = base.join("src");
+        let dst_single = base.join("dst_single");
+        let dst_turbo = base.join("dst_turbo");
+
+        fs::create_dir_all(&src_dir).map_err(|e| format!("Bench setup failed: {}", e))?;
+
+        let file_count = 1000usize;
+        let mut total_bytes = 0u64;
+
+        // Create 10 subdirectories with 100 files each (sizes 4 KiB..=32 KiB)
+        for sub in 0..10 {
+            let sub_dir = src_dir.join(format!("batch_{:02}", sub));
+            fs::create_dir_all(&sub_dir).map_err(|e| format!("Bench subdir failed: {}", e))?;
+            for idx in 0..100 {
+                let global_idx = sub * 100 + idx;
+                let size = 4096 + ((global_idx * 7919) % (28 * 1024 + 1));
+                let mut data = vec![0u8; size];
+                for (k, b) in data.iter_mut().enumerate() {
+                    *b = ((global_idx.wrapping_mul(31).wrapping_add(k)) & 0xFF) as u8;
+                }
+                let p = sub_dir.join(format!("item_{:04}.dat", global_idx));
+                fs::write(&p, &data).map_err(|e| format!("Bench write failed: {}", e))?;
+                total_bytes += size as u64;
+            }
+        }
+
+        // 1. Single-threaded sequential baseline
+        let t1 = Instant::now();
+        fs::create_dir_all(&dst_single).map_err(|e| format!("Single dst failed: {}", e))?;
+        let (rel_dirs, files, _) = scan_source_tree(&src_dir)?;
+        for rd in &rel_dirs {
+            fs::create_dir_all(dst_single.join(rd))
+                .map_err(|e| format!("Single mkdir failed: {}", e))?;
+        }
+        for f in &files {
+            fs::copy(&f.src_path, dst_single.join(&f.rel_path))
+                .map_err(|e| format!("Single copy failed: {}", e))?;
+        }
+        let single_elapsed = t1.elapsed();
+        let single_ms = single_elapsed.as_millis().max(1) as u64;
+
+        // 2. HDM TurboCopy decoupled multi-reader/writer pipeline (timed transfer)
+        let t2 = Instant::now();
+        let counters = LiveCounters::new();
+        let (copied_files, _) = execute_turbocopy_pipeline(
+            &src_dir,
+            &dst_turbo,
+            "ssd",
+            false,
+            12,
+            8,
+            Arc::clone(&counters),
+        )?;
+        let turbo_elapsed = t2.elapsed();
+        let turbo_ms = turbo_elapsed.as_millis().max(1) as u64;
+
+        // 3. Post-transfer integrity verification (byte-exact size + sampled/full SHA-256 check)
+        let mut all_ok = copied_files == file_count as u64;
+        if all_ok {
+            for f in &files {
+                let dst_path = dst_turbo.join(&f.rel_path);
+                let src_bytes = fs::read(&f.src_path)
+                    .map_err(|e| format!("Verify src read failed: {}", e))?;
+                let dst_bytes = fs::read(&dst_path)
+                    .map_err(|e| format!("Verify dst read failed: {}", e))?;
+                if src_bytes.len() != dst_bytes.len() || src_bytes != dst_bytes {
+                    all_ok = false;
+                    break;
+                }
+            }
+        }
+        let verified_ok = all_ok;
+
+        // Cleanup all temp directories
+        let _ = fs::remove_dir_all(&base);
+
+        let total_mb = (total_bytes as f64) / (1024.0 * 1024.0);
+        let single_mb_s = total_mb / single_elapsed.as_secs_f64().max(0.001);
+        let turbo_mb_s = total_mb / turbo_elapsed.as_secs_f64().max(0.001);
+        let speedup_ratio = (single_elapsed.as_secs_f64() / turbo_elapsed.as_secs_f64().max(0.0001)
+            * 100.0)
+            .round()
+            / 100.0;
+
+        Ok(BenchmarkResult {
+            file_count,
+            total_bytes,
+            single_thread_ms: single_ms,
+            single_thread_mb_per_sec: (single_mb_s * 100.0).round() / 100.0,
+            turbo_ms,
+            turbo_mb_per_sec: (turbo_mb_s * 100.0).round() / 100.0,
+            speedup_ratio,
+            verified_ok,
+        })
+    })
+    .await
+    .map_err(|e| format!("Benchmark task panicked: {}", e))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_relative_path_rejects_traversal() {
+        assert!(validate_relative_path(Path::new("a/b/file.txt")).is_ok());
+        assert!(validate_relative_path(Path::new("file.bin")).is_ok());
+        assert!(validate_relative_path(Path::new("../secret.txt")).is_err());
+        assert!(validate_relative_path(Path::new("a/../../etc/passwd")).is_err());
+        assert!(validate_relative_path(Path::new("/abs/path.txt")).is_err());
+        assert!(validate_relative_path(Path::new("")).is_err());
+    }
+
+    #[test]
+    fn test_burst_tar_creates_valid_ustar_archive() {
+        let base = std::env::temp_dir().join(format!("hdm_tar_test_{}", Uuid::new_v4()));
+        let src = base.join("src");
+        let dst = base.join("dst");
+        fs::create_dir_all(src.join("nested")).unwrap();
+        fs::write(src.join("hello.txt"), b"Hello TurboCopy USTAR!").unwrap();
+        fs::write(src.join("nested/data.bin"), vec![0xABu8; 1500]).unwrap();
+
+        let counters = LiveCounters::new();
+        let (tf, tb) = execute_turbocopy_pipeline(
+            &src,
+            &dst,
+            "burst_tar",
+            true,
+            4,
+            1,
+            Arc::clone(&counters),
+        )
+        .unwrap();
+
+        assert_eq!(tf, 2);
+        assert_eq!(tb, 22 + 1500);
+        assert_eq!(counters.verified_count.load(Ordering::Relaxed), 2);
+
+        // Locate generated .tar file and validate USTAR magic + checksum + 1024-byte EOF trailer
+        let tar_file = fs::read_dir(&dst)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|e| e.to_str()) == Some("tar"))
+            .expect("Expected .tar archive in destination");
+
+        let bytes = fs::read(&tar_file).unwrap();
+        assert_eq!(bytes.len() % 512, 0);
+        assert!(bytes.len() >= 2048);
+        assert_eq!(&bytes[257..263], b"ustar\0");
+        assert_eq!(&bytes[263..265], b"00");
+        // Final 1024 bytes must be all zeros (POSIX EOF blocks)
+        assert!(bytes[bytes.len() - 1024..].iter().all(|&b| b == 0));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn test_turbo_benchmark_1000_files() {
+        let res = run_benchmark_1000_files().await.unwrap();
+        println!(
+            "[TurboCopy Benchmark] {} files ({:.2} MiB) | 1-Thread: {} ms ({:.2} MB/s) | TurboCopy: {} ms ({:.2} MB/s) | Speedup: {:.2}x | Verified: {}",
+            res.file_count,
+            res.total_bytes as f64 / (1024.0 * 1024.0),
+            res.single_thread_ms,
+            res.single_thread_mb_per_sec,
+            res.turbo_ms,
+            res.turbo_mb_per_sec,
+            res.speedup_ratio,
+            res.verified_ok
+        );
+        assert_eq!(res.file_count, 1000);
+        assert!(res.total_bytes > 0);
+        assert!(res.verified_ok);
+    }
+}

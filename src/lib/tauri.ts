@@ -1,0 +1,516 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import type {
+  AddDownloadRequest,
+  AppSettings,
+  BridgeStatus,
+  ChunkProgress,
+  DownloadItem,
+  HashResult,
+  TurboBenchmarkResult,
+  TurboCopyJob,
+  TurboCopyRequest,
+} from "../types";
+import { extractFilenameFromUrl } from "./format";
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+// ---------- Browser Preview Mock Engine ----------
+// Only active when running outside Tauri (e.g., Vite browser preview)
+
+function makeMockChunks(total: number, connections: number, ratios: number[]): ChunkProgress[] {
+  const chunkSize = Math.floor(total / connections);
+  return Array.from({ length: connections }, (_, idx) => {
+    const start = idx * chunkSize;
+    const end = idx === connections - 1 ? total - 1 : (idx + 1) * chunkSize - 1;
+    const len = end - start + 1;
+    const ratio = ratios[idx] ?? 0;
+    const downloaded = Math.min(len, Math.floor(len * ratio));
+    const status = downloaded >= len ? "done" : ratio > 0 ? "active" : "pending";
+    return { id: idx, start, end, downloaded, status };
+  });
+}
+
+let mockSettings: AppSettings = {
+  defaultSaveDir: "C:\\Users\\Downloads\\HDM",
+  maxConcurrentDownloads: 3,
+  defaultConnections: 8,
+  speedLimitKbps: 0,
+  language: "en",
+  theme: "dark",
+  autoCategorize: true,
+  clipboardWatch: false,
+  wsPort: 45890,
+  wsToken: "hdm_preview_a7f3c92e41b8d60e2f194b7a3c8d1e20",
+};
+
+let mockBridge: BridgeStatus = {
+  port: mockSettings.wsPort,
+  token: mockSettings.wsToken,
+  connectedClients: 1,
+};
+
+let mockDownloads: DownloadItem[] = [
+  {
+    id: "demo-1",
+    url: "https://releases.ubuntu.com/24.04.1/ubuntu-24.04.1-desktop-amd64.iso",
+    filename: "ubuntu-24.04.1-desktop-amd64.iso",
+    savePath: "C:\\Users\\Downloads\\HDM\\Archives\\ubuntu-24.04.1-desktop-amd64.iso",
+    category: "Archives",
+    status: "downloading",
+    totalSize: 6_186_598_400,
+    downloadedSize: 3_773_825_024,
+    speedBytesPerSec: 46_800_000,
+    etaSeconds: 51,
+    connections: 8,
+    resumable: true,
+    isMedia: false,
+    chunks: makeMockChunks(6_186_598_400, 8, [1, 0.88, 0.72, 0.64, 0.59, 0.48, 0.35, 0.22]),
+    expectedHash: "c2e6f4dc37ac944e2ed507f87c6188dd4d3179bf4a3f9e110d3c88d1f3294bdc",
+    sha256: null,
+    md5: null,
+    hashMatched: null,
+    error: null,
+    createdAt: new Date(Date.now() - 180_000).toISOString(),
+  },
+  {
+    id: "demo-2",
+    url: "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+    filename: "Big_Buck_Bunny_4K_60fps.mkv",
+    savePath: "C:\\Users\\Downloads\\HDM\\Videos\\Big_Buck_Bunny_4K_60fps.mkv",
+    category: "Videos",
+    status: "downloading",
+    totalSize: 892_400_000,
+    downloadedSize: 412_300_000,
+    speedBytesPerSec: 18_450_000,
+    etaSeconds: 26,
+    connections: 4,
+    resumable: true,
+    isMedia: true,
+    chunks: makeMockChunks(892_400_000, 4, [0.95, 0.58, 0.22, 0.10]),
+    expectedHash: null,
+    sha256: null,
+    md5: null,
+    hashMatched: null,
+    error: null,
+    createdAt: new Date(Date.now() - 95_000).toISOString(),
+  },
+  {
+    id: "demo-3",
+    url: "https://static.rust-lang.org/dist/rust-1.85.0-x86_64-pc-windows-msvc.msi",
+    filename: "rust-1.85.0-x86_64-pc-windows-msvc.msi",
+    savePath: "C:\\Users\\Downloads\\HDM\\Programs\\rust-1.85.0-x86_64-pc-windows-msvc.msi",
+    category: "Programs",
+    status: "completed",
+    totalSize: 214_958_080,
+    downloadedSize: 214_958_080,
+    speedBytesPerSec: 0,
+    etaSeconds: 0,
+    connections: 8,
+    resumable: true,
+    isMedia: false,
+    chunks: makeMockChunks(214_958_080, 8, [1, 1, 1, 1, 1, 1, 1, 1]),
+    expectedHash: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    md5: "d41d8cd98f00b204e9800998ecf8427e",
+    hashMatched: true,
+    error: null,
+    createdAt: new Date(Date.now() - 3_600_000).toISOString(),
+  },
+  {
+    id: "demo-4",
+    url: "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.tar.xz",
+    filename: "linux-6.12.tar.xz",
+    savePath: "C:\\Users\\Downloads\\HDM\\Archives\\linux-6.12.tar.xz",
+    category: "Archives",
+    status: "paused",
+    totalSize: 151_200_000,
+    downloadedSize: 64_100_000,
+    speedBytesPerSec: 0,
+    etaSeconds: null,
+    connections: 6,
+    resumable: true,
+    isMedia: false,
+    chunks: makeMockChunks(151_200_000, 6, [1, 0.85, 0.45, 0.24, 0, 0]),
+    expectedHash: null,
+    sha256: null,
+    md5: null,
+    hashMatched: null,
+    error: null,
+    createdAt: new Date(Date.now() - 7_200_000).toISOString(),
+  },
+  {
+    id: "demo-5",
+    url: "https://arxiv.org/pdf/2401.00001.pdf",
+    filename: "High-Throughput-Async-IO-2024.pdf",
+    savePath: "C:\\Users\\Downloads\\HDM\\Documents\\High-Throughput-Async-IO-2024.pdf",
+    category: "Documents",
+    status: "queued",
+    totalSize: 14_820_000,
+    downloadedSize: 0,
+    speedBytesPerSec: 0,
+    etaSeconds: null,
+    connections: 4,
+    resumable: true,
+    isMedia: false,
+    chunks: makeMockChunks(14_820_000, 4, [0, 0, 0, 0]),
+    expectedHash: null,
+    sha256: null,
+    md5: null,
+    hashMatched: null,
+    error: null,
+    createdAt: new Date(Date.now() - 12_000).toISOString(),
+  },
+];
+
+const mockDownloadListeners = new Set<(items: DownloadItem[]) => void>();
+const mockBridgeListeners = new Set<(status: BridgeStatus) => void>();
+let mockTimer: number | null = null;
+
+function emitMockDownloads() {
+  const snapshot = mockDownloads.map((item) => ({
+    ...item,
+    chunks: item.chunks.map((c) => ({ ...c })),
+  }));
+  mockDownloadListeners.forEach((cb) => cb(snapshot));
+}
+
+function ensureMockTicker() {
+  if (mockTimer !== null || typeof window === "undefined") return;
+  mockTimer = window.setInterval(() => {
+    let changed = false;
+    mockDownloads = mockDownloads.map((item) => {
+      if (item.status !== "downloading" || !item.totalSize) return item;
+      changed = true;
+      const chunks = item.chunks.map((c) => {
+        const len = c.end - c.start + 1;
+        if (c.downloaded >= len) return { ...c, downloaded: len, status: "done" };
+        const step = Math.floor((1_200_000 + Math.random() * 2_400_000) * 0.4);
+        const next = Math.min(len, c.downloaded + step);
+        return {
+          ...c,
+          downloaded: next,
+          status: next >= len ? "done" : "active",
+        };
+      });
+      const downloadedSize = chunks.reduce((acc, c) => acc + c.downloaded, 0);
+      const done = downloadedSize >= item.totalSize;
+      const speed = done
+        ? 0
+        : Math.max(
+            2_500_000,
+            Math.floor(item.speedBytesPerSec * 0.78 + (12_000_000 + Math.random() * 44_000_000) * 0.22)
+          );
+      const remaining = Math.max(0, item.totalSize - downloadedSize);
+      return {
+        ...item,
+        chunks,
+        downloadedSize: Math.min(item.totalSize, downloadedSize),
+        speedBytesPerSec: speed,
+        etaSeconds: done ? 0 : speed > 0 ? Math.ceil(remaining / speed) : null,
+        status: done ? "completed" : "downloading",
+      };
+    });
+    if (changed) emitMockDownloads();
+  }, 600);
+}
+
+// ---------- Public IPC API ----------
+
+export async function getDownloads(): Promise<DownloadItem[]> {
+  if (isTauriRuntime()) {
+    return invoke<DownloadItem[]>("get_downloads");
+  }
+  ensureMockTicker();
+  return mockDownloads.map((d) => ({ ...d, chunks: d.chunks.map((c) => ({ ...c })) }));
+}
+
+export async function addDownload(req: AddDownloadRequest): Promise<DownloadItem> {
+  if (isTauriRuntime()) {
+    return invoke<DownloadItem>("add_download", { req });
+  }
+  const filename = req.filename?.trim() || extractFilenameFromUrl(req.url);
+  const connections = req.connections ?? mockSettings.defaultConnections;
+  const totalSize = 180_000_000 + Math.floor(Math.random() * 420_000_000);
+  const category = req.category || (req.useYtdlp ? "Videos" : "Other");
+  const saveDir = req.saveDir?.trim() || mockSettings.defaultSaveDir;
+  const item: DownloadItem = {
+    id: `dl-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    url: req.url.trim(),
+    filename,
+    savePath: `${saveDir}\\${filename}`,
+    category,
+    status: "downloading",
+    totalSize,
+    downloadedSize: 0,
+    speedBytesPerSec: 16_500_000,
+    etaSeconds: Math.ceil(totalSize / 16_500_000),
+    connections,
+    resumable: true,
+    isMedia: Boolean(req.useYtdlp),
+    chunks: makeMockChunks(totalSize, connections, Array(connections).fill(0)),
+    expectedHash: req.expectedHash?.trim() || null,
+    sha256: null,
+    md5: null,
+    hashMatched: null,
+    error: null,
+    createdAt: new Date().toISOString(),
+  };
+  mockDownloads = [item, ...mockDownloads];
+  emitMockDownloads();
+  return item;
+}
+
+export async function pauseDownload(id: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke("pause_download", { id });
+    return;
+  }
+  mockDownloads = mockDownloads.map((d) =>
+    d.id === id ? { ...d, status: "paused", speedBytesPerSec: 0, etaSeconds: null } : d
+  );
+  emitMockDownloads();
+}
+
+export async function resumeDownload(id: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke("resume_download", { id });
+    return;
+  }
+  mockDownloads = mockDownloads.map((d) =>
+    d.id === id ? { ...d, status: "downloading", speedBytesPerSec: 18_200_000 } : d
+  );
+  emitMockDownloads();
+}
+
+export async function cancelDownload(id: string, deleteFile: boolean): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke("cancel_download", { id, deleteFile });
+    return;
+  }
+  mockDownloads = mockDownloads.filter((d) => d.id !== id);
+  emitMockDownloads();
+}
+
+export async function verifyFileHash(id: string): Promise<HashResult> {
+  if (isTauriRuntime()) {
+    return invoke<HashResult>("verify_file_hash", { id });
+  }
+  const target = mockDownloads.find((d) => d.id === id);
+  const sha256 =
+    target?.expectedHash && target.expectedHash.length === 64
+      ? target.expectedHash.toLowerCase()
+      : "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a";
+  const md5 =
+    target?.expectedHash && target.expectedHash.length === 32
+      ? target.expectedHash.toLowerCase()
+      : "9e107d9d372bb6826bd81d3542a419d6";
+  const matched = target?.expectedHash
+    ? target.expectedHash.toLowerCase() === sha256 ||
+      target.expectedHash.toLowerCase() === md5
+    : null;
+  mockDownloads = mockDownloads.map((d) =>
+    d.id === id ? { ...d, sha256, md5, hashMatched: matched } : d
+  );
+  emitMockDownloads();
+  return { sha256, md5, matched };
+}
+
+export async function getSettings(): Promise<AppSettings> {
+  if (isTauriRuntime()) {
+    return invoke<AppSettings>("get_settings");
+  }
+  return { ...mockSettings };
+}
+
+export async function updateSettings(settings: AppSettings): Promise<AppSettings> {
+  if (isTauriRuntime()) {
+    return invoke<AppSettings>("update_settings", { settings });
+  }
+  mockSettings = { ...settings };
+  mockBridge = { ...mockBridge, port: settings.wsPort, token: settings.wsToken };
+  mockBridgeListeners.forEach((cb) => cb({ ...mockBridge }));
+  return { ...mockSettings };
+}
+
+export async function getBridgeStatus(): Promise<BridgeStatus> {
+  if (isTauriRuntime()) {
+    return invoke<BridgeStatus>("get_bridge_status");
+  }
+  return { ...mockBridge };
+}
+
+export async function openDownloadFolder(id: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke("open_download_folder", { id });
+  }
+}
+
+export async function openDownloadedFile(id: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke("open_downloaded_file", { id });
+  }
+}
+
+export async function pickDirectory(defaultPath?: string): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    return defaultPath || mockSettings.defaultSaveDir;
+  }
+  const selected = await openDialog({
+    directory: true,
+    multiple: false,
+    defaultPath: defaultPath || undefined,
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+export async function listenDownloadsUpdated(
+  handler: (items: DownloadItem[]) => void
+): Promise<UnlistenFn> {
+  if (isTauriRuntime()) {
+    return listen<DownloadItem[]>("downloads-updated", (event) => {
+      handler(event.payload);
+    });
+  }
+  ensureMockTicker();
+  mockDownloadListeners.add(handler);
+  return () => {
+    mockDownloadListeners.delete(handler);
+  };
+}
+
+export async function listenBridgeStatus(
+  handler: (status: BridgeStatus) => void
+): Promise<UnlistenFn> {
+  if (isTauriRuntime()) {
+    return listen<BridgeStatus>("bridge-status", (event) => {
+      handler(event.payload);
+    });
+  }
+  mockBridgeListeners.add(handler);
+  return () => {
+    mockBridgeListeners.delete(handler);
+  };
+}
+
+// ---------- HDM TurboCopy IPC ----------
+
+let mockTurboJobs: TurboCopyJob[] = [];
+const mockTurboListeners = new Set<(jobs: TurboCopyJob[]) => void>();
+
+function emitMockTurboJobs() {
+  const snap = mockTurboJobs.map((j) => ({ ...j }));
+  mockTurboListeners.forEach((cb) => cb(snap));
+}
+
+export async function getTurboCopyJobs(): Promise<TurboCopyJob[]> {
+  if (isTauriRuntime()) {
+    return invoke<TurboCopyJob[]>("get_turbo_copy_jobs");
+  }
+  return mockTurboJobs.map((j) => ({ ...j }));
+}
+
+export async function startTurboCopy(req: TurboCopyRequest): Promise<TurboCopyJob> {
+  if (isTauriRuntime()) {
+    return invoke<TurboCopyJob[] extends never ? never : TurboCopyJob>("start_turbo_copy", { req });
+  }
+  const readers = req.mode === "ssd" ? 12 : req.mode === "removable" ? 8 : 10;
+  const writers = req.mode === "ssd" ? 8 : req.mode === "removable" ? 3 : req.mode === "burst_tar" ? 1 : 5;
+  const totalFiles = 2400;
+  const totalBytes = 148_500_000;
+  const job: TurboCopyJob = {
+    id: `tc-${Date.now()}`,
+    sourceDir: req.sourceDir,
+    destDir: req.destDir,
+    mode: req.mode,
+    status: "copying",
+    totalFiles,
+    copiedFiles: 0,
+    totalBytes,
+    copiedBytes: 0,
+    speedBytesPerSec: 84_000_000,
+    filesPerSec: 1350,
+    readerThreads: readers,
+    writerThreads: writers,
+    verifyHash: req.verifyHash,
+    verifiedCount: 0,
+    error: null,
+    createdAt: new Date().toISOString(),
+  };
+  mockTurboJobs = [job, ...mockTurboJobs];
+  emitMockTurboJobs();
+
+  const interval = window.setInterval(() => {
+    const current = mockTurboJobs.find((j) => j.id === job.id);
+    if (!current || (current.status !== "copying" && current.status !== "scanning")) {
+      window.clearInterval(interval);
+      return;
+    }
+    const nextFiles = Math.min(current.totalFiles, current.copiedFiles + 320);
+    const ratio = nextFiles / current.totalFiles;
+    const nextBytes = Math.min(current.totalBytes, Math.floor(current.totalBytes * ratio));
+    const done = nextFiles >= current.totalFiles;
+    mockTurboJobs = mockTurboJobs.map((j) =>
+      j.id === job.id
+        ? {
+            ...j,
+            copiedFiles: nextFiles,
+            copiedBytes: nextBytes,
+            verifiedCount: j.verifyHash ? nextFiles : 0,
+            speedBytesPerSec: done ? 0 : 72_000_000 + Math.floor(Math.random() * 48_000_000),
+            filesPerSec: done ? 0 : 1100 + Math.floor(Math.random() * 700),
+            status: done ? "completed" : "copying",
+          }
+        : j
+    );
+    emitMockTurboJobs();
+    if (done) window.clearInterval(interval);
+  }, 400);
+
+  return job;
+}
+
+export async function cancelTurboCopy(id: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke("cancel_turbo_copy", { id });
+    return;
+  }
+  mockTurboJobs = mockTurboJobs.map((j) =>
+    j.id === id ? { ...j, status: "cancelled", speedBytesPerSec: 0, filesPerSec: 0 } : j
+  );
+  emitMockTurboJobs();
+}
+
+export async function runTurboBenchmark(): Promise<TurboBenchmarkResult> {
+  if (isTauriRuntime()) {
+    return invoke<TurboBenchmarkResult>("run_turbo_benchmark");
+  }
+  await new Promise((r) => window.setTimeout(r, 900));
+  return {
+    fileCount: 1000,
+    totalBytes: 18_432_000,
+    singleThreadMs: 842,
+    singleThreadMbPerSec: 20.88,
+    turboMs: 214,
+    turboMbPerSec: 82.14,
+    speedupRatio: 3.93,
+    verifiedOk: true,
+  };
+}
+
+export async function listenTurboCopyUpdated(
+  handler: (jobs: TurboCopyJob[]) => void
+): Promise<UnlistenFn> {
+  if (isTauriRuntime()) {
+    return listen<TurboCopyJob[]>("turbocopy-updated", (event) => {
+      handler(event.payload);
+    });
+  }
+  mockTurboListeners.add(handler);
+  return () => {
+    mockTurboListeners.delete(handler);
+  };
+}

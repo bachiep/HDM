@@ -1,0 +1,701 @@
+"use strict";
+
+const DEFAULT_EXTENSIONS =
+  ".zip,.rar,.7z,.tar,.gz,.exe,.msi,.dmg,.iso,.img,.mp4,.mkv,.webm,.avi,.mov,.mp3,.flac,.wav,.pdf,.docx,.xlsx,.pptx,.apk";
+
+const DEFAULT_CONFIG = {
+  wsPort: 45890,
+  wsToken: "",
+  autoIntercept: true,
+  interceptExtensions: DEFAULT_EXTENSIONS,
+  language:
+    typeof chrome !== "undefined" &&
+    chrome.i18n &&
+    chrome.i18n.getUILanguage().toLowerCase().startsWith("vi")
+      ? "vi"
+      : "en",
+};
+
+const MEDIA_CONTENT_TYPES = [
+  "application/vnd.apple.mpegurl",
+  "application/x-mpegurl",
+  "audio/mpegurl",
+  "application/dash+xml",
+  "video/",
+  "audio/",
+];
+
+const MEDIA_URL_REGEX = /\.(m3u8|mpd|mp4|webm|mkv|ts|m4s|mp3|m4a|aac|ogg|opus)(\?|#|$)/i;
+const STREAM_MANIFEST_REGEX = /\.(m3u8|mpd)(\?|#|$)/i;
+
+let config = { ...DEFAULT_CONFIG };
+let ws = null;
+let connectionState = "disconnected"; // "disconnected" | "connecting" | "authenticating" | "connected" | "auth_failed"
+let lastError = "";
+let reconnectAttempts = 0;
+let reconnectTimer = null;
+let authFallbackTimer = null;
+let pendingQueue = [];
+
+// Per-tab detected media streams: Map<tabId, Map<url, MediaItem>>
+const tabMediaMap = new Map();
+
+// Recent request headers cache for forwarding Referer / User-Agent / Cookie: Map<url, { headers, ts }>
+const recentRequestHeaders = new Map();
+const MAX_HEADER_CACHE = 150;
+const HEADER_TTL_MS = 5 * 60 * 1000;
+
+function isValidHttpUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== "string") return false;
+  try {
+    const u = new URL(rawUrl);
+    return u.protocol === "http:" || u.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function sanitizePort(port) {
+  const num = Number(port);
+  if (!Number.isInteger(num) || num < 1024 || num > 65535) {
+    return DEFAULT_CONFIG.wsPort;
+  }
+  return num;
+}
+
+function extractFilenameFromUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    const parts = u.pathname.split("/").filter(Boolean);
+    if (parts.length > 0) {
+      return decodeURIComponent(parts[parts.length - 1]).slice(0, 180);
+    }
+    return u.hostname;
+  } catch {
+    return "download";
+  }
+}
+
+function parseExtensionList(extStr) {
+  return String(extStr || "")
+    .split(/[\s,;]+/)
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean)
+    .map((s) => (s.startsWith(".") ? s : `.${s}`));
+}
+
+function matchesInterceptExtension(url, filename) {
+  const exts = parseExtensionList(config.interceptExtensions);
+  if (exts.length === 0) return false;
+
+  const candidates = [];
+  if (filename) candidates.push(filename.toLowerCase());
+  try {
+    const u = new URL(url);
+    candidates.push(u.pathname.toLowerCase());
+  } catch {
+    // ignore
+  }
+
+  return candidates.some((candidate) =>
+    exts.some((ext) => candidate.endsWith(ext))
+  );
+}
+
+function notify(titleKey, messageKey, substitutions) {
+  try {
+    const title = chrome.i18n.getMessage(titleKey) || titleKey;
+    const message =
+      chrome.i18n.getMessage(messageKey, substitutions) || messageKey;
+    chrome.notifications.create({
+      type: "basic",
+      iconUrl: "icons/icon128.png",
+      title,
+      message,
+    });
+  } catch {
+    // Notifications may be unavailable in restricted contexts
+  }
+}
+
+function broadcastState() {
+  chrome.runtime
+    .sendMessage({
+      type: "hdm_state_changed",
+      connectionState,
+      lastError,
+    })
+    .catch(() => {
+      // Popup is likely closed; ignore
+    });
+}
+
+function setConnectionState(nextState, errMsg = "") {
+  connectionState = nextState;
+  lastError = errMsg;
+  broadcastState();
+}
+
+function clearTimers() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  if (authFallbackTimer) {
+    clearTimeout(authFallbackTimer);
+    authFallbackTimer = null;
+  }
+}
+
+function scheduleReconnect() {
+  if (reconnectTimer) return;
+  const delayMs = Math.min(30000, 1000 * Math.pow(2, reconnectAttempts));
+  reconnectAttempts = Math.min(reconnectAttempts + 1, 6);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connectWebSocket();
+  }, delayMs);
+}
+
+function flushPendingQueue() {
+  if (!ws || ws.readyState !== WebSocket.OPEN || connectionState !== "connected") {
+    return;
+  }
+  while (pendingQueue.length > 0) {
+    const item = pendingQueue.shift();
+    try {
+      ws.send(JSON.stringify(item));
+    } catch {
+      pendingQueue.unshift(item);
+      break;
+    }
+  }
+}
+
+function connectWebSocket() {
+  clearTimers();
+
+  if (ws) {
+    try {
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      ws.close();
+    } catch {
+      // ignore
+    }
+    ws = null;
+  }
+
+  const port = sanitizePort(config.wsPort);
+  const wsUrl = `ws://127.0.0.1:${port}`;
+  setConnectionState("connecting", "");
+
+  try {
+    ws = new WebSocket(wsUrl);
+  } catch (err) {
+    setConnectionState("disconnected", String(err?.message || err));
+    scheduleReconnect();
+    return;
+  }
+
+  ws.onopen = () => {
+    reconnectAttempts = 0;
+    setConnectionState("authenticating", "");
+
+    const authPayload = {
+      type: "auth",
+      token: String(config.wsToken || ""),
+    };
+
+    try {
+      ws.send(JSON.stringify(authPayload));
+    } catch (err) {
+      setConnectionState("disconnected", String(err?.message || err));
+      scheduleReconnect();
+      return;
+    }
+
+    // Fallback transition if server authenticates silently without an ACK frame
+    authFallbackTimer = setTimeout(() => {
+      if (ws && ws.readyState === WebSocket.OPEN && connectionState === "authenticating") {
+        setConnectionState("connected", "");
+        flushPendingQueue();
+      }
+    }, 350);
+  };
+
+  ws.onmessage = (event) => {
+    let msg = null;
+    try {
+      msg = JSON.parse(event.data);
+    } catch {
+      return;
+    }
+    if (!msg || typeof msg !== "object") return;
+
+    const msgType = String(msg.type || "").toLowerCase();
+    if (
+      msgType === "auth_ok" ||
+      msgType === "authenticated" ||
+      (msgType === "auth" && (msg.ok === true || msg.status === "ok")) ||
+      (connectionState === "authenticating" &&
+        (msg.ok === true || msg.status === "ok"))
+    ) {
+      if (authFallbackTimer) {
+        clearTimeout(authFallbackTimer);
+        authFallbackTimer = null;
+      }
+      setConnectionState("connected", "");
+      flushPendingQueue();
+      return;
+    }
+
+    if (
+      msgType === "auth_error" ||
+      msgType === "unauthorized" ||
+      (msgType === "error" && connectionState === "authenticating") ||
+      (msgType === "auth" && msg.ok === false)
+    ) {
+      if (authFallbackTimer) {
+        clearTimeout(authFallbackTimer);
+        authFallbackTimer = null;
+      }
+      setConnectionState(
+        "auth_failed",
+        msg.message || msg.error || "Invalid auth token"
+      );
+      notify("notifAuthFailedTitle", "notifAuthFailedBody");
+    }
+  };
+
+  ws.onerror = () => {
+    if (connectionState !== "auth_failed") {
+      setConnectionState("disconnected", "Unable to reach HDM desktop bridge");
+    }
+  };
+
+  ws.onclose = (ev) => {
+    if (authFallbackTimer) {
+      clearTimeout(authFallbackTimer);
+      authFallbackTimer = null;
+    }
+    ws = null;
+    if (ev && (ev.code === 1008 || ev.code === 4001 || ev.code === 4003)) {
+      setConnectionState("auth_failed", ev.reason || "Authentication rejected");
+      return;
+    }
+    if (connectionState !== "auth_failed") {
+      setConnectionState("disconnected", "");
+    }
+    scheduleReconnect();
+  };
+}
+
+function getCachedHeadersForUrl(url, fallbackReferrer) {
+  const out = {};
+  const cached = recentRequestHeaders.get(url);
+  if (cached && Date.now() - cached.ts < HEADER_TTL_MS) {
+    Object.assign(out, cached.headers);
+  }
+  if (!out["Referer"] && fallbackReferrer && isValidHttpUrl(fallbackReferrer)) {
+    out["Referer"] = fallbackReferrer;
+  }
+  if (!out["User-Agent"] && typeof navigator !== "undefined" && navigator.userAgent) {
+    out["User-Agent"] = navigator.userAgent;
+  }
+  return out;
+}
+
+function sendDownloadToHdm({ url, filename = "", headers = {}, isMedia = false }) {
+  if (!isValidHttpUrl(url)) {
+    return { ok: false, error: "Only http:// and https:// URLs are supported" };
+  }
+
+  const finalFilename = filename || extractFilenameFromUrl(url);
+  const payload = {
+    type: "add_download",
+    url,
+    filename: finalFilename,
+    headers: headers && typeof headers === "object" ? headers : {},
+    isMedia: Boolean(isMedia),
+  };
+
+  if (ws && ws.readyState === WebSocket.OPEN && connectionState === "connected") {
+    try {
+      ws.send(JSON.stringify(payload));
+      notify("notifSentTitle", "notifSentBody", [finalFilename]);
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: String(err?.message || err) };
+    }
+  }
+
+  if (connectionState === "auth_failed") {
+    notify("notifAuthFailedTitle", "notifAuthFailedBody");
+    return { ok: false, error: "Authentication failed" };
+  }
+
+  // Try connecting immediately and queue briefly if connecting
+  if (connectionState === "connecting" || connectionState === "authenticating") {
+    pendingQueue.push(payload);
+    notify("notifSentTitle", "notifSentBody", [finalFilename]);
+    return { ok: true, queued: true };
+  }
+
+  connectWebSocket();
+  notify("notifDisconnectedTitle", "notifDisconnectedBody");
+  return { ok: false, error: "HDM desktop app is not connected" };
+}
+
+async function loadConfig() {
+  const stored = await chrome.storage.local.get(Object.keys(DEFAULT_CONFIG));
+  config = {
+    ...DEFAULT_CONFIG,
+    ...stored,
+    wsPort: sanitizePort(stored.wsPort ?? DEFAULT_CONFIG.wsPort),
+  };
+}
+
+function setupContextMenus() {
+  chrome.contextMenus.removeAll(() => {
+    chrome.contextMenus.create({
+      id: "hdm-download",
+      title: chrome.i18n.getMessage("contextDownloadWithHdm") || "Download with HDM",
+      contexts: ["link", "video", "audio", "image"],
+    });
+    chrome.contextMenus.create({
+      id: "hdm-download-media",
+      title:
+        chrome.i18n.getMessage("contextDownloadMediaWithHdm") ||
+        "Download Media with HDM (yt-dlp)",
+      contexts: ["video", "audio", "page"],
+    });
+  });
+}
+
+function updateTabBadge(tabId) {
+  if (typeof tabId !== "number" || tabId < 0) return;
+  const mediaMap = tabMediaMap.get(tabId);
+  const count = mediaMap ? mediaMap.size : 0;
+  chrome.action
+    .setBadgeText({ tabId, text: count > 0 ? String(Math.min(count, 99)) : "" })
+    .catch(() => {});
+  if (count > 0) {
+    chrome.action
+      .setBadgeBackgroundColor({ tabId, color: "#0284C7" })
+      .catch(() => {});
+  }
+}
+
+function recordTabMedia(tabId, item) {
+  if (typeof tabId !== "number" || tabId < 0) return;
+  if (!isValidHttpUrl(item.url)) return;
+
+  let mediaMap = tabMediaMap.get(tabId);
+  if (!mediaMap) {
+    mediaMap = new Map();
+    tabMediaMap.set(tabId, mediaMap);
+  }
+
+  if (mediaMap.size >= 40 && !mediaMap.has(item.url)) {
+    const oldestKey = mediaMap.keys().next().value;
+    if (oldestKey) mediaMap.delete(oldestKey);
+  }
+
+  const existing = mediaMap.get(item.url);
+  mediaMap.set(item.url, {
+    url: item.url,
+    type: item.type || existing?.type || "media",
+    mimeType: item.mimeType || existing?.mimeType || "",
+    size: item.size || existing?.size || 0,
+    filename: item.filename || existing?.filename || extractFilenameFromUrl(item.url),
+    source: item.source || existing?.source || "network",
+    detectedAt: existing?.detectedAt || Date.now(),
+  });
+
+  updateTabBadge(tabId);
+}
+
+// Cache selected request headers so intercepted downloads can forward Referer / Cookie / UA
+chrome.webRequest.onBeforeSendHeaders.addListener(
+  (details) => {
+    if (!isValidHttpUrl(details.url) || !Array.isArray(details.requestHeaders)) {
+      return;
+    }
+    const captured = {};
+    for (const h of details.requestHeaders) {
+      const lower = h.name.toLowerCase();
+      if (lower === "referer" || lower === "user-agent" || lower === "cookie") {
+        if (h.value) captured[h.name] = h.value;
+      }
+    }
+    if (Object.keys(captured).length > 0) {
+      if (recentRequestHeaders.size >= MAX_HEADER_CACHE) {
+        const firstKey = recentRequestHeaders.keys().next().value;
+        if (firstKey) recentRequestHeaders.delete(firstKey);
+      }
+      recentRequestHeaders.set(details.url, {
+        headers: captured,
+        ts: Date.now(),
+      });
+    }
+  },
+  { urls: ["<all_urls>"] },
+  ["requestHeaders"]
+);
+
+// Media sniffer via webRequest.onHeadersReceived
+chrome.webRequest.onHeadersReceived.addListener(
+  (details) => {
+    if (details.tabId < 0 || !isValidHttpUrl(details.url)) return;
+    if (details.statusCode && details.statusCode >= 400) return;
+
+    let contentType = "";
+    let contentLength = 0;
+
+    if (Array.isArray(details.responseHeaders)) {
+      for (const h of details.responseHeaders) {
+        const name = h.name.toLowerCase();
+        if (name === "content-type" && h.value) {
+          contentType = h.value.split(";")[0].trim().toLowerCase();
+        } else if (name === "content-length" && h.value) {
+          contentLength = parseInt(h.value, 10) || 0;
+        }
+      }
+    }
+
+    const isStreamManifest = STREAM_MANIFEST_REGEX.test(details.url);
+    const isMediaMime = MEDIA_CONTENT_TYPES.some((prefix) =>
+      contentType.startsWith(prefix)
+    );
+    const isMediaUrl = MEDIA_URL_REGEX.test(details.url);
+
+    if (!isStreamManifest && !isMediaMime && !isMediaUrl) return;
+
+    // Ignore tiny non-manifest segments (< 64KB) like short HLS .ts chunks unless it's a manifest
+    if (!isStreamManifest && contentLength > 0 && contentLength < 65536) {
+      return;
+    }
+
+    let kind = "media";
+    if (details.url.toLowerCase().includes(".m3u8") || contentType.includes("mpegurl")) {
+      kind = "HLS";
+    } else if (details.url.toLowerCase().includes(".mpd") || contentType.includes("dash+xml")) {
+      kind = "DASH";
+    } else if (contentType.startsWith("video/")) {
+      kind = "VIDEO";
+    } else if (contentType.startsWith("audio/")) {
+      kind = "AUDIO";
+    }
+
+    recordTabMedia(details.tabId, {
+      url: details.url,
+      type: kind,
+      mimeType: contentType,
+      size: contentLength,
+      filename: extractFilenameFromUrl(details.url),
+      source: "network",
+    });
+  },
+  { urls: ["<all_urls>"] },
+  ["responseHeaders"]
+);
+
+// Clean up per-tab media list on tab close or main navigation
+chrome.tabs.onRemoved.addListener((tabId) => {
+  tabMediaMap.delete(tabId);
+});
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (changeInfo.status === "loading" && changeInfo.url) {
+    tabMediaMap.delete(tabId);
+    updateTabBadge(tabId);
+  }
+});
+
+// Intercept browser downloads
+chrome.downloads.onCreated.addListener((downloadItem) => {
+  if (!config.autoIntercept) return;
+  if (connectionState !== "connected") return;
+
+  const targetUrl = downloadItem.finalUrl || downloadItem.url;
+  if (!isValidHttpUrl(targetUrl)) return;
+
+  const filename = downloadItem.filename
+    ? downloadItem.filename.split(/[\\/]/).pop()
+    : extractFilenameFromUrl(targetUrl);
+
+  if (!matchesInterceptExtension(targetUrl, filename)) return;
+
+  const headers = getCachedHeadersForUrl(targetUrl, downloadItem.referrer);
+  const res = sendDownloadToHdm({
+    url: targetUrl,
+    filename,
+    headers,
+    isMedia: false,
+  });
+
+  if (res.ok) {
+    chrome.downloads.cancel(downloadItem.id, () => {
+      chrome.downloads.erase({ id: downloadItem.id }, () => {});
+    });
+  }
+});
+
+// Context menu handler
+chrome.contextMenus.onClicked.addListener((info, tab) => {
+  const referrer = info.pageUrl || tab?.url || "";
+  if (info.menuItemId === "hdm-download") {
+    const targetUrl = info.linkUrl || info.srcUrl;
+    if (!targetUrl || !isValidHttpUrl(targetUrl)) return;
+    const isMedia = info.mediaType === "video" || info.mediaType === "audio";
+    const headers = getCachedHeadersForUrl(targetUrl, referrer);
+    sendDownloadToHdm({
+      url: targetUrl,
+      filename: extractFilenameFromUrl(targetUrl),
+      headers,
+      isMedia,
+    });
+  } else if (info.menuItemId === "hdm-download-media") {
+    const targetUrl = info.srcUrl || info.pageUrl || tab?.url;
+    if (!targetUrl || !isValidHttpUrl(targetUrl)) return;
+    const headers = getCachedHeadersForUrl(targetUrl, referrer);
+    sendDownloadToHdm({
+      url: targetUrl,
+      filename: (tab?.title || extractFilenameFromUrl(targetUrl)).slice(0, 140),
+      headers,
+      isMedia: true,
+    });
+  }
+});
+
+// Message router for popup.js and content.js
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (!msg || typeof msg !== "object") return false;
+
+  if (msg.type === "content_media_detected") {
+    const tabId = sender?.tab?.id;
+    if (typeof tabId === "number" && Array.isArray(msg.items)) {
+      for (const item of msg.items) {
+        if (item && isValidHttpUrl(item.url)) {
+          recordTabMedia(tabId, {
+            url: item.url,
+            type: item.kind || "DOM",
+            mimeType: item.mimeType || "",
+            filename: item.filename || extractFilenameFromUrl(item.url),
+            source: "dom",
+          });
+        }
+      }
+    }
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  if (msg.type === "get_state") {
+    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+      const activeTab = tabs && tabs[0];
+      const tabId = activeTab ? activeTab.id : -1;
+      const mediaList =
+        tabId >= 0 && tabMediaMap.has(tabId)
+          ? Array.from(tabMediaMap.get(tabId).values()).sort(
+              (a, b) => b.detectedAt - a.detectedAt
+            )
+          : [];
+      sendResponse({
+        connectionState,
+        lastError,
+        config,
+        tabId,
+        activeTabUrl: activeTab?.url || "",
+        activeTabTitle: activeTab?.title || "",
+        mediaStreams: mediaList,
+      });
+    });
+    return true;
+  }
+
+  if (msg.type === "update_config") {
+    const patch = msg.config || {};
+    const nextConfig = {
+      ...config,
+      ...patch,
+      wsPort: sanitizePort(patch.wsPort ?? config.wsPort),
+      wsToken: String(patch.wsToken ?? config.wsToken).trim(),
+      autoIntercept: Boolean(patch.autoIntercept ?? config.autoIntercept),
+      interceptExtensions: String(
+        patch.interceptExtensions ?? config.interceptExtensions
+      ),
+      language: patch.language === "vi" ? "vi" : "en",
+    };
+
+    const needsReconnect =
+      nextConfig.wsPort !== config.wsPort ||
+      nextConfig.wsToken !== config.wsToken ||
+      connectionState !== "connected";
+
+    config = nextConfig;
+    chrome.storage.local.set(config).then(() => {
+      if (needsReconnect) {
+        reconnectAttempts = 0;
+        connectWebSocket();
+      }
+      sendResponse({ ok: true, config, connectionState });
+    });
+    return true;
+  }
+
+  if (msg.type === "reconnect") {
+    reconnectAttempts = 0;
+    connectWebSocket();
+    sendResponse({ ok: true, connectionState });
+    return false;
+  }
+
+  if (msg.type === "send_download") {
+    const headers = {
+      ...getCachedHeadersForUrl(msg.url, msg.referrer || ""),
+      ...(msg.headers && typeof msg.headers === "object" ? msg.headers : {}),
+    };
+    const result = sendDownloadToHdm({
+      url: msg.url,
+      filename: msg.filename || "",
+      headers,
+      isMedia: Boolean(msg.isMedia),
+    });
+    sendResponse(result);
+    return false;
+  }
+
+  if (msg.type === "clear_tab_media") {
+    if (typeof msg.tabId === "number" && msg.tabId >= 0) {
+      tabMediaMap.delete(msg.tabId);
+      updateTabBadge(msg.tabId);
+    }
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  return false;
+});
+
+// Lifecycle bootstrap
+chrome.runtime.onInstalled.addListener(async () => {
+  await loadConfig();
+  setupContextMenus();
+  connectWebSocket();
+});
+
+chrome.runtime.onStartup.addListener(async () => {
+  await loadConfig();
+  setupContextMenus();
+  connectWebSocket();
+});
+
+// Immediate initialization on service worker wake
+(async () => {
+  await loadConfig();
+  connectWebSocket();
+})();
