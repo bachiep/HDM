@@ -1,16 +1,25 @@
+pub mod clipboard;
 pub mod engine;
+pub mod grabber;
 pub mod hasher;
+pub mod media_parser;
 pub mod models;
+pub mod shell_ext;
 pub mod storage;
 pub mod turbocopy;
 pub mod ws_bridge;
 pub mod ytdlp;
 
 use engine::DownloadEngine;
-use models::{AddDownloadRequest, AppSettings, BridgeStatus, DownloadItem, HashResult};
+use models::{
+    AddDownloadRequest, AppSettings, BridgeStatus, DownloadItem, GrabbedResource, GrabberRequest,
+    HashResult, RefreshUrlRequest, ToolCapabilities,
+};
 use std::path::Path;
 use std::sync::Arc;
-use tauri::{AppHandle, Manager, State};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use tauri_plugin_opener::OpenerExt;
 use turbocopy::{BenchmarkResult, TurboCopyJob, TurboCopyManager, TurboCopyRequest};
 use ws_bridge::WsBridge;
@@ -186,6 +195,55 @@ async fn run_turbo_benchmark() -> Result<BenchmarkResult, String> {
     turbocopy::run_benchmark_1000_files().await
 }
 
+#[tauri::command]
+async fn refresh_download_url(
+    state: State<'_, AppState>,
+    req: RefreshUrlRequest,
+) -> Result<DownloadItem, String> {
+    state.engine.refresh_download_url(req).await
+}
+
+#[tauri::command]
+async fn scan_site_grabber(req: GrabberRequest) -> Result<Vec<GrabbedResource>, String> {
+    grabber::scan_site(req).await
+}
+
+#[tauri::command]
+async fn get_tool_capabilities() -> Result<ToolCapabilities, String> {
+    tokio::task::spawn_blocking(|| ToolCapabilities {
+        ytdlp_available: ytdlp::is_tool_available("yt-dlp"),
+        ffmpeg_available: ytdlp::is_tool_available("ffmpeg"),
+        explorer_menu_enabled: shell_ext::is_explorer_context_menu_enabled(),
+    })
+    .await
+    .map_err(|e| format!("Capability probe failed: {}", e))
+}
+
+#[tauri::command]
+async fn set_explorer_context_menu(enabled: bool) -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || shell_ext::set_explorer_context_menu(enabled))
+        .await
+        .map_err(|e| format!("Registry task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn pause_all_downloads(state: State<'_, AppState>) -> Result<usize, String> {
+    state.engine.pause_all_downloads().await
+}
+
+#[tauri::command]
+async fn resume_all_downloads(state: State<'_, AppState>) -> Result<usize, String> {
+    state.engine.resume_all_downloads().await
+}
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let engine = DownloadEngine::new();
@@ -199,10 +257,34 @@ pub fn run() {
     };
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            show_main_window(app);
+            if let Some(dir) = shell_ext::parse_turbocopy_arg(args.iter()) {
+                let _ = app.emit("open-turbocopy-dir", dir);
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .manage(state)
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" {
+                    let minimize = window
+                        .app_handle()
+                        .state::<AppState>()
+                        .engine
+                        .settings
+                        .try_read()
+                        .map(|s| s.minimize_to_tray)
+                        .unwrap_or(true);
+                    if minimize {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                }
+            }
+        })
         .setup(move |app| {
             let handle = app.handle().clone();
             let engine_setup = Arc::clone(&engine);
@@ -215,6 +297,64 @@ pub fn run() {
                 bridge_setup.start(handle).await;
                 engine_setup.emit_downloads().await;
             });
+
+            clipboard::start_clipboard_watcher(app.handle().clone(), Arc::clone(&engine.settings));
+
+            // System tray: Show / Pause All / Resume All / Quit
+            let show_i = MenuItem::with_id(app, "show", "Show HDM", true, None::<&str>)?;
+            let pause_i = MenuItem::with_id(app, "pause_all", "Pause All", true, None::<&str>)?;
+            let resume_i = MenuItem::with_id(app, "resume_all", "Resume All", true, None::<&str>)?;
+            let quit_i = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show_i, &pause_i, &resume_i, &quit_i])?;
+
+            let mut tray = TrayIconBuilder::with_id("hdm-tray")
+                .tooltip("HDM — Hyper Download Manager")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show" => show_main_window(app),
+                    "pause_all" => {
+                        let eng = Arc::clone(&app.state::<AppState>().engine);
+                        tauri::async_runtime::spawn(async move {
+                            let _ = eng.pause_all_downloads().await;
+                        });
+                    }
+                    "resume_all" => {
+                        let eng = Arc::clone(&app.state::<AppState>().engine);
+                        tauri::async_runtime::spawn(async move {
+                            let _ = eng.resume_all_downloads().await;
+                        });
+                    }
+                    "quit" => {
+                        let eng = Arc::clone(&app.state::<AppState>().engine);
+                        tauri::async_runtime::block_on(eng.persist_downloads());
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show_main_window(tray.app_handle());
+                    }
+                });
+            if let Some(icon) = app.default_window_icon().cloned() {
+                tray = tray.icon(icon);
+            }
+            tray.build(app)?;
+
+            // Launched from the Explorer context menu: `hdm.exe --turbocopy "<dir>"`.
+            if let Some(dir) = shell_ext::parse_turbocopy_arg(std::env::args()) {
+                let h = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(1800)).await;
+                    let _ = h.emit("open-turbocopy-dir", dir);
+                });
+            }
 
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_title("HDM — Hyper Download Manager");
@@ -236,7 +376,13 @@ pub fn run() {
             start_turbo_copy,
             cancel_turbo_copy,
             get_turbo_copy_jobs,
-            run_turbo_benchmark
+            run_turbo_benchmark,
+            refresh_download_url,
+            scan_site_grabber,
+            get_tool_capabilities,
+            set_explorer_context_menu,
+            pause_all_downloads,
+            resume_all_downloads
         ])
         .run(tauri::generate_context!())
         .expect("error while running HDM application");

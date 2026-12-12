@@ -6,8 +6,14 @@ import type {
   AppSettings,
   BridgeStatus,
   ChunkProgress,
+  ClipboardUrlEvent,
   DownloadItem,
+  GrabbedResource,
+  GrabberRequest,
   HashResult,
+  RefreshUrlRequest,
+  SchedulerEvent,
+  ToolCapabilities,
   TurboBenchmarkResult,
   TurboCopyJob,
   TurboCopyRequest,
@@ -45,7 +51,16 @@ let mockSettings: AppSettings = {
   clipboardWatch: false,
   wsPort: 45890,
   wsToken: "hdm_preview_a7f3c92e41b8d60e2f194b7a3c8d1e20",
+  scheduler: {
+    enabled: false,
+    startTime: "01:00",
+    stopTime: "07:00",
+    onComplete: "notify",
+  },
+  minimizeToTray: true,
 };
+
+let mockExplorerMenuEnabled = false;
 
 let mockBridge: BridgeStatus = {
   port: mockSettings.wsPort,
@@ -284,6 +299,146 @@ export async function resumeDownload(id: string): Promise<void> {
     d.id === id ? { ...d, status: "downloading", speedBytesPerSec: 18_200_000 } : d
   );
   emitMockDownloads();
+}
+
+export async function pauseAllDownloads(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke("pause_all_downloads");
+    return;
+  }
+  mockDownloads = mockDownloads.map((d) =>
+    d.status === "downloading" || d.status === "queued"
+      ? { ...d, status: "paused", speedBytesPerSec: 0, etaSeconds: null }
+      : d
+  );
+  emitMockDownloads();
+}
+
+export async function resumeAllDownloads(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke("resume_all_downloads");
+    return;
+  }
+  mockDownloads = mockDownloads.map((d) =>
+    d.status === "paused"
+      ? { ...d, status: "downloading", speedBytesPerSec: 18_200_000 }
+      : d
+  );
+  emitMockDownloads();
+}
+
+export async function refreshDownloadUrl(
+  req: RefreshUrlRequest
+): Promise<DownloadItem> {
+  if (isTauriRuntime()) {
+    return invoke<DownloadItem>("refresh_download_url", { req });
+  }
+  let updated: DownloadItem | null = null;
+  mockDownloads = mockDownloads.map((d) => {
+    if (d.id !== req.id) return d;
+    updated = {
+      ...d,
+      url: req.newUrl.trim(),
+      status: "downloading",
+      error: null,
+      speedBytesPerSec: 16_000_000,
+    };
+    return updated;
+  });
+  emitMockDownloads();
+  if (!updated) throw new Error("Download not found");
+  return updated;
+}
+
+export async function scanSiteGrabber(
+  req: GrabberRequest
+): Promise<GrabbedResource[]> {
+  if (isTauriRuntime()) {
+    return invoke<GrabbedResource[]>("scan_site_grabber", { req });
+  }
+  await new Promise((r) => window.setTimeout(r, 500));
+  const base = req.url.replace(/\/+$/, "");
+  const samples: GrabbedResource[] = [
+    {
+      url: `${base}/assets/release-v1.1.0-win64.zip`,
+      filename: "release-v1.1.0-win64.zip",
+      resourceType: "archive",
+      extension: "zip",
+    },
+    {
+      url: `${base}/media/intro-4k.mp4`,
+      filename: "intro-4k.mp4",
+      resourceType: "video",
+      extension: "mp4",
+    },
+    {
+      url: `${base}/docs/architecture-spec.pdf`,
+      filename: "architecture-spec.pdf",
+      resourceType: "document",
+      extension: "pdf",
+    },
+    {
+      url: `${base}/images/hero-preview.png`,
+      filename: "hero-preview.png",
+      resourceType: "image",
+      extension: "png",
+    },
+  ];
+  if (req.extensions.length === 0) return samples;
+  const set = new Set(req.extensions.map((e) => e.toLowerCase().replace(/^\./, "")));
+  return samples.filter((s) => set.has(s.extension.toLowerCase()));
+}
+
+export async function getToolCapabilities(): Promise<ToolCapabilities> {
+  if (isTauriRuntime()) {
+    return invoke<ToolCapabilities>("get_tool_capabilities");
+  }
+  return {
+    ytdlpAvailable: true,
+    ffmpegAvailable: true,
+    explorerMenuEnabled: mockExplorerMenuEnabled,
+  };
+}
+
+export async function setExplorerContextMenu(enabled: boolean): Promise<boolean> {
+  if (isTauriRuntime()) {
+    return invoke<boolean>("set_explorer_context_menu", { enabled });
+  }
+  mockExplorerMenuEnabled = enabled;
+  return enabled;
+}
+
+export async function listenClipboardUrlDetected(
+  handler: (event: ClipboardUrlEvent) => void
+): Promise<UnlistenFn> {
+  if (isTauriRuntime()) {
+    return listen<ClipboardUrlEvent>("clipboard-url-detected", (event) => {
+      handler(event.payload);
+    });
+  }
+  return () => {};
+}
+
+export async function listenOpenTurboCopyDir(
+  handler: (dir: string) => void
+): Promise<UnlistenFn> {
+  if (isTauriRuntime()) {
+    return listen<string>("open-turbocopy-dir", (event) => {
+      handler(event.payload);
+    });
+  }
+  return () => {};
+}
+
+export async function listenSchedulerEvent(
+  handler: (event: SchedulerEvent) => void
+): Promise<UnlistenFn> {
+  if (isTauriRuntime()) {
+    return listen<SchedulerEvent>("scheduler-event", (event) => {
+      handler(event.payload);
+    });
+  }
+  return () => {};
 }
 
 export async function cancelDownload(id: string, deleteFile: boolean): Promise<void> {

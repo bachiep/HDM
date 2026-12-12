@@ -5,7 +5,7 @@ use std::collections::{HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
@@ -85,34 +85,118 @@ enum BufferedPayload {
 }
 
 #[cfg(target_os = "windows")]
-fn is_removable_drive(path: &Path) -> bool {
+fn drive_root_wide(path: &Path) -> Option<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetDriveTypeW(lpRootPathName: *const u16) -> u32;
-    }
-
-    const DRIVE_REMOVABLE: u32 = 2;
 
     let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let s = canonical.to_string_lossy();
     let trimmed = s.strip_prefix(r"\\?\").unwrap_or(&s);
     if trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
         let root = format!("{}:\\", &trimmed[..1]);
-        let wide: Vec<u16> = std::ffi::OsStr::new(&root)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let dtype = unsafe { GetDriveTypeW(wide.as_ptr()) };
-        return dtype == DRIVE_REMOVABLE;
+        return Some(
+            std::ffi::OsStr::new(&root)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect(),
+        );
     }
-    false
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn is_removable_drive(path: &Path) -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDriveTypeW(lpRootPathName: *const u16) -> u32;
+    }
+
+    const DRIVE_REMOVABLE: u32 = 2;
+    match drive_root_wide(path) {
+        Some(wide) => unsafe { GetDriveTypeW(wide.as_ptr()) == DRIVE_REMOVABLE },
+        None => false,
+    }
+}
+
+/// Detects the volume filesystem name ("NTFS", "FAT32", "exFAT", ...) via `GetVolumeInformationW`.
+#[cfg(target_os = "windows")]
+pub fn detect_filesystem(path: &Path) -> Option<String> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetVolumeInformationW(
+            lpRootPathName: *const u16,
+            lpVolumeNameBuffer: *mut u16,
+            nVolumeNameSize: u32,
+            lpVolumeSerialNumber: *mut u32,
+            lpMaximumComponentLength: *mut u32,
+            lpFileSystemFlags: *mut u32,
+            lpFileSystemNameBuffer: *mut u16,
+            nFileSystemNameSize: u32,
+        ) -> i32;
+    }
+
+    let wide = drive_root_wide(path)?;
+    let mut fs_name = [0u16; 64];
+    let ok = unsafe {
+        GetVolumeInformationW(
+            wide.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            fs_name.as_mut_ptr(),
+            fs_name.len() as u32,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let len = fs_name.iter().position(|&c| c == 0).unwrap_or(fs_name.len());
+    Some(String::from_utf16_lossy(&fs_name[..len]))
 }
 
 #[cfg(not(target_os = "windows"))]
 fn is_removable_drive(_path: &Path) -> bool {
     false
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn detect_filesystem(_path: &Path) -> Option<String> {
+    None
+}
+
+fn is_fat_like(fs_name: &str) -> bool {
+    let l = fs_name.to_ascii_lowercase();
+    l == "fat32" || l == "fat" || l == "exfat"
+}
+
+const AIMD_MIN_WRITERS: usize = 2;
+const AIMD_MAX_WRITERS: usize = 12;
+
+/// AIMD (additive-increase / multiplicative-decrease) controller for writer concurrency.
+/// Increases by 1 while throughput keeps improving, backs off by 25% when throughput
+/// collapses or write latency balloons, and holds otherwise.
+pub fn aimd_next(limit: usize, prev_tput: f64, tput: f64, prev_lat: f64, lat: f64) -> usize {
+    let limit = limit.clamp(AIMD_MIN_WRITERS, AIMD_MAX_WRITERS);
+    if tput <= 0.0 {
+        return limit; // idle interval: nothing to learn
+    }
+    if prev_tput <= 0.0 {
+        return (limit + 1).min(AIMD_MAX_WRITERS); // warm-up probe
+    }
+    let tput_ratio = tput / prev_tput;
+    let lat_ratio = if prev_lat > 0.0 && lat > 0.0 {
+        lat / prev_lat
+    } else {
+        1.0
+    };
+    if tput_ratio < 0.85 || lat_ratio > 1.5 {
+        (((limit as f64) * 0.75).floor() as usize).max(AIMD_MIN_WRITERS)
+    } else if tput_ratio >= 1.05 {
+        (limit + 1).min(AIMD_MAX_WRITERS)
+    } else {
+        limit
+    }
 }
 
 /// Validates that a relative path contains strictly normal components (no `..`, root, or drive prefix).
@@ -141,8 +225,9 @@ fn resolve_thread_counts(mode: &str, dest_dir: &Path) -> (usize, usize) {
         "removable" => (10, 3),
         "burst_tar" => (10, 1),
         _ => {
-            // "auto"
-            if is_removable_drive(dest_dir) {
+            // "auto": removable media or FAT-family volumes get a gentle start; AIMD tunes from there.
+            let fat = detect_filesystem(dest_dir).is_some_and(|f| is_fat_like(&f));
+            if is_removable_drive(dest_dir) || fat {
                 (10, 3)
             } else {
                 (10, 6)
@@ -289,6 +374,9 @@ struct LiveCounters {
     copied_bytes: AtomicU64,
     verified_count: AtomicU64,
     cancelled: AtomicBool,
+    write_nanos: AtomicU64,
+    write_ops: AtomicU64,
+    active_writers: AtomicUsize,
 }
 
 impl LiveCounters {
@@ -298,8 +386,24 @@ impl LiveCounters {
             copied_bytes: AtomicU64::new(0),
             verified_count: AtomicU64::new(0),
             cancelled: AtomicBool::new(false),
+            write_nanos: AtomicU64::new(0),
+            write_ops: AtomicU64::new(0),
+            active_writers: AtomicUsize::new(0),
         })
     }
+
+    fn record_write(&self, elapsed: Duration) {
+        self.write_nanos
+            .fetch_add(elapsed.as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
+        self.write_ops.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Shared gate letting the AIMD tuner park surplus writer threads.
+struct WriterGate {
+    limit: AtomicUsize,
+    readers_done: AtomicBool,
+    finished: AtomicBool,
 }
 
 /// Core synchronous multi-threaded TurboCopy pipeline (intended to run inside `spawn_blocking`).
@@ -332,6 +436,33 @@ fn execute_turbocopy_pipeline(
 
     let (rel_dirs, files, total_bytes) = scan_source_tree(source_dir)?;
     let total_files = files.len() as u64;
+
+    // FAT32 cannot hold files >= 4 GiB: fail fast with a clear message instead of mid-copy.
+    if let Some(fs_name) = detect_filesystem(dest_dir) {
+        if fs_name.eq_ignore_ascii_case("FAT32") || fs_name.eq_ignore_ascii_case("FAT") {
+            const FAT32_MAX: u64 = 4 * 1024 * 1024 * 1024 - 1;
+            if let Some(big) = files.iter().find(|f| f.size > FAT32_MAX) {
+                return Err(format!(
+                    "{:?} is larger than 4 GiB and the destination is formatted as FAT32",
+                    big.rel_path
+                ));
+            }
+        }
+    }
+
+    let aimd = mode == "auto" || mode == "removable";
+    let initial_limit = if aimd {
+        writer_threads.clamp(AIMD_MIN_WRITERS, AIMD_MAX_WRITERS)
+    } else {
+        writer_threads.max(1)
+    };
+    let spawn_count = if aimd { AIMD_MAX_WRITERS } else { initial_limit };
+    counters.active_writers.store(initial_limit, Ordering::Relaxed);
+    let gate = Arc::new(WriterGate {
+        limit: AtomicUsize::new(initial_limit),
+        readers_done: AtomicBool::new(false),
+        finished: AtomicBool::new(false),
+    });
 
     if mode != "burst_tar" {
         // Pre-create all subdirectories breadth-first before writers start
@@ -409,7 +540,25 @@ fn execute_turbocopy_pipeline(
                     }
                 };
 
-                if sender.send(payload).is_err() {
+                // Bounded send that gives up promptly on error/cancel (prevents a deadlock
+                // when every writer has exited and the channel is full).
+                let mut pending = payload;
+                let delivered = loop {
+                    match sender.try_send(pending) {
+                        Ok(()) => break true,
+                        Err(std::sync::mpsc::TrySendError::Full(p)) => {
+                            if cnt.cancelled.load(Ordering::Relaxed)
+                                || err_slot.lock().unwrap().is_some()
+                            {
+                                break false;
+                            }
+                            pending = p;
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break false,
+                    }
+                };
+                if !delivered {
                     break;
                 }
             }
@@ -418,7 +567,7 @@ fn execute_turbocopy_pipeline(
     drop(tx);
 
     // Spawn M writer threads (or 1 sequential tar stream writer in burst_tar mode)
-    let mut writer_handles = Vec::with_capacity(writer_threads);
+    let mut writer_handles = Vec::with_capacity(spawn_count);
     if mode == "burst_tar" {
         let dst_dir_owned = dest_dir.to_path_buf();
         let rx_w = Arc::clone(&rx_shared);
@@ -526,16 +675,24 @@ fn execute_turbocopy_pipeline(
             }
         }));
     } else {
-        for _ in 0..writer_threads {
+        for w_idx in 0..spawn_count {
             let dst_root = dest_dir.to_path_buf();
             let rx_w = Arc::clone(&rx_shared);
             let cnt = Arc::clone(&counters);
             let err_slot = Arc::clone(&first_error);
+            let gate_w = Arc::clone(&gate);
 
             writer_handles.push(std::thread::spawn(move || {
                 loop {
                     if cnt.cancelled.load(Ordering::Relaxed) || err_slot.lock().unwrap().is_some() {
                         break;
+                    }
+                    // AIMD gate: surplus writers park until the tuner admits them (or input ends).
+                    while w_idx >= gate_w.limit.load(Ordering::Relaxed)
+                        && !gate_w.readers_done.load(Ordering::Relaxed)
+                        && !cnt.cancelled.load(Ordering::Relaxed)
+                    {
+                        std::thread::sleep(Duration::from_millis(15));
                     }
                     let item = {
                         let guard = rx_w.lock().unwrap();
@@ -556,7 +713,10 @@ fn execute_turbocopy_pipeline(
                             if let Some(parent) = target.parent() {
                                 let _ = fs::create_dir_all(parent);
                             }
-                            fs::write(&target, &data)
+                            let t_write = Instant::now();
+                            let write_res = fs::write(&target, &data);
+                            cnt.record_write(t_write.elapsed());
+                            write_res
                                 .map_err(|e| format!("Failed writing {:?}: {}", target, e))
                                 .and_then(|_| {
                                     if let Some(expected_hash) = src_sha256 {
@@ -654,11 +814,64 @@ fn execute_turbocopy_pipeline(
         }
     }
 
+    // AIMD tuner: re-evaluates writer concurrency every 500 ms from throughput + write latency.
+    let tuner_handle = if aimd {
+        let g = Arc::clone(&gate);
+        let cnt = Arc::clone(&counters);
+        Some(std::thread::spawn(move || {
+            let mut prev_bytes = 0u64;
+            let mut prev_nanos = 0u64;
+            let mut prev_ops = 0u64;
+            let mut prev_tput = 0.0f64;
+            let mut prev_lat = 0.0f64;
+            loop {
+                for _ in 0..10 {
+                    if g.finished.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                let bytes = cnt.copied_bytes.load(Ordering::Relaxed);
+                let nanos = cnt.write_nanos.load(Ordering::Relaxed);
+                let ops = cnt.write_ops.load(Ordering::Relaxed);
+                let tput = (bytes.saturating_sub(prev_bytes)) as f64 / 0.5;
+                let d_ops = ops.saturating_sub(prev_ops);
+                let lat = if d_ops > 0 {
+                    nanos.saturating_sub(prev_nanos) as f64 / d_ops as f64
+                } else {
+                    0.0
+                };
+                let cur = g.limit.load(Ordering::Relaxed);
+                let next = aimd_next(cur, prev_tput, tput, prev_lat, lat);
+                if next != cur {
+                    g.limit.store(next, Ordering::Relaxed);
+                }
+                cnt.active_writers.store(next, Ordering::Relaxed);
+                if tput > 0.0 {
+                    prev_tput = tput;
+                }
+                if lat > 0.0 {
+                    prev_lat = lat;
+                }
+                prev_bytes = bytes;
+                prev_nanos = nanos;
+                prev_ops = ops;
+            }
+        }))
+    } else {
+        None
+    };
+
     for h in reader_handles {
         let _ = h.join();
     }
+    gate.readers_done.store(true, Ordering::Relaxed);
     for h in writer_handles {
         let _ = h.join();
+    }
+    gate.finished.store(true, Ordering::Relaxed);
+    if let Some(t) = tuner_handle {
+        let _ = t.join();
     }
 
     if let Some(err) = first_error.lock().unwrap().take() {
@@ -841,6 +1054,10 @@ impl TurboCopyManager {
                             j.copied_files = cf;
                             j.copied_bytes = cb;
                             j.verified_count = vc;
+                            let aw = poll_cnt.active_writers.load(Ordering::Relaxed);
+                            if aw > 0 {
+                                j.writer_threads = aw;
+                            }
                             j.speed_bytes_per_sec = ((cb as f64) / elapsed) as u64;
                             j.files_per_sec = (cf as f64) / elapsed;
                         }
@@ -1089,6 +1306,70 @@ mod tests {
         assert_eq!(res.file_count, 1000);
         assert!(res.total_bytes > 0);
         assert!(res.verified_ok);
+    }
+
+    #[test]
+    fn test_aimd_tuner_increase_decrease_hold_and_bounds() {
+        // Warm-up probe increases
+        assert_eq!(aimd_next(4, 0.0, 1_000_000.0, 0.0, 0.0), 5);
+        // Idle interval holds
+        assert_eq!(aimd_next(6, 5e6, 0.0, 1e5, 0.0), 6);
+        // Throughput improved >= 5% -> additive increase
+        assert_eq!(aimd_next(6, 10e6, 12e6, 1e5, 1e5), 7);
+        // Throughput collapsed -> multiplicative decrease (x0.75)
+        assert_eq!(aimd_next(8, 10e6, 6e6, 1e5, 1e5), 6);
+        // Latency ballooned -> multiplicative decrease
+        assert_eq!(aimd_next(8, 10e6, 10e6, 1e5, 3e5), 6);
+        // Flat -> hold
+        assert_eq!(aimd_next(6, 10e6, 10.2e6, 1e5, 1.1e5), 6);
+        // Bounds 2..=12
+        assert_eq!(aimd_next(12, 10e6, 20e6, 1e5, 1e5), 12);
+        assert_eq!(aimd_next(2, 10e6, 1e6, 1e5, 1e5), 2);
+        assert_eq!(aimd_next(100, 0.0, 1.0, 0.0, 0.0), 12);
+    }
+
+    #[test]
+    fn test_detect_filesystem_and_auto_mode_aimd_copy() {
+        let base = std::env::temp_dir().join(format!("hdm_aimd_test_{}", Uuid::new_v4()));
+        let src = base.join("src");
+        let dst = base.join("dst");
+        fs::create_dir_all(&src).unwrap();
+        for i in 0..200 {
+            fs::write(src.join(format!("f{:03}.bin", i)), vec![(i % 251) as u8; 2048 + i]).unwrap();
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let fs_name = detect_filesystem(&base).expect("filesystem should be detectable");
+            assert!(!fs_name.is_empty());
+            println!("[TurboCopy] temp volume filesystem = {}", fs_name);
+        }
+
+        // "auto" exercises the AIMD gate (12 spawned writers, initial limit 3)
+        let counters = LiveCounters::new();
+        let (tf, _) = execute_turbocopy_pipeline(
+            &src,
+            &dst,
+            "auto",
+            true,
+            4,
+            3,
+            Arc::clone(&counters),
+        )
+        .unwrap();
+        assert_eq!(tf, 200);
+        assert_eq!(counters.verified_count.load(Ordering::Relaxed), 200);
+        assert_eq!(counters.copied_files.load(Ordering::Relaxed), 200);
+        let aw = counters.active_writers.load(Ordering::Relaxed);
+        assert!((AIMD_MIN_WRITERS..=AIMD_MAX_WRITERS).contains(&aw), "active writers = {}", aw);
+        for i in [0usize, 77, 199] {
+            assert_eq!(
+                fs::read(dst.join(format!("f{:03}.bin", i))).unwrap(),
+                vec![(i % 251) as u8; 2048 + i]
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

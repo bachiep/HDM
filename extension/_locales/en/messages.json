@@ -15,6 +15,14 @@
     "message": "Download Media with HDM (yt-dlp)",
     "description": "Context menu title for media"
   },
+  "contextSendAllMediaWithHdm": {
+    "message": "Send All Page Media to HDM",
+    "description": "Context menu title to send all detected streams on the active tab"
+  },
+  "contextSendPageGrabber": {
+    "message": "Send Page to HDM (Site Grabber / Media)",
+    "description": "Context menu title to send page URL to HDM"
+  },
   "notifSentTitle": {
     "message": "Sent to HDM",
     "description": "Notification title when a download is forwarded"
@@ -24,6 +32,19 @@
     "description": "Notification body",
     "placeholders": {
       "filename": {
+        "content": "$1"
+      }
+    }
+  },
+  "notifBatchSentTitle": {
+    "message": "Sent Media Batch to HDM",
+    "description": "Notification title when all detected media streams are forwarded"
+  },
+  "notifBatchSentBody": {
+    "message": "Queued $COUNT$ media stream(s) in Hyper Download Manager.",
+    "description": "Notification body for batch media send",
+    "placeholders": {
+      "count": {
         "content": "$1"
       }
     }

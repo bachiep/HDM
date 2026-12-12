@@ -11,6 +11,7 @@ import {
   Music,
   Pause,
   Play,
+  RefreshCw,
   ShieldAlert,
   ShieldCheck,
   Trash2,
@@ -20,8 +21,8 @@ import type { TranslationKey } from "../i18n";
 import {
   formatBytes,
   formatEta,
-  formatPercent,
   formatSpeed,
+  getItemProgressPercent,
   normalizeCategory,
 } from "../lib/format";
 import { ChunkBar } from "./ChunkBar";
@@ -35,6 +36,7 @@ interface DownloadCardProps {
   onOpenFile: (id: string) => void;
   onOpenFolder: (id: string) => void;
   onVerifyHash: (id: string) => void;
+  onRequestRefreshLink: (item: DownloadItem) => void;
   onRequestDelete: (item: DownloadItem) => void;
   t: (key: TranslationKey) => string;
 }
@@ -76,18 +78,17 @@ export const DownloadCard: React.FC<DownloadCardProps> = ({
   onOpenFile,
   onOpenFolder,
   onVerifyHash,
+  onRequestRefreshLink,
   onRequestDelete,
   t,
 }) => {
   const cat = normalizeCategory(item.category);
-  const pct =
-    item.status === "completed"
-      ? 100
-      : formatPercent(item.downloadedSize, item.totalSize);
+  const pct = getItemProgressPercent(item);
   const isDownloading = item.status === "downloading";
   const isCompleted = item.status === "completed";
   const canResume =
     item.status === "paused" || item.status === "error" || item.status === "queued";
+  const canRefreshLink = item.status === "paused" || item.status === "error";
 
   const stop = (e: React.MouseEvent, fn: () => void) => {
     e.stopPropagation();
@@ -179,6 +180,18 @@ export const DownloadCard: React.FC<DownloadCardProps> = ({
             </button>
           )}
 
+          {canRefreshLink && (
+            <button
+              type="button"
+              className="icon-action"
+              onClick={(e) => stop(e, () => onRequestRefreshLink(item))}
+              title={t("actionRefreshLink")}
+              aria-label={t("actionRefreshLink")}
+            >
+              <RefreshCw size={15} />
+            </button>
+          )}
+
           {isCompleted && (
             <button
               type="button"
@@ -200,6 +213,18 @@ export const DownloadCard: React.FC<DownloadCardProps> = ({
           >
             <FolderOpen size={15} />
           </button>
+
+          {canRefreshLink && (
+            <button
+              type="button"
+              className="icon-action"
+              onClick={(e) => stop(e, () => onRequestRefreshLink(item))}
+              title={t("actionRefreshLink")}
+              aria-label={t("actionRefreshLink")}
+            >
+              <RefreshCw size={15} />
+            </button>
+          )}
 
           {isCompleted && (
             <button
@@ -231,6 +256,7 @@ export const DownloadCard: React.FC<DownloadCardProps> = ({
           itemStatus={item.status}
           overallPercent={pct}
           segmentLabel={t("segment")}
+          segmented={item.segmented}
         />
 
         <div className="dl-telemetry-row tnum">

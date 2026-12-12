@@ -229,7 +229,7 @@ impl WsBridge {
 
         let _ = write
             .send(Message::Text(
-                json!({ "type": "auth_ok", "version": "1.0.0" }).to_string(),
+                json!({ "type": "auth_ok", "version": env!("CARGO_PKG_VERSION") }).to_string(),
             ))
             .await;
 
@@ -283,7 +283,7 @@ impl WsBridge {
                         Ok(IncomingWsMessage::Auth { .. }) => {
                             let _ = write
                                 .send(Message::Text(
-                                    json!({ "type": "auth_ok", "version": "1.0.0" }).to_string(),
+                                    json!({ "type": "auth_ok", "version": env!("CARGO_PKG_VERSION") }).to_string(),
                                 ))
                                 .await;
                         }

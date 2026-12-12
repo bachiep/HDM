@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   CheckCircle2,
   Cpu,
@@ -26,6 +26,7 @@ import { pickDirectory } from "../lib/tauri";
 
 interface TurboCopyPanelProps {
   jobs: TurboCopyJob[];
+  prefillSourceDir?: string | null;
   onStartJob: (req: TurboCopyRequest) => Promise<void>;
   onCancelJob: (id: string) => Promise<void>;
   onRunBenchmark: () => Promise<TurboBenchmarkResult>;
@@ -115,12 +116,13 @@ function jobStatusClass(status: string): string {
 
 export const TurboCopyPanel: React.FC<TurboCopyPanelProps> = ({
   jobs,
+  prefillSourceDir,
   onStartJob,
   onCancelJob,
   onRunBenchmark,
   t,
 }) => {
-  const [sourceDir, setSourceDir] = useState("");
+  const [sourceDir, setSourceDir] = useState(prefillSourceDir ?? "");
   const [destDir, setDestDir] = useState("");
   const [mode, setMode] = useState<TurboCopyMode>("auto");
   const [verifyHash, setVerifyHash] = useState(true);
@@ -130,6 +132,13 @@ export const TurboCopyPanel: React.FC<TurboCopyPanelProps> = ({
   const [benchRunning, setBenchRunning] = useState(false);
   const [benchResult, setBenchResult] = useState<TurboBenchmarkResult | null>(null);
   const [benchError, setBenchError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (prefillSourceDir) {
+      setSourceDir(prefillSourceDir);
+      setFormError(null);
+    }
+  }, [prefillSourceDir]);
 
   const handlePickSource = async () => {
     const picked = await pickDirectory(sourceDir || undefined);

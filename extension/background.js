@@ -35,6 +35,9 @@ let lastError = "";
 let reconnectAttempts = 0;
 let reconnectTimer = null;
 let authFallbackTimer = null;
+let heartbeatTimer = null;
+let lastPingSentAt = 0;
+let lastPingLatencyMs = null;
 let pendingQueue = [];
 
 // Per-tab detected media streams: Map<tabId, Map<url, MediaItem>>
@@ -124,6 +127,7 @@ function broadcastState() {
       type: "hdm_state_changed",
       connectionState,
       lastError,
+      lastPingLatencyMs,
     })
     .catch(() => {
       // Popup is likely closed; ignore
@@ -145,6 +149,32 @@ function clearTimers() {
     clearTimeout(authFallbackTimer);
     authFallbackTimer = null;
   }
+  if (heartbeatTimer) {
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+  }
+}
+
+function sendPing() {
+  if (!ws || ws.readyState !== WebSocket.OPEN || connectionState !== "connected") {
+    return false;
+  }
+  try {
+    lastPingSentAt = Date.now();
+    ws.send(JSON.stringify({ type: "ping" }));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function startHeartbeat() {
+  if (heartbeatTimer) {
+    clearInterval(heartbeatTimer);
+  }
+  heartbeatTimer = setInterval(() => {
+    sendPing();
+  }, 25000);
 }
 
 function scheduleReconnect() {
@@ -221,6 +251,8 @@ function connectWebSocket() {
     authFallbackTimer = setTimeout(() => {
       if (ws && ws.readyState === WebSocket.OPEN && connectionState === "authenticating") {
         setConnectionState("connected", "");
+        startHeartbeat();
+        sendPing();
         flushPendingQueue();
       }
     }, 350);
@@ -236,6 +268,14 @@ function connectWebSocket() {
     if (!msg || typeof msg !== "object") return;
 
     const msgType = String(msg.type || "").toLowerCase();
+    if (msgType === "pong") {
+      if (lastPingSentAt > 0) {
+        lastPingLatencyMs = Math.max(0, Date.now() - lastPingSentAt);
+        lastPingSentAt = 0;
+        broadcastState();
+      }
+      return;
+    }
     if (
       msgType === "auth_ok" ||
       msgType === "authenticated" ||
@@ -248,6 +288,8 @@ function connectWebSocket() {
         authFallbackTimer = null;
       }
       setConnectionState("connected", "");
+      startHeartbeat();
+      sendPing();
       flushPendingQueue();
       return;
     }
@@ -277,10 +319,8 @@ function connectWebSocket() {
   };
 
   ws.onclose = (ev) => {
-    if (authFallbackTimer) {
-      clearTimeout(authFallbackTimer);
-      authFallbackTimer = null;
-    }
+    clearTimers();
+    lastPingLatencyMs = null;
     ws = null;
     if (ev && (ev.code === 1008 || ev.code === 4001 || ev.code === 4003)) {
       setConnectionState("auth_failed", ev.reason || "Authentication rejected");
@@ -308,7 +348,13 @@ function getCachedHeadersForUrl(url, fallbackReferrer) {
   return out;
 }
 
-function sendDownloadToHdm({ url, filename = "", headers = {}, isMedia = false }) {
+function sendDownloadToHdm({
+  url,
+  filename = "",
+  headers = {},
+  isMedia = false,
+  silent = false,
+}) {
   if (!isValidHttpUrl(url)) {
     return { ok: false, error: "Only http:// and https:// URLs are supported" };
   }
@@ -325,7 +371,9 @@ function sendDownloadToHdm({ url, filename = "", headers = {}, isMedia = false }
   if (ws && ws.readyState === WebSocket.OPEN && connectionState === "connected") {
     try {
       ws.send(JSON.stringify(payload));
-      notify("notifSentTitle", "notifSentBody", [finalFilename]);
+      if (!silent) {
+        notify("notifSentTitle", "notifSentBody", [finalFilename]);
+      }
       return { ok: true };
     } catch (err) {
       return { ok: false, error: String(err?.message || err) };
@@ -333,20 +381,75 @@ function sendDownloadToHdm({ url, filename = "", headers = {}, isMedia = false }
   }
 
   if (connectionState === "auth_failed") {
-    notify("notifAuthFailedTitle", "notifAuthFailedBody");
+    if (!silent) {
+      notify("notifAuthFailedTitle", "notifAuthFailedBody");
+    }
     return { ok: false, error: "Authentication failed" };
   }
 
   // Try connecting immediately and queue briefly if connecting
   if (connectionState === "connecting" || connectionState === "authenticating") {
     pendingQueue.push(payload);
-    notify("notifSentTitle", "notifSentBody", [finalFilename]);
+    if (!silent) {
+      notify("notifSentTitle", "notifSentBody", [finalFilename]);
+    }
     return { ok: true, queued: true };
   }
 
   connectWebSocket();
-  notify("notifDisconnectedTitle", "notifDisconnectedBody");
+  if (!silent) {
+    notify("notifDisconnectedTitle", "notifDisconnectedBody");
+  }
   return { ok: false, error: "HDM desktop app is not connected" };
+}
+
+function sendAllTabMedia(tabId, referrer = "", pageTitle = "") {
+  const mediaMap = typeof tabId === "number" && tabId >= 0 ? tabMediaMap.get(tabId) : null;
+  const items = mediaMap ? Array.from(mediaMap.values()) : [];
+
+  if (items.length === 0) {
+    if (!isValidHttpUrl(referrer)) {
+      return { ok: false, count: 0, error: "No media or HTTP(S) page URL found" };
+    }
+    const headers = getCachedHeadersForUrl(referrer, referrer);
+    const res = sendDownloadToHdm({
+      url: referrer,
+      filename: (pageTitle || extractFilenameFromUrl(referrer)).slice(0, 140),
+      headers,
+      isMedia: true,
+    });
+    return { ...res, count: res.ok ? 1 : 0 };
+  }
+
+  let sentCount = 0;
+  let lastErr = "";
+  for (const item of items) {
+    const headers = getCachedHeadersForUrl(item.url, referrer);
+    const res = sendDownloadToHdm({
+      url: item.url,
+      filename: item.filename || extractFilenameFromUrl(item.url),
+      headers,
+      isMedia: true,
+      silent: true,
+    });
+    if (res.ok) {
+      sentCount += 1;
+    } else if (res.error) {
+      lastErr = res.error;
+    }
+  }
+
+  if (sentCount > 0) {
+    notify("notifBatchSentTitle", "notifBatchSentBody", [String(sentCount)]);
+    return { ok: true, count: sentCount };
+  }
+
+  if (connectionState === "auth_failed") {
+    notify("notifAuthFailedTitle", "notifAuthFailedBody");
+  } else {
+    notify("notifDisconnectedTitle", "notifDisconnectedBody");
+  }
+  return { ok: false, count: 0, error: lastErr || "HDM desktop app is not connected" };
 }
 
 async function loadConfig() {
@@ -371,6 +474,20 @@ function setupContextMenus() {
         chrome.i18n.getMessage("contextDownloadMediaWithHdm") ||
         "Download Media with HDM (yt-dlp)",
       contexts: ["video", "audio", "page"],
+    });
+    chrome.contextMenus.create({
+      id: "hdm-send-all-media",
+      title:
+        chrome.i18n.getMessage("contextSendAllMediaWithHdm") ||
+        "Send All Page Media to HDM",
+      contexts: ["page", "video", "audio"],
+    });
+    chrome.contextMenus.create({
+      id: "hdm-send-page-grabber",
+      title:
+        chrome.i18n.getMessage("contextSendPageGrabber") ||
+        "Send Page to HDM (Site Grabber / Media)",
+      contexts: ["page"],
     });
   });
 }
@@ -568,6 +685,20 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
       headers,
       isMedia: true,
     });
+  } else if (info.menuItemId === "hdm-send-all-media") {
+    if (typeof tab?.id === "number") {
+      sendAllTabMedia(tab.id, referrer || tab?.url || "", tab?.title || "");
+    }
+  } else if (info.menuItemId === "hdm-send-page-grabber") {
+    const targetUrl = info.pageUrl || tab?.url;
+    if (!targetUrl || !isValidHttpUrl(targetUrl)) return;
+    const headers = getCachedHeadersForUrl(targetUrl, referrer);
+    sendDownloadToHdm({
+      url: targetUrl,
+      filename: (tab?.title || extractFilenameFromUrl(targetUrl)).slice(0, 140),
+      headers,
+      isMedia: true,
+    });
   }
 });
 
@@ -608,6 +739,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse({
         connectionState,
         lastError,
+        lastPingLatencyMs,
         config,
         tabId,
         activeTabUrl: activeTab?.url || "",
@@ -651,6 +783,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     reconnectAttempts = 0;
     connectWebSocket();
     sendResponse({ ok: true, connectionState });
+    return false;
+  }
+
+  if (msg.type === "ping") {
+    const ok = sendPing();
+    sendResponse({ ok, connectionState, lastPingLatencyMs });
+    return false;
+  }
+
+  if (msg.type === "send_all_media") {
+    const res = sendAllTabMedia(
+      msg.tabId,
+      msg.referrer || "",
+      msg.pageTitle || ""
+    );
+    sendResponse(res);
     return false;
   }
 

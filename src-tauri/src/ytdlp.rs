@@ -74,6 +74,21 @@ pub fn parse_progress_line(line: &str) -> Option<YtdlpProgressUpdate> {
     None
 }
 
+/// Returns true when `name --version` (or `-version` for ffmpeg) runs successfully.
+pub fn is_tool_available(name: &str) -> bool {
+    let mut cmd = std::process::Command::new(name);
+    cmd.arg(if name == "ffmpeg" { "-version" } else { "--version" })
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.status().map(|s| s.success()).unwrap_or(false)
+}
+
 pub fn format_ytdlp_output_template(save_dir: &Path, desired_filename: Option<&str>) -> String {
     match desired_filename
         .map(str::trim)

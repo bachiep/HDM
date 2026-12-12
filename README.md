@@ -3,19 +3,21 @@
 </p>
 
 <p align="center">
-  <strong>Hyper Download Manager (HDM)</strong> — A modern, open-source, high-speed multi-connection download manager and adaptive small-file transfer accelerator built with <strong>Rust</strong>, <strong>Tauri v2</strong>, and <strong>React + TypeScript</strong>.
+  <strong>Hyper Download Manager (HDM) v1.1.0</strong> — A modern, open-source, high-speed multi-connection download manager and adaptive small-file transfer accelerator built with <strong>Rust</strong>, <strong>Tauri v2</strong>, and <strong>React + TypeScript</strong>.
 </p>
 
 ---
 
-## Highlights
+## Highlights (v1.1.0)
 
-- **Async Multi-Connection HTTP/1.1 & HTTP/2 Engine**: Splits files into up to 32 concurrent byte-range chunks with pre-allocation, disjoint offset writes, automatic retries, true Pause & Resume, dynamic global speed limiter, and atomic JSON state persistence across restarts.
-- **HDM TurboCopy (Adaptive Multi-Thread Small-File Transfer)**: Decoupled multi-reader RAM-buffered pipeline (`auto` with Windows `GetDriveTypeW` removable-drive detection, `ssd`, `removable`, and `burst_tar` POSIX USTAR 0%-store sequential archiver) with optional SHA-256 read-back verification and built-in 1,000-file benchmark.
-- **Native Media & Stream Support (`yt-dlp`)**: Download HLS (`.m3u8`), DASH (`.mpd`), YouTube, Vimeo, Twitch, TikTok, and more with live progress streaming and shell-free argument-safe execution.
+- **Async Multi-Connection HTTP/1.1 & HTTP/2 Engine**: Splits files into up to 32 concurrent byte-range chunks with pre-allocation, disjoint offset writes, strict `206 Partial Content` range checks, automatic retries, true Pause & Resume, **Refresh Expired Link** (resume without losing downloaded bytes), dynamic global speed limiter, and atomic JSON state persistence.
+- **Native Pure-Rust HLS & MPEG-DASH Downloader (`media_parser.rs`) + `yt-dlp`**: Parses HLS (`.m3u8` master/media playlists + `#EXT-X-MAP`) and DASH (`.mpd` `BaseURL`, `SegmentList`, `SegmentTemplate`) natively with 6 concurrent segment workers when `yt-dlp` is absent or bypassed, plus full `yt-dlp` support for YouTube, Vimeo, Twitch, TikTok, and encrypted streams.
+- **Site Grabber (`grabber.rs`)**: Same-host HTML crawler (depth `1–2`, capped at 2 MiB/page and 500 resources) with category/extension filters and 1-click batch queueing.
+- **Download Scheduler + System Tray + Windows Clipboard Watcher**: Local `HH:MM` active-window scheduler with post-completion actions (`notify`, `none`, `sleep`, `shutdown`), single-instance system tray (`Show HDM`, `Pause All`, `Resume All`, `Quit`, minimize-to-tray), and live clipboard URL detection banner.
+- **HDM TurboCopy (AIMD Adaptive Multi-Thread Small-File Transfer)**: Decoupled multi-reader RAM-buffered pipeline (`auto` with Win32 `GetDriveTypeW` + `GetVolumeInformationW` FAT32/exFAT/NTFS detection and AIMD writer tuning `2..=12`, `ssd`, `removable`, and `burst_tar` POSIX USTAR 0%-store sequential archiver) + Windows Explorer HKCU context menu (`Transfer with HDM TurboCopy`).
 - **Built-in Cryptographic Integrity Verification**: Single-pass streaming SHA-256 & MD5 hashing with instant match/mismatch badges against expected checksums.
-- **Chrome & Edge Manifest V3 Extension**: Automatic download interception, context menus, and per-tab HLS/DASH/video/audio media sniffer paired over an authenticated localhost-only WebSocket bridge.
-- **Apple HIG Liquid Glass UI + 4 Languages**: Dark & Light themes, real-time 60-tick throughput sparkline, per-chunk visual progress bars, tabular numerals (`tnum`), and live-switchable **English (`en`)**, **Vietnamese (`vi`)**, **Japanese (`ja`)**, and **Simplified Chinese (`zh`)**.
+- **Chrome & Edge Manifest V3 Extension (v1.1.0)**: Automatic download interception, context menus, per-tab HLS/DASH/video/audio media sniffer, **Send All Page Media**, and 25s heartbeat ping latency over an authenticated localhost-only WebSocket bridge.
+- **Apple HIG Liquid Glass UI + 8 Languages**: Dark & Light themes, 60-tick throughput sparkline, per-chunk visual progress bars, tabular numerals (`tnum`), and live-switchable **English (`en`)**, **Vietnamese (`vi`)**, **Japanese (`ja`)**, **Simplified Chinese (`zh`)**, **Korean (`ko`)**, **Spanish (`es`)**, **French (`fr`)**, and **German (`de`)**.
 
 ---
 
@@ -27,13 +29,15 @@
 | **Core Runtime** | Rust (`tokio` + `reqwest`) + Tauri v2 | Legacy Win32 C++ |
 | **Multi-Connection Acceleration** | Up to 32 concurrent HTTP/1.1 & HTTP/2 range chunks | Up to 32 connections |
 | **Per-Chunk Live Visualizer** | Real-time segmented chunk progress bar + Inspector table | Basic progress bars |
-| **Pause & Resume + Crash Recovery** | Atomic state persistence (`state.json`), seamless resume | Supported |
-| **Media / HLS / DASH / YouTube** | Native `yt-dlp` pipeline + MV3 browser media sniffer | Built-in sniffer (often breaks on encrypted streams) |
+| **Refresh Expired Download Link** | Update URL/headers while keeping all partial bytes on disk | Supported |
+| **Native HLS / DASH / YouTube** | Pure-Rust HLS/DASH segment engine + `yt-dlp` + MV3 sniffer | Built-in sniffer |
+| **Site Grabber** | Same-host HTML crawler (depth 1–2, extension filters) | Supported |
+| **Scheduler & Completion Actions** | Time-window scheduler (`notify` / `sleep` / `shutdown`) + Tray | Supported |
 | **Built-in SHA-256 & MD5 Verifier** | Single-pass streaming hash + expected checksum match | Not built-in |
-| **Adaptive Small-File Copy (TurboCopy)** | Built-in (`auto`, `ssd`, `removable`, `burst_tar` USTAR) | Not available |
-| **Browser Integration Security** | Localhost-only (`127.0.0.1`) WS + 64-char constant-time token | Native messaging host |
+| **Adaptive Small-File Copy (TurboCopy)** | AIMD multi-thread (`auto`, `ssd`, `removable`, `burst_tar`) + Explorer menu | Not available |
+| **Browser Integration Security** | Localhost `127.0.0.1` WS + Origin allowlist + 64-hex constant-time token | Native messaging host |
 | **UI & Themes** | Liquid Glass Dark & Light themes, 60-tick speed graph | Classic Windows 98/XP era UI |
-| **Multi-Language UI** | Live switchable `en`, `vi`, `ja`, `zh` | Separate language packs |
+| **Multi-Language UI** | Live switchable `en`, `vi`, `ja`, `zh`, `ko`, `es`, `fr`, `de` | Separate language packs |
 
 ---
 
@@ -41,47 +45,45 @@
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────┐
-│                       HDM Desktop App (Tauri v2)                        │
+│                    HDM Desktop App v1.1.0 (Tauri v2)                    │
 ├───────────────────────────────────┬─────────────────────────────────────┤
 │   Frontend (React + TypeScript)   │      Backend (Rust + Tokio)         │
-│  • Liquid Glass UI & Dark/Light   │  • engine.rs: Async HTTP Range      │
-│  • 60-tick SVG Speed Sparkline    │    chunked downloader + rate limit  │
-│  • Per-Chunk Bar & Inspector      │  • ytdlp.rs: Shell-free yt-dlp      │
-│  • TurboCopy Panel & Benchmark    │  • hasher.rs: Streaming SHA256/MD5  │
-│  • 4-Language i18n (vi/en/ja/zh)  │  • turbocopy.rs: Decoupled N->M     │
-│                                   │    RAM-buffered copy + USTAR tar    │
+│  • Liquid Glass UI & Dark/Light   │  • engine.rs: HTTP Range + Scheduler│
+│  • 60-tick SVG Speed Sparkline    │  • media_parser.rs: Native HLS/DASH │
+│  • Site Grabber & Refresh Link    │  • grabber.rs: Same-host crawler    │
+│  • TurboCopy Panel & Benchmark    │  • ytdlp.rs: Shell-free yt-dlp      │
+│  • Clipboard Prompt Banner        │  • clipboard.rs & shell_ext.rs      │
+│  • 8-Language i18n                │  • hasher.rs: Streaming SHA256/MD5  │
+│                                   │  • turbocopy.rs: AIMD + USTAR tar   │
 │           Tauri v2 IPC            │  • storage.rs: Atomic JSON state    │
-│    (15 commands + 3 events) ◄────►│  • ws_bridge.rs: 127.0.0.1 WS       │
+│    (21 commands + 6 events) ◄────►│  • ws_bridge.rs: 127.0.0.1 WS       │
 └───────────────────────────────────┴──────────────────▲──────────────────┘
                                                        │ ws://127.0.0.1:45890
-                                                       │ Auth Token (64-hex)
+                                                       │ Origin Check + 64-hex Auth
                                     ┌──────────────────┴──────────────────┐
-                                    │ Chrome / Edge MV3 Extension         │
+                                    │ Chrome / Edge MV3 Extension v1.1.0  │
                                     │ • Auto-intercept downloads          │
-                                    │ • Context menus (Link / Media)      │
+                                    │ • Context menus + Send All Media    │
                                     │ • HLS/DASH/Video/Audio sniffer      │
                                     └─────────────────────────────────────┘
 ```
 
 ### HDM TurboCopy Benchmark (Empirical)
 
-Running the built-in **1,000 Small-File Benchmark** (`4 KiB – 32 KiB`, 17.59 MiB across 10 directories) via `cargo test`:
+Running the built-in **1,000 Small-File Benchmark** (`4 KiB – 32 KiB`, `17.59 MiB` across 10 directories) compares 1-thread sequential `std::fs::copy` against TurboCopy's decoupled multi-reader RAM-buffered pipeline with full byte-by-byte verification.
 
-| Pipeline | Elapsed Time | Throughput | Integrity Check |
-|---|---:|---:|:---:|
-| 1-Thread Sequential (`std::fs::copy`) | ~1,357 ms | ~12.96 MB/s | — |
-| **HDM TurboCopy (12 Readers → RAM Buffer → 8 Writers)** | **~932 ms** | **~18.86 MB/s (1.46×)** | **100% Byte-Verified** |
-
-*(Actual numbers vary by SSD/NVMe/SD hardware; run the live benchmark anytime inside the **TurboCopy** tab.)*
+- On warm-cache Windows NTFS local drives, repeated `cargo test` runs measured **0.98× – 2.46×** depending on OS filesystem cache state, antivirus scanning, and NVMe queue depth, with **100% integrity verification** passing on every run.
+- TurboCopy shines most on cold caches, deep directory trees, and **SD/USB removable media** (`removable` AIMD `2..=12` writers or `burst_tar` zero-compression sequential USTAR `.tar` streaming). Run the live benchmark anytime inside the **TurboCopy** tab.
 
 ---
 
 ## Security Architecture
 
-- **Strict URL Scheme Validation**: Only `http://` and `https://` URLs with valid hosts are accepted; `file://`, `javascript:`, `ftp://`, `data:`, and CLI-flag payloads (`--exec=...`) are rejected.
-- **Path Traversal & Reserved-Name Protection**: Download filenames and auto-categorized subdirectories are strictly sanitized/allowlisted against `..`, `/`, `\`, control characters, and Windows reserved device names (`CON`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`). TurboCopy rejects symlinks, `..` components, and destination-inside-source recursion.
-- **Localhost-Only Authenticated WebSocket Bridge**: Binds strictly to `127.0.0.1` (never `0.0.0.0`), requires a 64-character hex token handshake within 10 seconds using constant-time byte comparison.
-- **Command-Injection-Safe `yt-dlp` Execution**: Invokes `yt-dlp` directly via `tokio::process::Command` (zero shell), separates options from the URL with `--`, strips CR/LF/NUL from custom headers, and hides console windows on Windows (`CREATE_NO_WINDOW`).
+- **Strict Tauri WebView CSP**: Enforces `"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost"`.
+- **Strict URL & Redirect Policy**: Only `http://` and `https://` URLs with valid hosts are accepted (`file://`, `javascript:`, `ftp://`, `data:`, `--exec=...` rejected); redirects are capped at 10 hops and block `https -> http` downgrades and non-HTTP(S) schemes.
+- **Header & Template Injection Guards**: Forbidden hop-by-hop/framing headers (`Host`, `Transfer-Encoding`, `Content-Length`, `Connection`, `Upgrade`, `Range`, `TE`, `Trailer`, `Keep-Alive`, `Proxy-*`) are stripped from custom header maps; `yt-dlp` runs without a shell (`--` separator, CR/LF/NUL header stripping, `%` escaped as `%%` in `-o` templates).
+- **Path Traversal & Reserved-Name Protection**: Filenames and auto-categorized subdirectories are strictly sanitized/allowlisted against `..`, `/`, `\`, control characters, and Windows reserved device names (`CON`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`). TurboCopy rejects symlinks, `..` components, destination-inside-source recursion, and `>= 4 GiB` files on `FAT32`.
+- **Hardened WebSocket Bridge (`127.0.0.1`)**: Strictly localhost-bound, enforces an `Origin` allowlist (`chrome-extension://`, `moz-extension://`, `extension://`, `localhost`, `127.0.0.1`, `[::1]`, or absent `Origin`; rejects external web origins like `https://evil.com` with `403 Forbidden`), caps frames/messages at `64 KiB` and concurrent connections at `32`, and requires a 64-character hex token handshake within 10s via constant-time comparison.
 
 ---
 
@@ -90,7 +92,7 @@ Running the built-in **1,000 Small-File Benchmark** (`4 KiB – 32 KiB`, 17.59 M
 - **Node.js** 18+ and **npm**
 - **Rust** toolchain (`rustc` + `cargo`) via [rustup](https://rustup.rs/)
 - **Windows**: WebView2 Runtime (pre-installed on Windows 10/11) and NSIS (bundled automatically by Tauri)
-- **Optional (Media Downloads)**: [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) available in your system `PATH`
+- **Optional (Media Downloads)**: [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) and [`ffmpeg`](https://ffmpeg.org/) available in your system `PATH` (HDM falls back to its built-in pure-Rust HLS/DASH downloader when `yt-dlp` is not installed)
 
 ---
 
@@ -124,7 +126,7 @@ npm run tauri build
 
 Artifacts produced:
 - Standalone executable: `src-tauri/target/release/hdm.exe`
-- Windows NSIS installer: `src-tauri/target/release/bundle/nsis/HDM_1.0.0_x64-setup.exe`
+- Windows NSIS installer: `src-tauri/target/release/bundle/nsis/HDM_1.1.0_x64-setup.exe`
 
 ---
 
@@ -137,8 +139,8 @@ Artifacts produced:
 5. Pin the **HDM** extension icon, click it, paste your **Auth Token**, and click **Save & Connect**.
 6. Once the status dot turns green (**Connected to HDM**):
    - Matching browser downloads are automatically intercepted and accelerated by HDM.
-   - Right-click any link, video, or audio element and choose **Download with HDM** or **Download Media with HDM (yt-dlp)**.
-   - Open the popup on any media page to see detected HLS/DASH/video/audio streams and send them to HDM in 1 click.
+   - Right-click any link, video, audio, or page and choose **Download with HDM**, **Download Media with HDM (yt-dlp)**, **Send All Page Media to HDM**, or **Send Page to HDM (Site Grabber / Media)**.
+   - Open the popup on any media page to see detected HLS/DASH/video/audio streams and send individual items or **Send All** in 1 click.
 
 ---
 

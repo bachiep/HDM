@@ -1,8 +1,33 @@
 import React, { useEffect, useState } from "react";
-import { Copy, FolderOpen, Save, Settings, X } from "lucide-react";
-import type { AppSettings, Language, ThemeMode } from "../types";
+import {
+  CheckCircle2,
+  Copy,
+  FolderOpen,
+  Save,
+  Settings,
+  X,
+  XCircle,
+} from "lucide-react";
+import type {
+  AppSettings,
+  Language,
+  SchedulerConfig,
+  ThemeMode,
+  ToolCapabilities,
+} from "../types";
 import { LANGUAGES, type TranslationKey } from "../i18n";
-import { pickDirectory } from "../lib/tauri";
+import {
+  getToolCapabilities,
+  pickDirectory,
+  setExplorerContextMenu,
+} from "../lib/tauri";
+
+const DEFAULT_SCHEDULER: SchedulerConfig = {
+  enabled: false,
+  startTime: "01:00",
+  stopTime: "07:00",
+  onComplete: "notify",
+};
 
 interface SettingsModalProps {
   open: boolean;
@@ -10,6 +35,7 @@ interface SettingsModalProps {
   onClose: () => void;
   onSave: (next: AppSettings) => Promise<void>;
   onCopyToken: (token: string) => void;
+  onNotify?: (msg: string, tone?: "info" | "success" | "warning" | "error") => void;
   t: (key: TranslationKey) => string;
 }
 
@@ -19,19 +45,60 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onClose,
   onSave,
   onCopyToken,
+  onNotify,
   t,
 }) => {
   const [draft, setDraft] = useState<AppSettings>(settings);
   const [saving, setSaving] = useState(false);
+  const [capabilities, setCapabilities] = useState<ToolCapabilities | null>(null);
+  const [updatingExplorer, setUpdatingExplorer] = useState(false);
 
   useEffect(() => {
     if (open) {
-      setDraft({ ...settings });
+      setDraft({
+        ...settings,
+        scheduler: { ...DEFAULT_SCHEDULER, ...(settings.scheduler ?? {}) },
+        minimizeToTray: settings.minimizeToTray ?? true,
+      });
       setSaving(false);
+      getToolCapabilities()
+        .then(setCapabilities)
+        .catch(() => setCapabilities(null));
     }
   }, [open, settings]);
 
   if (!open) return null;
+
+  const scheduler: SchedulerConfig = {
+    ...DEFAULT_SCHEDULER,
+    ...(draft.scheduler ?? {}),
+  };
+
+  const updateScheduler = (patch: Partial<SchedulerConfig>) => {
+    setDraft((p) => ({
+      ...p,
+      scheduler: { ...DEFAULT_SCHEDULER, ...(p.scheduler ?? {}), ...patch },
+    }));
+  };
+
+  const handleToggleExplorerMenu = async () => {
+    if (updatingExplorer) return;
+    const nextVal = !(capabilities?.explorerMenuEnabled ?? false);
+    setUpdatingExplorer(true);
+    try {
+      const applied = await setExplorerContextMenu(nextVal);
+      setCapabilities((prev) =>
+        prev
+          ? { ...prev, explorerMenuEnabled: applied }
+          : { ytdlpAvailable: false, ffmpegAvailable: false, explorerMenuEnabled: applied }
+      );
+      onNotify?.(t("toastExplorerMenuUpdated"), "success");
+    } catch (err) {
+      onNotify?.(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setUpdatingExplorer(false);
+    }
+  };
 
   const handleBrowse = async () => {
     const picked = await pickDirectory(draft.defaultSaveDir);
@@ -250,6 +317,157 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 >
                   <span className="switch-knob" />
                 </button>
+              </div>
+            </div>
+
+            {/* Scheduler Section */}
+            <div className="settings-group">
+              <div className="settings-group-title">{t("settingsScheduler")}</div>
+
+              <div className="toggle-card">
+                <div className="toggle-info">
+                  <span className="toggle-title">{t("schedulerEnabled")}</span>
+                  <span className="toggle-desc">{t("schedulerEnabledHint")}</span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={scheduler.enabled}
+                  className={`switch ${scheduler.enabled ? "on" : ""}`}
+                  onClick={() => updateScheduler({ enabled: !scheduler.enabled })}
+                >
+                  <span className="switch-knob" />
+                </button>
+              </div>
+
+              <div className="form-row-2">
+                <div className="form-field">
+                  <label className="form-label" htmlFor="set-sched-start">
+                    {t("schedulerStartTime")}
+                  </label>
+                  <input
+                    id="set-sched-start"
+                    type="time"
+                    className="form-input tnum"
+                    value={scheduler.startTime}
+                    onChange={(e) => updateScheduler({ startTime: e.target.value })}
+                  />
+                </div>
+
+                <div className="form-field">
+                  <label className="form-label" htmlFor="set-sched-stop">
+                    {t("schedulerStopTime")}
+                  </label>
+                  <input
+                    id="set-sched-stop"
+                    type="time"
+                    className="form-input tnum"
+                    value={scheduler.stopTime}
+                    onChange={(e) => updateScheduler({ stopTime: e.target.value })}
+                  />
+                </div>
+              </div>
+
+              <div className="form-field">
+                <label className="form-label" htmlFor="set-sched-action">
+                  {t("schedulerOnComplete")}
+                </label>
+                <select
+                  id="set-sched-action"
+                  className="form-select"
+                  value={scheduler.onComplete}
+                  onChange={(e) => updateScheduler({ onComplete: e.target.value })}
+                >
+                  <option value="notify">{t("schedulerActionNotify")}</option>
+                  <option value="none">{t("schedulerActionNone")}</option>
+                  <option value="sleep">{t("schedulerActionSleep")}</option>
+                  <option value="shutdown">{t("schedulerActionShutdown")}</option>
+                </select>
+              </div>
+            </div>
+
+            {/* System Integration & Capabilities */}
+            <div className="settings-group">
+              <div className="settings-group-title">{t("settingsSystem")}</div>
+
+              <div className="toggle-card">
+                <div className="toggle-info">
+                  <span className="toggle-title">{t("minimizeToTray")}</span>
+                  <span className="toggle-desc">{t("minimizeToTrayHint")}</span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={Boolean(draft.minimizeToTray ?? true)}
+                  className={`switch ${draft.minimizeToTray ?? true ? "on" : ""}`}
+                  onClick={() =>
+                    setDraft((p) => ({
+                      ...p,
+                      minimizeToTray: !(p.minimizeToTray ?? true),
+                    }))
+                  }
+                >
+                  <span className="switch-knob" />
+                </button>
+              </div>
+
+              <div className="toggle-card">
+                <div className="toggle-info">
+                  <span className="toggle-title">{t("explorerMenuLabel")}</span>
+                  <span className="toggle-desc">{t("explorerMenuHint")}</span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  disabled={updatingExplorer}
+                  aria-checked={Boolean(capabilities?.explorerMenuEnabled)}
+                  className={`switch ${capabilities?.explorerMenuEnabled ? "on" : ""}`}
+                  onClick={handleToggleExplorerMenu}
+                >
+                  <span className="switch-knob" />
+                </button>
+              </div>
+
+              <div className="kv-card">
+                <div className="kv-row-inline">
+                  <span className="kv-label">{t("capabilitiesLabel")}</span>
+                  <div className="toolbar-group">
+                    <span
+                      className={`mini-pill ${
+                        capabilities?.ytdlpAvailable ? "verified-ok" : "verified-fail"
+                      }`}
+                    >
+                      {capabilities?.ytdlpAvailable ? (
+                        <CheckCircle2 size={11} />
+                      ) : (
+                        <XCircle size={11} />
+                      )}
+                      <span>
+                        yt-dlp:{" "}
+                        {capabilities?.ytdlpAvailable
+                          ? t("capDetected")
+                          : t("capMissing")}
+                      </span>
+                    </span>
+                    <span
+                      className={`mini-pill ${
+                        capabilities?.ffmpegAvailable ? "verified-ok" : "verified-fail"
+                      }`}
+                    >
+                      {capabilities?.ffmpegAvailable ? (
+                        <CheckCircle2 size={11} />
+                      ) : (
+                        <XCircle size={11} />
+                      )}
+                      <span>
+                        ffmpeg:{" "}
+                        {capabilities?.ffmpegAvailable
+                          ? t("capDetected")
+                          : t("capMissing")}
+                      </span>
+                    </span>
+                  </div>
+                </div>
               </div>
             </div>
 

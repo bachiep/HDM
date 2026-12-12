@@ -13,6 +13,9 @@ const I18N = {
     saveAndConnect: "Save & Connect",
     mediaSnifferTitle: "Detected Media",
     sendPageYtdlp: "Page (yt-dlp)",
+    sendAllMedia: "Send All",
+    sentBatch: "Sent",
+    latency: "ping",
     clear: "Clear",
     noMediaDetected: "No HLS/DASH or video/audio streams detected on this tab yet.",
     sendToHdm: "Send to HDM",
@@ -38,6 +41,9 @@ const I18N = {
     saveAndConnect: "Lưu & Kết nối",
     mediaSnifferTitle: "Media Đã Phát Hiện",
     sendPageYtdlp: "Tải trang (yt-dlp)",
+    sendAllMedia: "Gửi tất cả",
+    sentBatch: "Đã gửi",
+    latency: "ping",
     clear: "Xóa",
     noMediaDetected: "Chưa phát hiện luồng HLS/DASH hoặc video/âm thanh trên tab này.",
     sendToHdm: "Gửi HDM",
@@ -72,6 +78,7 @@ const el = {
   saveFeedback: document.getElementById("saveFeedback"),
   mediaCountBadge: document.getElementById("mediaCountBadge"),
   sendPageMediaBtn: document.getElementById("sendPageMediaBtn"),
+  sendAllMediaBtn: document.getElementById("sendAllMediaBtn"),
   clearMediaBtn: document.getElementById("clearMediaBtn"),
   mediaList: document.getElementById("mediaList"),
   mediaEmpty: document.getElementById("mediaEmpty"),
@@ -109,13 +116,14 @@ function applyLanguage(lang) {
     renderConnectionStatus(
       currentState.connectionState,
       currentState.config?.wsPort || 45890,
-      currentState.lastError
+      currentState.lastError,
+      currentState.lastPingLatencyMs
     );
     renderMediaList(currentState.mediaStreams || []);
   }
 }
 
-function renderConnectionStatus(state, port, lastError) {
+function renderConnectionStatus(state, port, lastError, pingMs) {
   el.statusDot.className = `status-dot ${state || "disconnected"}`;
 
   let label = t("statusDisconnected");
@@ -125,10 +133,14 @@ function renderConnectionStatus(state, port, lastError) {
   else if (state === "auth_failed") label = t("statusAuthFailed");
 
   el.statusLabel.textContent = label;
-  el.statusDetail.textContent =
-    state === "auth_failed" && lastError
-      ? lastError
-      : `ws://127.0.0.1:${port || 45890}`;
+  const base = `ws://127.0.0.1:${port || 45890}`;
+  if (state === "auth_failed" && lastError) {
+    el.statusDetail.textContent = lastError;
+  } else if (state === "connected" && typeof pingMs === "number") {
+    el.statusDetail.textContent = `${base} · ${t("latency")} ${pingMs} ms`;
+  } else {
+    el.statusDetail.textContent = base;
+  }
 }
 
 function renderMediaList(streams) {
@@ -218,7 +230,12 @@ function hydrateState(state) {
   el.wsTokenInput.value = cfg.wsToken || "";
 
   applyLanguage(cfg.language || "en");
-  renderConnectionStatus(state.connectionState, cfg.wsPort, state.lastError);
+  renderConnectionStatus(
+    state.connectionState,
+    cfg.wsPort,
+    state.lastError,
+    state.lastPingLatencyMs
+  );
   renderMediaList(state.mediaStreams || []);
 }
 
@@ -309,6 +326,28 @@ el.sendPageMediaBtn.addEventListener("click", () => {
   );
 });
 
+el.sendAllMediaBtn.addEventListener("click", () => {
+  if (!currentState) return;
+  chrome.runtime.sendMessage(
+    {
+      type: "send_all_media",
+      tabId: currentState.tabId,
+      referrer: currentState.activeTabUrl || "",
+      pageTitle: currentState.activeTabTitle || "",
+    },
+    (res) => {
+      if (res && res.ok) {
+        el.saveFeedback.textContent = `${t("sentBatch")}: ${res.count}`;
+        setTimeout(() => {
+          el.saveFeedback.textContent = "";
+        }, 1800);
+      } else {
+        el.saveFeedback.textContent = `${t("failedPrefix")}${res?.error || "Offline"}`;
+      }
+    }
+  );
+});
+
 el.clearMediaBtn.addEventListener("click", () => {
   if (!currentState || typeof currentState.tabId !== "number") return;
   chrome.runtime.sendMessage(
@@ -326,11 +365,13 @@ chrome.runtime.onMessage.addListener((msg) => {
     if (currentState) {
       currentState.connectionState = msg.connectionState;
       currentState.lastError = msg.lastError || "";
+      currentState.lastPingLatencyMs = msg.lastPingLatencyMs;
     }
     renderConnectionStatus(
       msg.connectionState,
       currentState?.config?.wsPort || Number(el.wsPortInput.value) || 45890,
-      msg.lastError
+      msg.lastError,
+      msg.lastPingLatencyMs
     );
   }
 });

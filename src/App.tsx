@@ -1,10 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { DownloadCloud } from "lucide-react";
+import { Clipboard, Download, DownloadCloud, X } from "lucide-react";
 import type {
   ActiveView,
   AddDownloadRequest,
   AppSettings,
   BridgeStatus,
+  ClipboardUrlEvent,
   DownloadCategory,
   DownloadItem,
   Language,
@@ -15,7 +16,7 @@ import type {
   TurboCopyRequest,
 } from "./types";
 import { getTranslator, normalizeLanguage } from "./i18n";
-import { isValidHttpUrl, normalizeCategory } from "./lib/format";
+import { extractFilenameFromUrl, isValidHttpUrl, normalizeCategory } from "./lib/format";
 import {
   addDownload,
   cancelDownload,
@@ -26,11 +27,17 @@ import {
   getTurboCopyJobs,
   isTauriRuntime,
   listenBridgeStatus,
+  listenClipboardUrlDetected,
   listenDownloadsUpdated,
+  listenOpenTurboCopyDir,
+  listenSchedulerEvent,
   listenTurboCopyUpdated,
   openDownloadedFile,
   openDownloadFolder,
+  pauseAllDownloads,
   pauseDownload,
+  refreshDownloadUrl,
+  resumeAllDownloads,
   resumeDownload,
   runTurboBenchmark,
   startTurboCopy,
@@ -47,6 +54,8 @@ import { BatchImportModal } from "./components/BatchImportModal";
 import { SettingsModal } from "./components/SettingsModal";
 import { DeleteConfirmModal } from "./components/DeleteConfirmModal";
 import { TurboCopyPanel } from "./components/TurboCopyPanel";
+import { SiteGrabberModal } from "./components/SiteGrabberModal";
+import { RefreshLinkModal } from "./components/RefreshLinkModal";
 
 const DEFAULT_SETTINGS: AppSettings = {
   defaultSaveDir: "",
@@ -59,6 +68,13 @@ const DEFAULT_SETTINGS: AppSettings = {
   clipboardWatch: false,
   wsPort: 45890,
   wsToken: "",
+  scheduler: {
+    enabled: false,
+    startTime: "01:00",
+    stopTime: "07:00",
+    onComplete: "notify",
+  },
+  minimizeToTray: true,
 };
 
 const SPEED_HISTORY_LEN = 60;
@@ -81,13 +97,17 @@ export const App: React.FC = () => {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
 
-  // Modals
+  // Modals & Prompts
   const [addModalOpen, setAddModalOpen] = useState(false);
   const [addModalYtdlp, setAddModalYtdlp] = useState(false);
   const [addModalInitialUrl, setAddModalInitialUrl] = useState("");
   const [batchModalOpen, setBatchModalOpen] = useState(false);
+  const [grabberModalOpen, setGrabberModalOpen] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<DownloadItem | null>(null);
+  const [refreshTarget, setRefreshTarget] = useState<DownloadItem | null>(null);
+  const [clipboardPrompt, setClipboardPrompt] = useState<ClipboardUrlEvent | null>(null);
+  const [turboPrefillDir, setTurboPrefillDir] = useState<string | null>(null);
 
   // Real-time 60-tick throughput history (bytes/sec)
   const [speedHistory, setSpeedHistory] = useState<number[]>(() =>
@@ -128,6 +148,9 @@ export const App: React.FC = () => {
     let unlistenDownloads: (() => void) | null = null;
     let unlistenBridge: (() => void) | null = null;
     let unlistenTurbo: (() => void) | null = null;
+    let unlistenClipboard: (() => void) | null = null;
+    let unlistenTurboDir: (() => void) | null = null;
+    let unlistenScheduler: (() => void) | null = null;
 
     (async () => {
       try {
@@ -157,6 +180,25 @@ export const App: React.FC = () => {
         unlistenTurbo = await listenTurboCopyUpdated((jobs) => {
           if (active) setTurboJobs(jobs);
         });
+        unlistenClipboard = await listenClipboardUrlDetected((ev) => {
+          if (active && ev.url) {
+            setClipboardPrompt(ev);
+          }
+        });
+        unlistenTurboDir = await listenOpenTurboCopyDir((dir) => {
+          if (active && dir) {
+            setTurboPrefillDir(dir);
+            setActiveView("turbocopy");
+          }
+        });
+        unlistenScheduler = await listenSchedulerEvent((ev) => {
+          if (!active || !ev) return;
+          const text =
+            typeof ev === "string"
+              ? ev
+              : `Scheduler: ${ev.kind}${ev.action ? ` (${ev.action})` : ""}`;
+          pushToast(text, "info");
+        });
       } catch (err) {
         console.error("HDM event listener error:", err);
       }
@@ -167,8 +209,11 @@ export const App: React.FC = () => {
       unlistenDownloads?.();
       unlistenBridge?.();
       unlistenTurbo?.();
+      unlistenClipboard?.();
+      unlistenTurboDir?.();
+      unlistenScheduler?.();
     };
-  }, []);
+  }, [pushToast]);
 
   // Aggregate live speed & active threads
   const aggregateSpeed = useMemo(
@@ -219,6 +264,8 @@ export const App: React.FC = () => {
         searchInputRef.current?.focus();
       } else if (e.key === "Escape") {
         if (deleteTarget) setDeleteTarget(null);
+        else if (refreshTarget) setRefreshTarget(null);
+        else if (grabberModalOpen) setGrabberModalOpen(false);
         else if (addModalOpen) setAddModalOpen(false);
         else if (batchModalOpen) setBatchModalOpen(false);
         else if (settingsModalOpen) setSettingsModalOpen(false);
@@ -227,11 +274,19 @@ export const App: React.FC = () => {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [deleteTarget, addModalOpen, batchModalOpen, settingsModalOpen, selectedId]);
+  }, [
+    deleteTarget,
+    refreshTarget,
+    grabberModalOpen,
+    addModalOpen,
+    batchModalOpen,
+    settingsModalOpen,
+    selectedId,
+  ]);
 
-  // Optional Clipboard URL Watch when window receives focus
+  // Browser preview fallback for Clipboard URL Watch (native Tauri uses Rust clipboard-url-detected event)
   useEffect(() => {
-    if (!settings.clipboardWatch) return;
+    if (!settings.clipboardWatch || isTauriRuntime()) return;
     const onFocus = async () => {
       try {
         const clip = (await navigator.clipboard.readText()).trim();
@@ -242,10 +297,10 @@ export const App: React.FC = () => {
           !downloads.some((d) => d.url === clip)
         ) {
           lastClipboardRef.current = clip;
-          setAddModalYtdlp(false);
-          setAddModalInitialUrl(clip);
-          setAddModalOpen(true);
-          pushToast(t("toastClipboardDetected"), "info");
+          setClipboardPrompt({
+            url: clip,
+            filename: extractFilenameFromUrl(clip),
+          });
         }
       } catch {
         // Clipboard permission denied or unavailable; ignore quietly
@@ -253,7 +308,7 @@ export const App: React.FC = () => {
     };
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
-  }, [settings.clipboardWatch, downloads, pushToast, t]);
+  }, [settings.clipboardWatch, downloads]);
 
   // Filtered list
   const filteredDownloads = useMemo(() => {
@@ -340,15 +395,42 @@ export const App: React.FC = () => {
   };
 
   const handlePauseAll = async () => {
-    const active = downloads.filter((d) => d.status === "downloading");
-    await Promise.all(active.map((d) => pauseDownload(d.id)));
-    pushToast(t("toastPausedAll"), "info");
+    try {
+      await pauseAllDownloads();
+      pushToast(t("toastPausedAll"), "info");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), "error");
+    }
   };
 
   const handleResumeAll = async () => {
-    const paused = downloads.filter((d) => d.status === "paused");
-    await Promise.all(paused.map((d) => resumeDownload(d.id)));
-    pushToast(t("toastResumedAll"), "info");
+    try {
+      await resumeAllDownloads();
+      pushToast(t("toastResumedAll"), "info");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
+  const handleRefreshLink = async (id: string, newUrl: string) => {
+    await refreshDownloadUrl({ id, newUrl });
+    pushToast(t("toastLinkRefreshed"), "success");
+  };
+
+  const handleClipboardAccept = async () => {
+    if (!clipboardPrompt) return;
+    const target = clipboardPrompt;
+    setClipboardPrompt(null);
+    try {
+      await handleAddDownload({
+        url: target.url,
+        filename: target.filename || undefined,
+        saveDir: settings.defaultSaveDir || undefined,
+        connections: settings.defaultConnections,
+      });
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), "error");
+    }
   };
 
   const handleVerifyHash = async (id: string) => {
@@ -439,6 +521,7 @@ export const App: React.FC = () => {
             setAddModalOpen(true);
           }}
           onOpenBatch={() => setBatchModalOpen(true)}
+          onOpenSiteGrabber={() => setGrabberModalOpen(true)}
           onOpenSettings={() => setSettingsModalOpen(true)}
           onPauseAll={handlePauseAll}
           onResumeAll={handleResumeAll}
@@ -451,6 +534,7 @@ export const App: React.FC = () => {
           {activeView === "turbocopy" ? (
             <TurboCopyPanel
               jobs={turboJobs}
+              prefillSourceDir={turboPrefillDir}
               onStartJob={handleStartTurboCopy}
               onCancelJob={handleCancelTurboCopy}
               onRunBenchmark={runTurboBenchmark}
@@ -498,6 +582,7 @@ export const App: React.FC = () => {
                         onOpenFile={(id) => void openDownloadedFile(id)}
                         onOpenFolder={(id) => void openDownloadFolder(id)}
                         onVerifyHash={(id) => void handleVerifyHash(id)}
+                        onRequestRefreshLink={(target) => setRefreshTarget(target)}
                         onRequestDelete={(target) => setDeleteTarget(target)}
                         t={t}
                       />
@@ -514,6 +599,7 @@ export const App: React.FC = () => {
                 onOpenFile={(id) => void openDownloadedFile(id)}
                 onOpenFolder={(id) => void openDownloadFolder(id)}
                 onVerifyHash={(id) => void handleVerifyHash(id)}
+                onRequestRefreshLink={(target) => setRefreshTarget(target)}
                 t={t}
               />
             </>
@@ -542,12 +628,29 @@ export const App: React.FC = () => {
         t={t}
       />
 
+      <SiteGrabberModal
+        open={grabberModalOpen}
+        defaultSaveDir={settings.defaultSaveDir}
+        defaultConnections={settings.defaultConnections}
+        onClose={() => setGrabberModalOpen(false)}
+        onQueueSelected={handleBatchImport}
+        t={t}
+      />
+
+      <RefreshLinkModal
+        item={refreshTarget}
+        onClose={() => setRefreshTarget(null)}
+        onSubmit={handleRefreshLink}
+        t={t}
+      />
+
       <SettingsModal
         open={settingsModalOpen}
         settings={settings}
         onClose={() => setSettingsModalOpen(false)}
         onSave={(next) => handlePersistSettings(next, true)}
         onCopyToken={(token) => void handleCopyText(token, t("tokenCopied"))}
+        onNotify={pushToast}
         t={t}
       />
 
@@ -558,9 +661,47 @@ export const App: React.FC = () => {
         t={t}
       />
 
-      {/* Floating Liquid Glass Toasts */}
-      {toasts.length > 0 && (
+      {/* Floating Liquid Glass Clipboard Prompt & Toasts */}
+      {(clipboardPrompt || toasts.length > 0) && (
         <div className="toast-stack" aria-live="polite">
+          {clipboardPrompt && (
+            <div className="clipboard-pill liquid-glass" role="status">
+              <div className="clipboard-pill-icon" aria-hidden="true">
+                <Clipboard size={15} />
+              </div>
+              <div className="clipboard-pill-info">
+                <span className="clipboard-pill-title">
+                  {t("clipboardBannerTitle")}
+                </span>
+                <span
+                  className="clipboard-pill-url kv-mono"
+                  title={clipboardPrompt.url}
+                >
+                  {clipboardPrompt.filename || clipboardPrompt.url}
+                </span>
+              </div>
+              <div className="clipboard-pill-actions">
+                <button
+                  type="button"
+                  className="btn btn-primary clipboard-btn"
+                  onClick={() => void handleClipboardAccept()}
+                >
+                  <Download size={13} />
+                  <span>{t("clipboardDownload")}</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn clipboard-btn"
+                  onClick={() => setClipboardPrompt(null)}
+                  title={t("clipboardIgnore")}
+                  aria-label={t("clipboardIgnore")}
+                >
+                  <X size={13} />
+                  <span>{t("clipboardIgnore")}</span>
+                </button>
+              </div>
+            </div>
+          )}
           {toasts.map((toast) => (
             <div key={toast.id} className={`toast liquid-glass toast-${toast.tone}`}>
               <span className="toast-dot" aria-hidden="true" />

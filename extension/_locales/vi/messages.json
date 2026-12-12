@@ -15,6 +15,14 @@
     "message": "Tải Media bằng HDM (yt-dlp)",
     "description": "Menu chuột phải tải media"
   },
+  "contextSendAllMediaWithHdm": {
+    "message": "Gửi tất cả Media trên trang sang HDM",
+    "description": "Menu chuột phải gửi toàn bộ media phát hiện được"
+  },
+  "contextSendPageGrabber": {
+    "message": "Gửi trang sang HDM (Site Grabber / Media)",
+    "description": "Menu chuột phải gửi URL trang sang HDM"
+  },
   "notifSentTitle": {
     "message": "Đã gửi sang HDM",
     "description": "Tiêu đề thông báo đã gửi"
@@ -24,6 +32,19 @@
     "description": "Nội dung thông báo đã gửi",
     "placeholders": {
       "filename": {
+        "content": "$1"
+      }
+    }
+  },
+  "notifBatchSentTitle": {
+    "message": "Đã gửi hàng loạt Media sang HDM",
+    "description": "Tiêu đề thông báo gửi nhiều media"
+  },
+  "notifBatchSentBody": {
+    "message": "Đã thêm $COUNT$ luồng media vào hàng đợi HDM.",
+    "description": "Nội dung thông báo gửi nhiều media",
+    "placeholders": {
+      "count": {
         "content": "$1"
       }
     }

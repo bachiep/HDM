@@ -2,6 +2,7 @@ import React from "react";
 import {
   Copy,
   Film,
+  Globe,
   ListPlus,
   Moon,
   Pause,
@@ -28,6 +29,7 @@ interface ToolbarProps {
   onOpenAdd: () => void;
   onOpenMedia: () => void;
   onOpenBatch: () => void;
+  onOpenSiteGrabber: () => void;
   onOpenSettings: () => void;
   onPauseAll: () => void;
   onResumeAll: () => void;
@@ -49,6 +51,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   onOpenAdd,
   onOpenMedia,
   onOpenBatch,
+  onOpenSiteGrabber,
   onOpenSettings,
   onPauseAll,
   onResumeAll,
@@ -80,6 +83,11 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           <button type="button" className="btn" onClick={onOpenMedia}>
             <Film size={15} />
             <span>{t("mediaYtdlp")}</span>
+          </button>
+
+          <button type="button" className="btn" onClick={onOpenSiteGrabber}>
+            <Globe size={15} />
+            <span>{t("siteGrabber")}</span>
           </button>
 
           <div className="toolbar-divider" aria-hidden="true" />

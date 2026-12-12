@@ -47,6 +47,7 @@ export interface DownloadItem {
   connections: number;
   resumable: boolean;
   isMedia: boolean;
+  segmented?: boolean;
   chunks: ChunkProgress[];
   expectedHash: string | null;
   sha256: string | null;
@@ -67,8 +68,17 @@ export interface AddDownloadRequest {
   headers?: Record<string, string>;
 }
 
-export type Language = "vi" | "en" | "ja" | "zh";
+export type Language = "vi" | "en" | "ja" | "zh" | "ko" | "es" | "fr" | "de";
 export type ThemeMode = "dark" | "light";
+
+export type SchedulerOnComplete = "notify" | "none" | "sleep" | "shutdown";
+
+export interface SchedulerConfig {
+  enabled: boolean;
+  startTime: string;
+  stopTime: string;
+  onComplete: SchedulerOnComplete | string;
+}
 
 export interface AppSettings {
   defaultSaveDir: string;
@@ -81,6 +91,44 @@ export interface AppSettings {
   clipboardWatch: boolean;
   wsPort: number;
   wsToken: string;
+  scheduler?: SchedulerConfig;
+  minimizeToTray?: boolean;
+}
+
+export interface ToolCapabilities {
+  ytdlpAvailable: boolean;
+  ffmpegAvailable: boolean;
+  explorerMenuEnabled: boolean;
+}
+
+export interface GrabberRequest {
+  url: string;
+  depth: number;
+  extensions: string[];
+  maxItems: number;
+}
+
+export interface GrabbedResource {
+  url: string;
+  filename: string;
+  resourceType: string;
+  extension: string;
+}
+
+export interface RefreshUrlRequest {
+  id: string;
+  newUrl: string;
+  headers?: Record<string, string>;
+}
+
+export interface ClipboardUrlEvent {
+  url: string;
+  filename: string;
+}
+
+export interface SchedulerEvent {
+  kind: string;
+  action: string;
 }
 
 export interface HashResult {

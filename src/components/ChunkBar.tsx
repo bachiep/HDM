@@ -7,6 +7,7 @@ interface ChunkBarProps {
   itemStatus: DownloadStatus | string;
   overallPercent: number;
   segmentLabel: string;
+  segmented?: boolean;
 }
 
 export const ChunkBar: React.FC<ChunkBarProps> = ({
@@ -14,6 +15,7 @@ export const ChunkBar: React.FC<ChunkBarProps> = ({
   itemStatus,
   overallPercent,
   segmentLabel,
+  segmented = false,
 }) => {
   // Fallback to single unified bar when server doesn't support range or yt-dlp streams without chunks
   if (!chunks || chunks.length === 0) {
@@ -60,9 +62,11 @@ export const ChunkBar: React.FC<ChunkBarProps> = ({
           fillClass = "seg-active";
         }
 
-        const tooltip = `${segmentLabel} #${chunk.id + 1}: ${pct.toFixed(1)}% (${formatBytes(
-          chunk.downloaded
-        )} / ${formatBytes(chunkLen)})`;
+        const tooltip = segmented
+          ? `${segmentLabel} #${chunk.id + 1}: ${pct.toFixed(1)}% (${chunk.downloaded.toLocaleString()} / ${chunkLen.toLocaleString()})`
+          : `${segmentLabel} #${chunk.id + 1}: ${pct.toFixed(1)}% (${formatBytes(
+              chunk.downloaded
+            )} / ${formatBytes(chunkLen)})`;
 
         return (
           <div key={chunk.id} className="chunk-seg-track" title={tooltip}>

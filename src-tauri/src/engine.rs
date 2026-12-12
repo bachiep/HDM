@@ -1,12 +1,20 @@
 use crate::hasher;
-use crate::models::{AddDownloadRequest, AppSettings, ChunkProgress, DownloadItem, HashResult};
+use crate::media_parser::{self, ManifestKind};
+use crate::models::{
+    AddDownloadRequest, AppSettings, ChunkProgress, DownloadItem, HashResult, RefreshUrlRequest,
+    SchedulerConfig,
+};
 use crate::storage;
 use crate::ytdlp::{self, YtdlpOutcome};
 use chrono::Utc;
 use futures_util::StreamExt;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, RANGE};
+use reqwest::header::{
+    HeaderMap, HeaderName, HeaderValue, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH,
+    CONTENT_RANGE, CONTENT_TYPE, RANGE,
+};
 use reqwest::Client;
-use std::collections::HashMap;
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -33,7 +41,100 @@ struct ProbeInfo {
     total_size: Option<u64>,
     resumable: bool,
     filename: Option<String>,
+    manifest: Option<ManifestKind>,
 }
+
+/// Redirect policy shared by every HDM HTTP client: max 10 hops, http(s) only,
+/// and never downgrades from https to http.
+pub fn safe_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("Too many HTTP redirects (max 10)");
+        }
+        let next_scheme = attempt.url().scheme();
+        if next_scheme != "http" && next_scheme != "https" {
+            return attempt.error("Blocked redirect to non-HTTP(S) scheme");
+        }
+        let downgraded = attempt
+            .previous()
+            .iter()
+            .any(|prev| prev.scheme() == "https")
+            && next_scheme == "http";
+        if downgraded {
+            return attempt.error("Blocked HTTPS to HTTP redirect downgrade");
+        }
+        attempt.follow()
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SchedulerEvent {
+    /// "window-opened" | "window-closed" | "completed"
+    pub kind: String,
+    pub action: String,
+}
+
+pub fn parse_hhmm(s: &str) -> Option<u32> {
+    let (h, m) = s.trim().split_once(':')?;
+    let h: u32 = h.trim().parse().ok()?;
+    let m: u32 = m.trim().parse().ok()?;
+    if h < 24 && m < 60 {
+        Some(h * 60 + m)
+    } else {
+        None
+    }
+}
+
+/// True when `now_min` (minutes since midnight) lies in `[start, stop)`, wrapping past midnight.
+pub fn minutes_in_window(now_min: u32, start: u32, stop: u32) -> bool {
+    if start == stop {
+        true
+    } else if start < stop {
+        now_min >= start && now_min < stop
+    } else {
+        now_min >= start || now_min < stop
+    }
+}
+
+pub fn scheduler_allows_at(cfg: &SchedulerConfig, now_min: u32) -> bool {
+    if !cfg.enabled {
+        return true;
+    }
+    match (parse_hhmm(&cfg.start_time), parse_hhmm(&cfg.stop_time)) {
+        (Some(s), Some(e)) => minutes_in_window(now_min, s, e),
+        _ => true,
+    }
+}
+
+pub fn scheduler_allows_now(cfg: &SchedulerConfig) -> bool {
+    use chrono::Timelike;
+    let now = chrono::Local::now();
+    scheduler_allows_at(cfg, now.hour() * 60 + now.minute())
+}
+
+/// Program + args for a post-completion system action (`None` for "notify"/"none").
+pub fn completion_command(action: &str) -> Option<(&'static str, Vec<&'static str>)> {
+    match action {
+        "shutdown" => Some(("shutdown", vec!["/s", "/t", "60"])),
+        "sleep" => Some(("rundll32.exe", vec!["powrprof.dll,SetSuspendState", "0,1,0"])),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn run_completion_action(action: &str) {
+    use std::os::windows::process::CommandExt;
+    if let Some((prog, args)) = completion_command(action) {
+        let _ = std::process::Command::new(prog)
+            .args(args)
+            .creation_flags(0x0800_0000)
+            .spawn();
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn run_completion_action(_action: &str) {}
 
 struct SpeedSample {
     last_bytes: u64,
@@ -458,6 +559,24 @@ fn resolve_unique_save_path(dir: &Path, filename: &str, existing_paths: &[String
     (fallback, fallback_path)
 }
 
+async fn fetch_segment(client: &Client, url: &str, headers: &HeaderMap) -> Result<Vec<u8>, String> {
+    let mut last_err = String::new();
+    for attempt in 0..=CHUNK_RETRY_LIMIT {
+        match client.get(url).headers(headers.clone()).send().await {
+            Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+                Ok(b) => return Ok(b.to_vec()),
+                Err(e) => last_err = format!("Segment body error: {}", e),
+            },
+            Ok(resp) => last_err = format!("Segment HTTP {} for {}", resp.status(), url),
+            Err(e) => last_err = format!("Segment request error: {}", e),
+        }
+        if attempt < CHUNK_RETRY_LIMIT {
+            tokio::time::sleep(Duration::from_millis(300 * (attempt as u64 + 1))).await;
+        }
+    }
+    Err(last_err)
+}
+
 pub struct DownloadEngine {
     pub downloads: Arc<RwLock<Vec<DownloadItem>>>,
     pub settings: Arc<RwLock<AppSettings>>,
@@ -466,6 +585,7 @@ pub struct DownloadEngine {
     rate_limiter: Arc<RateLimiter>,
     app_handle: Arc<RwLock<Option<AppHandle>>>,
     speed_tracker: Arc<Mutex<HashMap<String, SpeedSample>>>,
+    scheduler_paused: Arc<Mutex<HashSet<String>>>,
 }
 
 impl DownloadEngine {
@@ -474,30 +594,11 @@ impl DownloadEngine {
         let downloads = Arc::new(RwLock::new(storage::load_downloads()));
         let rate_limiter = Arc::new(RateLimiter::new(Arc::clone(&settings)));
 
-        let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 10 {
-                return attempt.error("Too many HTTP redirects (max 10)");
-            }
-            let next_scheme = attempt.url().scheme();
-            if next_scheme != "http" && next_scheme != "https" {
-                return attempt.error("Blocked redirect to non-HTTP(S) scheme");
-            }
-            let downgraded = attempt
-                .previous()
-                .iter()
-                .any(|prev| prev.scheme() == "https")
-                && next_scheme == "http";
-            if downgraded {
-                return attempt.error("Blocked HTTPS to HTTP redirect downgrade");
-            }
-            attempt.follow()
-        });
-
         let client = Client::builder()
-            .user_agent("HDM/1.0 (Hyper Download Manager)")
+            .user_agent("HDM/1.1 (Hyper Download Manager)")
             .connect_timeout(Duration::from_secs(20))
             .pool_max_idle_per_host(32)
-            .redirect(redirect_policy)
+            .redirect(safe_redirect_policy())
             .build()
             .expect("Failed to initialize reqwest HTTP client");
 
@@ -509,6 +610,7 @@ impl DownloadEngine {
             rate_limiter,
             app_handle: Arc::new(RwLock::new(None)),
             speed_tracker: Arc::new(Mutex::new(HashMap::new())),
+            scheduler_paused: Arc::new(Mutex::new(HashSet::new())),
         })
     }
 
@@ -520,6 +622,7 @@ impl DownloadEngine {
 
         // Periodic 250ms emitter + speed/ETA calculator while any download is active.
         let engine = Arc::clone(self);
+        engine.start_scheduler();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(250));
             let mut ticks_since_save = 0u32;
@@ -627,6 +730,18 @@ impl DownloadEngine {
         if new_settings.ws_token.trim().is_empty() {
             new_settings.ws_token = self.settings.read().await.ws_token.clone();
         }
+        if parse_hhmm(&new_settings.scheduler.start_time).is_none() {
+            new_settings.scheduler.start_time = SchedulerConfig::default().start_time;
+        }
+        if parse_hhmm(&new_settings.scheduler.stop_time).is_none() {
+            new_settings.scheduler.stop_time = SchedulerConfig::default().stop_time;
+        }
+        if !matches!(
+            new_settings.scheduler.on_complete.as_str(),
+            "notify" | "none" | "sleep" | "shutdown"
+        ) {
+            new_settings.scheduler.on_complete = "notify".to_string();
+        }
 
         storage::save_settings(&new_settings)?;
         {
@@ -732,6 +847,7 @@ impl DownloadEngine {
             error: None,
             created_at: Utc::now().to_rfc3339(),
             headers: req.headers,
+            segmented: false,
         };
 
         {
@@ -897,7 +1013,14 @@ impl DownloadEngine {
     }
 
     pub async fn schedule_queue(self: &Arc<Self>) {
-        let max_concurrent = self.settings.read().await.max_concurrent_downloads.max(1) as usize;
+        let (max_concurrent, sched) = {
+            let s = self.settings.read().await;
+            (s.max_concurrent_downloads.max(1) as usize, s.scheduler.clone())
+        };
+        // When the scheduler is enabled, queued items only start inside the time window.
+        if !scheduler_allows_now(&sched) {
+            return;
+        }
         let to_start: Vec<String> = {
             let mut list = self.downloads.write().await;
             let active_count = list
@@ -1073,6 +1196,16 @@ impl DownloadEngine {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
 
+        // Native HLS/DASH fallback when yt-dlp is not installed.
+        if media_parser::manifest_kind_from_url(&url).is_some() {
+            let avail = tokio::task::spawn_blocking(|| ytdlp::is_tool_available("yt-dlp"))
+                .await
+                .unwrap_or(false);
+            if !avail {
+                return self.run_segmented_download(id, control_rx).await;
+            }
+        }
+
         // If user explicitly provided a filename other than placeholder `media_download.mp4`, pass it;
         // otherwise let yt-dlp name it cleanly from media title.
         let desired_name = save_path
@@ -1126,6 +1259,421 @@ impl DownloadEngine {
         }
     }
 
+    pub async fn pause_all_downloads(self: &Arc<Self>) -> Result<usize, String> {
+        let ids: Vec<String> = self
+            .downloads
+            .read()
+            .await
+            .iter()
+            .filter(|d| d.status == "downloading" || d.status == "queued")
+            .map(|d| d.id.clone())
+            .collect();
+        let n = ids.len();
+        for id in ids {
+            let _ = self.pause_download(&id).await;
+        }
+        Ok(n)
+    }
+
+    pub async fn resume_all_downloads(self: &Arc<Self>) -> Result<usize, String> {
+        let ids: Vec<String> = self
+            .downloads
+            .read()
+            .await
+            .iter()
+            .filter(|d| d.status == "paused" || d.status == "error")
+            .map(|d| d.id.clone())
+            .collect();
+        let n = ids.len();
+        for id in ids {
+            let _ = self.resume_download(&id).await;
+        }
+        Ok(n)
+    }
+
+    /// Replaces the URL/headers of a paused or failed download (expired link) while keeping
+    /// every byte already on disk and all chunk progress, then re-queues it.
+    pub async fn refresh_download_url(
+        self: &Arc<Self>,
+        req: RefreshUrlRequest,
+    ) -> Result<DownloadItem, String> {
+        let new_url = validate_url(&req.new_url)?;
+
+        let (old_total, old_headers, status, is_media, segmented) = {
+            let list = self.downloads.read().await;
+            let it = list
+                .iter()
+                .find(|d| d.id == req.id)
+                .ok_or_else(|| format!("Download '{}' not found", req.id))?;
+            (
+                it.total_size,
+                it.headers.clone(),
+                it.status.clone(),
+                it.is_media,
+                it.segmented,
+            )
+        };
+
+        match status.as_str() {
+            "downloading" | "verifying" => {
+                return Err("Pause the download before refreshing its link".to_string())
+            }
+            "completed" => return Err("Download is already completed".to_string()),
+            _ => {}
+        }
+
+        let headers = req.headers.clone().or(old_headers);
+
+        // Guard against pointing a half-finished file at a different resource.
+        if !is_media && !segmented {
+            if let Ok(probe) = self.probe_url(new_url.as_str(), headers.as_ref()).await {
+                if let (Some(old), Some(new)) = (old_total, probe.total_size) {
+                    if old != new {
+                        return Err(format!(
+                            "New link points to a file of a different size ({} vs {} bytes)",
+                            new, old
+                        ));
+                    }
+                }
+            }
+        }
+
+        {
+            let mut list = self.downloads.write().await;
+            let it = list
+                .iter_mut()
+                .find(|d| d.id == req.id)
+                .ok_or_else(|| format!("Download '{}' not found", req.id))?;
+            it.url = new_url.to_string();
+            it.headers = headers;
+            it.status = "queued".to_string();
+            it.error = None;
+            it.speed_bytes_per_sec = 0;
+            it.eta_seconds = None;
+            for c in &mut it.chunks {
+                if c.status == "error" || c.status == "active" {
+                    c.status = "pending".to_string();
+                }
+            }
+        }
+
+        self.persist_downloads().await;
+        self.emit_downloads().await;
+        self.schedule_queue().await;
+
+        self.downloads
+            .read()
+            .await
+            .iter()
+            .find(|d| d.id == req.id)
+            .cloned()
+            .ok_or_else(|| format!("Download '{}' not found", req.id))
+    }
+
+    // ───────────────────────────── Scheduler ─────────────────────────────
+
+    async fn emit_scheduler_event(&self, kind: &str, action: &str) {
+        let handle = self.app_handle.read().await.clone();
+        if let Some(app) = handle {
+            let _ = app.emit(
+                "scheduler-event",
+                SchedulerEvent {
+                    kind: kind.to_string(),
+                    action: action.to_string(),
+                },
+            );
+        }
+    }
+
+    /// Window opened: resume everything the scheduler paused, then start queued items.
+    pub async fn scheduler_open_window(self: &Arc<Self>) {
+        let ids: Vec<String> = self.scheduler_paused.lock().await.drain().collect();
+        for id in ids {
+            let _ = self.resume_download(&id).await;
+        }
+        self.schedule_queue().await;
+        self.emit_scheduler_event("window-opened", "").await;
+    }
+
+    /// Window closed: pause all active downloads, remembering them for the next window.
+    pub async fn scheduler_close_window(self: &Arc<Self>) {
+        let ids: Vec<String> = self
+            .downloads
+            .read()
+            .await
+            .iter()
+            .filter(|d| d.status == "downloading")
+            .map(|d| d.id.clone())
+            .collect();
+        for id in ids {
+            self.scheduler_paused.lock().await.insert(id.clone());
+            let _ = self.pause_download(&id).await;
+        }
+        self.emit_scheduler_event("window-closed", "").await;
+    }
+
+    pub fn start_scheduler(self: &Arc<Self>) {
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(15));
+            let mut prev_allowed: Option<bool> = None;
+            let mut had_active = false;
+
+            loop {
+                tick.tick().await;
+                let cfg = engine.settings.read().await.scheduler.clone();
+                if !cfg.enabled {
+                    prev_allowed = None;
+                    had_active = false;
+                    continue;
+                }
+
+                let allowed = scheduler_allows_now(&cfg);
+                if prev_allowed != Some(allowed) {
+                    if allowed {
+                        engine.scheduler_open_window().await;
+                    } else {
+                        engine.scheduler_close_window().await;
+                    }
+                    prev_allowed = Some(allowed);
+                }
+
+                let (active, queued) = {
+                    let list = engine.downloads.read().await;
+                    (
+                        list.iter()
+                            .filter(|d| d.status == "downloading" || d.status == "verifying")
+                            .count(),
+                        list.iter().filter(|d| d.status == "queued").count(),
+                    )
+                };
+                if active > 0 {
+                    had_active = true;
+                } else if had_active
+                    && queued == 0
+                    && engine.scheduler_paused.lock().await.is_empty()
+                {
+                    had_active = false;
+                    engine.emit_scheduler_event("completed", &cfg.on_complete).await;
+                    run_completion_action(&cfg.on_complete);
+                }
+            }
+        });
+    }
+
+    // ───────────────────────── Native HLS / DASH ─────────────────────────
+
+    async fn run_segmented_download(
+        self: &Arc<Self>,
+        id: &str,
+        mut control_rx: watch::Receiver<ControlSignal>,
+    ) -> Result<ControlSignal, String> {
+        let snap = {
+            self.downloads
+                .read()
+                .await
+                .iter()
+                .find(|d| d.id == id)
+                .cloned()
+                .ok_or_else(|| "Download not found".to_string())?
+        };
+
+        let header_map = build_header_map(snap.headers.as_ref());
+        let hint = media_parser::manifest_kind_from_url(&snap.url);
+        let plan =
+            media_parser::resolve_segment_plan(&self.client, &snap.url, &header_map, hint).await?;
+        let urls = plan.all_urls();
+        let total = urls.len();
+        if urls.iter().any(|u| u.scheme() != "http" && u.scheme() != "https") {
+            return Err("Manifest references a non-HTTP(S) segment URL".to_string());
+        }
+
+        let resume_ok = snap.segmented
+            && snap.chunks.len() == 1
+            && snap.chunks[0].end as usize + 1 == total
+            && Path::new(&snap.save_path).exists();
+
+        let mut done_segments: usize = 0;
+        let mut written: u64 = 0;
+        let save_path: PathBuf;
+
+        if resume_ok {
+            save_path = PathBuf::from(&snap.save_path);
+            let file_len = tokio::fs::metadata(&save_path)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0);
+            if file_len >= snap.downloaded_size {
+                done_segments = snap.chunks[0].downloaded as usize;
+                written = snap.downloaded_size;
+            }
+        } else {
+            let cur = PathBuf::from(&snap.save_path);
+            let ext_lc = cur
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            let mut path = cur.clone();
+            let mut fname = snap.filename.clone();
+            if matches!(ext_lc.as_str(), "m3u8" | "mpd") {
+                let stem = Path::new(&snap.filename)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("download")
+                    .to_string();
+                let parent = cur
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let existing: Vec<String> = self
+                    .downloads
+                    .read()
+                    .await
+                    .iter()
+                    .filter(|d| d.id != id)
+                    .map(|d| d.save_path.clone())
+                    .collect();
+                let (n, p) = resolve_unique_save_path(
+                    &parent,
+                    &format!("{}.{}", stem, plan.ext),
+                    &existing,
+                );
+                fname = n;
+                path = p;
+            }
+            if let Some(parent) = path.parent() {
+                tokio::fs::create_dir_all(parent)
+                    .await
+                    .map_err(|e| format!("Failed to create directory {:?}: {}", parent, e))?;
+            }
+            tokio::fs::File::create(&path)
+                .await
+                .map_err(|e| format!("Failed to create {:?}: {}", path, e))?;
+            save_path = path;
+
+            {
+                let mut list = self.downloads.write().await;
+                if let Some(it) = list.iter_mut().find(|d| d.id == id) {
+                    it.filename = fname;
+                    it.save_path = save_path.to_string_lossy().to_string();
+                }
+            }
+        }
+
+        {
+            let mut list = self.downloads.write().await;
+            if let Some(it) = list.iter_mut().find(|d| d.id == id) {
+                it.segmented = true;
+                it.is_media = false;
+                it.resumable = true;
+                it.total_size = None;
+                it.downloaded_size = written;
+                it.chunks = vec![ChunkProgress {
+                    id: 0,
+                    start: 0,
+                    end: total.saturating_sub(1) as u64,
+                    downloaded: done_segments as u64,
+                    status: "active".to_string(),
+                }];
+            }
+        }
+        self.persist_downloads().await;
+        self.emit_downloads().await;
+
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(&save_path)
+            .await
+            .map_err(|e| format!("Failed to open {:?}: {}", save_path, e))?;
+        file.set_len(written)
+            .await
+            .map_err(|e| format!("Failed to truncate {:?}: {}", save_path, e))?;
+        file.seek(SeekFrom::Start(written))
+            .await
+            .map_err(|e| format!("Seek error: {}", e))?;
+
+        let urls = Arc::new(urls);
+        let hdrs = Arc::new(header_map);
+        let client = self.client.clone();
+        let workers = 6usize;
+
+        let mut stream = Box::pin(
+            futures_util::stream::iter(done_segments..total)
+                .map(move |i| {
+                    let client = client.clone();
+                    let urls = Arc::clone(&urls);
+                    let hdrs = Arc::clone(&hdrs);
+                    async move {
+                        fetch_segment(&client, urls[i].as_str(), &hdrs)
+                            .await
+                            .map(|b| (i, b))
+                    }
+                })
+                .buffered(workers),
+        );
+
+        loop {
+            if *control_rx.borrow() != ControlSignal::Run {
+                let _ = file.flush().await;
+                return Ok(*control_rx.borrow());
+            }
+
+            tokio::select! {
+                biased;
+                changed = control_rx.changed() => {
+                    if changed.is_ok() && *control_rx.borrow() != ControlSignal::Run {
+                        let _ = file.flush().await;
+                        return Ok(*control_rx.borrow());
+                    }
+                }
+                next = stream.next() => {
+                    match next {
+                        Some(Ok((i, bytes))) => {
+                            self.rate_limiter.acquire(bytes.len()).await;
+                            file.write_all(&bytes)
+                                .await
+                                .map_err(|e| format!("Segment write error: {}", e))?;
+                            written += bytes.len() as u64;
+                            done_segments = i + 1;
+                            let mut list = self.downloads.write().await;
+                            if let Some(it) = list.iter_mut().find(|d| d.id == id) {
+                                it.downloaded_size = written;
+                                if let Some(c) = it.chunks.first_mut() {
+                                    c.downloaded = done_segments as u64;
+                                    c.status = "active".to_string();
+                                }
+                            }
+                        }
+                        Some(Err(e)) => {
+                            let _ = file.flush().await;
+                            self.update_chunk_state(id, 0, done_segments as u64, "error").await;
+                            return Err(e);
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+
+        file.flush()
+            .await
+            .map_err(|e| format!("Failed to flush output: {}", e))?;
+
+        {
+            let mut list = self.downloads.write().await;
+            if let Some(it) = list.iter_mut().find(|d| d.id == id) {
+                it.total_size = Some(written);
+                it.downloaded_size = written;
+                if let Some(c) = it.chunks.first_mut() {
+                    c.downloaded = total as u64;
+                    c.status = "done".to_string();
+                }
+            }
+        }
+        Ok(ControlSignal::Run)
+    }
+
     async fn probe_url(
         &self,
         url: &str,
@@ -1144,9 +1692,13 @@ impl DownloadEngine {
         let mut total_size: Option<u64> = None;
         let mut resumable = false;
         let mut filename: Option<String> = None;
+        let mut manifest: Option<ManifestKind> = None;
 
         if let Ok(resp) = head_res {
             if resp.status().is_success() {
+                if let Some(ct) = resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
+                    manifest = media_parser::manifest_kind_from_content_type(ct);
+                }
                 if let Some(cl) = resp
                     .headers()
                     .get(CONTENT_LENGTH)
@@ -1216,6 +1768,11 @@ impl DownloadEngine {
                         filename = parse_content_disposition_filename(cd);
                     }
                 }
+                if manifest.is_none() {
+                    if let Some(ct) = resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
+                        manifest = media_parser::manifest_kind_from_content_type(ct);
+                    }
+                }
             }
         }
 
@@ -1223,6 +1780,7 @@ impl DownloadEngine {
             total_size,
             resumable,
             filename,
+            manifest,
         })
     }
 
@@ -1246,6 +1804,11 @@ impl DownloadEngine {
             && item_snapshot.total_size.is_some()
             && Path::new(&item_snapshot.save_path).exists();
 
+        // Native HLS/DASH path (previously segmented items resume here too).
+        if item_snapshot.segmented || media_parser::manifest_kind_from_url(&item_snapshot.url).is_some() {
+            return self.run_segmented_download(id, control_rx).await;
+        }
+
         let (save_path, total_size, resumable, chunks) = if is_resuming {
             (
                 PathBuf::from(&item_snapshot.save_path),
@@ -1258,6 +1821,10 @@ impl DownloadEngine {
             let probe = self
                 .probe_url(&item_snapshot.url, item_snapshot.headers.as_ref())
                 .await?;
+
+            if probe.manifest.is_some() {
+                return self.run_segmented_download(id, control_rx).await;
+            }
 
             let mut updated_save_path = PathBuf::from(&item_snapshot.save_path);
             let mut updated_filename = item_snapshot.filename.clone();
@@ -1801,6 +2368,484 @@ mod tests {
             parse_content_disposition_filename("attachment; filename=\"../../evil.exe\""),
             Some("evil.exe".to_string())
         );
+    }
+
+    #[test]
+    fn test_scheduler_window_math_and_completion_commands() {
+        assert_eq!(parse_hhmm("01:00"), Some(60));
+        assert_eq!(parse_hhmm("23:59"), Some(1439));
+        assert_eq!(parse_hhmm("24:00"), None);
+        assert_eq!(parse_hhmm("7"), None);
+
+        // Same-day window 01:00-07:00
+        assert!(minutes_in_window(60, 60, 420));
+        assert!(minutes_in_window(419, 60, 420));
+        assert!(!minutes_in_window(420, 60, 420));
+        assert!(!minutes_in_window(30, 60, 420));
+        // Overnight window 22:00-06:00
+        assert!(minutes_in_window(23 * 60, 22 * 60, 6 * 60));
+        assert!(minutes_in_window(5 * 60, 22 * 60, 6 * 60));
+        assert!(!minutes_in_window(12 * 60, 22 * 60, 6 * 60));
+        // Degenerate start == stop => always on
+        assert!(minutes_in_window(123, 100, 100));
+
+        let mut cfg = SchedulerConfig::default();
+        assert!(scheduler_allows_at(&cfg, 12 * 60)); // disabled => always allowed
+        cfg.enabled = true;
+        assert!(!scheduler_allows_at(&cfg, 12 * 60));
+        assert!(scheduler_allows_at(&cfg, 2 * 60));
+        cfg.start_time = "bogus".to_string();
+        assert!(scheduler_allows_at(&cfg, 12 * 60)); // invalid config fails open
+
+        assert_eq!(
+            completion_command("shutdown"),
+            Some(("shutdown", vec!["/s", "/t", "60"]))
+        );
+        assert!(completion_command("sleep").is_some());
+        assert!(completion_command("notify").is_none());
+        assert!(completion_command("none").is_none());
+    }
+
+    type StaticRoutes = HashMap<String, (String, Vec<u8>)>;
+
+    async fn spawn_static_server(
+        routes: StaticRoutes,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let routes = Arc::new(routes);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let routes = Arc::clone(&routes);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let first = req.lines().next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("GET").to_string();
+                    let path = parts.next().unwrap_or("/").to_string();
+                    match routes.get(path.split('?').next().unwrap_or("/")) {
+                        Some((ctype, body)) => {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                ctype,
+                                body.len()
+                            );
+                            let _ = socket.write_all(hdr.as_bytes()).await;
+                            if method != "HEAD" {
+                                let _ = socket.write_all(body).await;
+                            }
+                        }
+                        None => {
+                            let _ = socket
+                                .write_all(
+                                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                        }
+                    }
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        (addr, handle)
+    }
+
+    async fn wait_for_status(
+        engine: &Arc<DownloadEngine>,
+        id: &str,
+        targets: &[&str],
+        secs: u64,
+    ) -> DownloadItem {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        loop {
+            if let Some(it) = engine.get_downloads().await.into_iter().find(|d| d.id == id) {
+                if targets.contains(&it.status.as_str()) {
+                    return it;
+                }
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {:?}", targets);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_native_hls_download_assembles_segments_in_order() {
+        // 7 segments of distinct, differently-sized content, delivered via a master playlist
+        // (picks the highest bandwidth variant) with relative URLs.
+        let mut routes: StaticRoutes = HashMap::new();
+        let mut expected: Vec<u8> = Vec::new();
+        let mut media = String::from("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n");
+        for i in 0..7usize {
+            let seg: Vec<u8> = (0..(1500 + i * 311)).map(|k| ((k * 7 + i * 13) % 256) as u8).collect();
+            expected.extend_from_slice(&seg);
+            media.push_str(&format!("#EXTINF:4.0,\nseg{}.ts\n", i));
+            routes.insert(format!("/hi/seg{}.ts", i), ("video/mp2t".to_string(), seg));
+        }
+        media.push_str("#EXT-X-ENDLIST\n");
+        routes.insert("/hi/index.m3u8".to_string(), ("application/vnd.apple.mpegurl".to_string(), media.into_bytes()));
+        routes.insert(
+            "/low/index.m3u8".to_string(),
+            ("application/vnd.apple.mpegurl".to_string(), b"#EXTM3U\n#EXTINF:4,\nnope.ts\n#EXT-X-ENDLIST\n".to_vec()),
+        );
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000\nlow/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=4000000\nhi/index.m3u8\n";
+        routes.insert("/master.m3u8".to_string(), ("application/vnd.apple.mpegurl".to_string(), master.as_bytes().to_vec()));
+
+        let (addr, server) = spawn_static_server(routes).await;
+        let temp_dir = std::env::temp_dir().join(format!("hdm_hls_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let engine = DownloadEngine::new();
+        let added = engine
+            .add_download(AddDownloadRequest {
+                url: format!("http://{}/master.m3u8", addr),
+                filename: None,
+                save_dir: Some(temp_dir.to_string_lossy().to_string()),
+                connections: None,
+                category: None,
+                expected_hash: None,
+                use_ytdlp: Some(false),
+                headers: None,
+            })
+            .await
+            .unwrap();
+
+        let item = wait_for_status(&engine, &added.id, &["completed", "error"], 15).await;
+        assert_eq!(item.status, "completed", "error: {:?}", item.error);
+        assert!(item.segmented);
+        assert_eq!(item.filename, "master.ts");
+        assert_eq!(item.chunks.len(), 1);
+        assert_eq!(item.chunks[0].downloaded, 7);
+        assert_eq!(item.downloaded_size, expected.len() as u64);
+        let on_disk = std::fs::read(&item.save_path).unwrap();
+        assert_eq!(on_disk, expected, "segments must be concatenated in playlist order");
+
+        let _ = engine.cancel_download(&added.id, true).await;
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_native_dash_download_with_init_segment() {
+        let mut routes: StaticRoutes = HashMap::new();
+        let init: Vec<u8> = vec![0xAA; 400];
+        let mut expected = init.clone();
+        let mut mpd = String::from(
+            "<?xml version=\"1.0\"?><MPD mediaPresentationDuration=\"PT9S\"><Period><AdaptationSet mimeType=\"video/mp4\"><Representation id=\"v\" bandwidth=\"900000\"><SegmentTemplate media=\"c$Number$.m4s\" initialization=\"init.mp4\" startNumber=\"1\" timescale=\"1\" duration=\"3\"/></Representation></AdaptationSet></Period></MPD>",
+        );
+        routes.insert("/init.mp4".to_string(), ("video/mp4".to_string(), init));
+        for n in 1..=3usize {
+            let seg: Vec<u8> = vec![n as u8; 700 * n];
+            expected.extend_from_slice(&seg);
+            routes.insert(format!("/c{}.m4s", n), ("video/iso.segment".to_string(), seg));
+        }
+        routes.insert("/stream.mpd".to_string(), ("application/dash+xml".to_string(), std::mem::take(&mut mpd).into_bytes()));
+
+        let (addr, server) = spawn_static_server(routes).await;
+        let temp_dir = std::env::temp_dir().join(format!("hdm_dash_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let engine = DownloadEngine::new();
+        let added = engine
+            .add_download(AddDownloadRequest {
+                url: format!("http://{}/stream.mpd", addr),
+                filename: None,
+                save_dir: Some(temp_dir.to_string_lossy().to_string()),
+                connections: None,
+                category: None,
+                expected_hash: None,
+                use_ytdlp: Some(false),
+                headers: None,
+            })
+            .await
+            .unwrap();
+        let item = wait_for_status(&engine, &added.id, &["completed", "error"], 15).await;
+        assert_eq!(item.status, "completed", "error: {:?}", item.error);
+        assert_eq!(item.filename, "stream.mp4");
+        assert_eq!(std::fs::read(&item.save_path).unwrap(), expected);
+
+        let _ = engine.cancel_download(&added.id, true).await;
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_refresh_download_url_preserves_downloaded_bytes() {
+        use sha2::{Digest, Sha256};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let payload_len = 1_572_864usize;
+        let payload: Arc<Vec<u8>> = Arc::new(
+            (0..payload_len).map(|i| ((i * 29 + 3) % 249) as u8).collect(),
+        );
+        let expected_sha = hex::encode(Sha256::digest(&payload[..]));
+
+        // Server that supports HEAD/Range; `throttle_ms` > 0 slows body delivery,
+        // `fail_ranges` makes every ranged GET return 403 (simulating an expired link).
+        async fn spawn_server(
+            payload: Arc<Vec<u8>>,
+            throttle_ms: u64,
+            fail_ranges: bool,
+        ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let h = tokio::spawn(async move {
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let data = Arc::clone(&payload);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let Ok(n) = socket.read(&mut buf).await else {
+                            return;
+                        };
+                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let is_head = req.starts_with("HEAD ");
+                        let range = req
+                            .lines()
+                            .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                            .and_then(|l| l.split_once(':').map(|(_, v)| v.trim().to_string()));
+                        if is_head {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                                data.len()
+                            );
+                            let _ = socket.write_all(resp.as_bytes()).await;
+                        } else if fail_ranges {
+                            let _ = socket
+                                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                        } else if let Some(r) = range {
+                            let spec = r.trim_start_matches("bytes=");
+                            let (s, e) = spec.split_once('-').unwrap_or(("0", ""));
+                            let start: usize = s.parse().unwrap_or(0);
+                            let end: usize = if e.is_empty() {
+                                data.len() - 1
+                            } else {
+                                e.parse().unwrap_or(data.len() - 1).min(data.len() - 1)
+                            };
+                            let slice = &data[start..=end];
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                start, end, data.len(), slice.len()
+                            );
+                            if socket.write_all(hdr.as_bytes()).await.is_err() {
+                                return;
+                            }
+                            for c in slice.chunks(16 * 1024) {
+                                if socket.write_all(c).await.is_err() {
+                                    return;
+                                }
+                                if throttle_ms > 0 {
+                                    tokio::time::sleep(Duration::from_millis(throttle_ms)).await;
+                                }
+                            }
+                        }
+                        let _ = socket.shutdown().await;
+                    });
+                }
+            });
+            (addr, h)
+        }
+
+        let (slow_addr, slow_srv) = spawn_server(Arc::clone(&payload), 8, false).await;
+        let (fresh_addr, fresh_srv) = spawn_server(Arc::clone(&payload), 0, false).await;
+        let (small_addr, small_srv) =
+            spawn_server(Arc::new(vec![1u8; 1000]), 0, false).await;
+
+        let temp_dir = std::env::temp_dir().join(format!("hdm_refresh_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let engine = DownloadEngine::new();
+        let added = engine
+            .add_download(AddDownloadRequest {
+                url: format!("http://{}/file.bin?token=OLD", slow_addr),
+                filename: Some("refresh.bin".to_string()),
+                save_dir: Some(temp_dir.to_string_lossy().to_string()),
+                connections: Some(4),
+                category: Some("Other".to_string()),
+                expected_hash: Some(expected_sha.clone()),
+                use_ytdlp: Some(false),
+                headers: None,
+            })
+            .await
+            .unwrap();
+        let id = added.id.clone();
+
+        // Wait for partial progress, then pause ("link expired").
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let it = engine.get_downloads().await.into_iter().find(|d| d.id == id).unwrap();
+            if it.downloaded_size >= 128 * 1024 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "no progress before pause");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        engine.pause_download(&id).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let before = engine.get_downloads().await.into_iter().find(|d| d.id == id).unwrap();
+        assert_eq!(before.status, "paused");
+        assert!(before.downloaded_size > 0 && before.downloaded_size < payload_len as u64);
+        let bytes_before = before.downloaded_size;
+
+        // A link to a different-sized file is rejected and nothing changes.
+        let bad = engine
+            .refresh_download_url(RefreshUrlRequest {
+                id: id.clone(),
+                new_url: format!("http://{}/other.bin", small_addr),
+                headers: None,
+            })
+            .await;
+        assert!(bad.is_err(), "size mismatch must be rejected");
+        assert!(engine.refresh_download_url(RefreshUrlRequest {
+            id: id.clone(),
+            new_url: "file:///etc/passwd".to_string(),
+            headers: None,
+        }).await.is_err());
+        let still = engine.get_downloads().await.into_iter().find(|d| d.id == id).unwrap();
+        assert_eq!(still.status, "paused");
+        assert!(still.url.contains("token=OLD"));
+
+        // Refresh with a fresh URL: bytes already on disk are kept, then it completes.
+        let refreshed = engine
+            .refresh_download_url(RefreshUrlRequest {
+                id: id.clone(),
+                new_url: format!("http://{}/file.bin?token=NEW", fresh_addr),
+                headers: None,
+            })
+            .await
+            .unwrap();
+        assert!(refreshed.url.contains("token=NEW"));
+        assert!(
+            refreshed.downloaded_size >= bytes_before,
+            "refresh must not discard progress ({} < {})",
+            refreshed.downloaded_size,
+            bytes_before
+        );
+
+        let done = wait_for_status(&engine, &id, &["completed", "error"], 20).await;
+        assert_eq!(done.status, "completed", "error: {:?}", done.error);
+        assert_eq!(done.sha256.as_deref(), Some(expected_sha.as_str()));
+        assert_eq!(done.hash_matched, Some(true));
+
+        let _ = engine.cancel_download(&id, true).await;
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        slow_srv.abort();
+        fresh_srv.abort();
+        small_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_pause_all_and_resume_all() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body: Arc<Vec<u8>> = Arc::new(vec![7u8; 600_000]);
+        let srv_body = Arc::clone(&body);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let data = Arc::clone(&srv_body);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if req.starts_with("HEAD ") {
+                        let h = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n", data.len());
+                        let _ = socket.write_all(h.as_bytes()).await;
+                    } else {
+                        let range = req
+                            .lines()
+                            .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                            .and_then(|l| l.split_once(':').map(|(_, v)| v.trim().to_string()));
+                        let (start, end) = match range {
+                            Some(r) => {
+                                let spec = r.trim_start_matches("bytes=").to_string();
+                                let (s, e) = spec.split_once('-').unwrap_or(("0", ""));
+                                (
+                                    s.parse::<usize>().unwrap_or(0),
+                                    if e.is_empty() { data.len() - 1 } else { e.parse().unwrap_or(data.len() - 1).min(data.len() - 1) },
+                                )
+                            }
+                            None => (0, data.len() - 1),
+                        };
+                        let slice = &data[start..=end];
+                        let h = format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", start, end, data.len(), slice.len());
+                        if socket.write_all(h.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        for c in slice.chunks(8 * 1024) {
+                            if socket.write_all(c).await.is_err() {
+                                return;
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    }
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let temp_dir = std::env::temp_dir().join(format!("hdm_pauseall_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let engine = DownloadEngine::new();
+        let mut ids = Vec::new();
+        for n in 0..2 {
+            let it = engine
+                .add_download(AddDownloadRequest {
+                    url: format!("http://{}/f{}.bin", addr, n),
+                    filename: Some(format!("pa{}.bin", n)),
+                    save_dir: Some(temp_dir.to_string_lossy().to_string()),
+                    connections: Some(2),
+                    category: Some("Other".to_string()),
+                    expected_hash: None,
+                    use_ytdlp: Some(false),
+                    headers: None,
+                })
+                .await
+                .unwrap();
+            ids.push(it.id);
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        let paused = engine.pause_all_downloads().await.unwrap();
+        assert!(paused >= 1);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        for it in engine.get_downloads().await.into_iter().filter(|d| ids.contains(&d.id)) {
+            assert_eq!(it.status, "paused", "{} not paused", it.filename);
+        }
+
+        let resumed = engine.resume_all_downloads().await.unwrap();
+        assert!(resumed >= 2);
+        for id in &ids {
+            let it = wait_for_status(&engine, id, &["completed", "error"], 25).await;
+            assert_eq!(it.status, "completed", "error: {:?}", it.error);
+            assert_eq!(it.downloaded_size, 600_000);
+        }
+
+        for id in &ids {
+            let _ = engine.cancel_download(id, true).await;
+        }
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        server.abort();
     }
 
     #[test]

@@ -1,4 +1,4 @@
-import type { DownloadCategory } from "../types";
+import type { DownloadCategory, DownloadItem } from "../types";
 
 export function formatBytes(bytes: number | null | undefined, decimals = 1): string {
   if (bytes === null || bytes === undefined || Number.isNaN(bytes) || bytes < 0) {
@@ -39,6 +39,22 @@ export function formatEta(seconds: number | null | undefined): string {
 export function formatPercent(downloaded: number, total: number | null): number {
   if (!total || total <= 0) return 0;
   return Math.max(0, Math.min(100, (downloaded / total) * 100));
+}
+
+export function getItemProgressPercent(item: DownloadItem): number {
+  if (item.status === "completed") return 100;
+  if (item.totalSize !== null && item.totalSize > 0) {
+    return formatPercent(item.downloadedSize, item.totalSize);
+  }
+  if (item.segmented && item.chunks.length > 0) {
+    const totalSegs = item.chunks.reduce(
+      (sum, c) => sum + Math.max(0, c.end - c.start + 1),
+      0
+    );
+    const doneSegs = item.chunks.reduce((sum, c) => sum + c.downloaded, 0);
+    return formatPercent(doneSegs, totalSegs);
+  }
+  return 0;
 }
 
 export function formatDateTime(iso: string): string {

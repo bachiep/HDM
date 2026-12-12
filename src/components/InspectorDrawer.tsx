@@ -4,6 +4,7 @@ import {
   Copy,
   ExternalLink,
   FolderOpen,
+  RefreshCw,
   ShieldAlert,
   ShieldCheck,
   X,
@@ -13,8 +14,8 @@ import type { TranslationKey } from "../i18n";
 import {
   formatBytes,
   formatDateTime,
-  formatPercent,
   formatSpeed,
+  getItemProgressPercent,
 } from "../lib/format";
 import { ChunkBar } from "./ChunkBar";
 
@@ -26,6 +27,7 @@ interface InspectorDrawerProps {
   onOpenFile: (id: string) => void;
   onOpenFolder: (id: string) => void;
   onVerifyHash: (id: string) => void;
+  onRequestRefreshLink: (item: DownloadItem) => void;
   t: (key: TranslationKey) => string;
 }
 
@@ -50,15 +52,14 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   onOpenFile,
   onOpenFolder,
   onVerifyHash,
+  onRequestRefreshLink,
   t,
 }) => {
   if (!item) return null;
 
   const isCompleted = item.status === "completed";
   const isVerifying = verifyingId === item.id || item.status === "verifying";
-  const overallPct = isCompleted
-    ? 100
-    : formatPercent(item.downloadedSize, item.totalSize);
+  const overallPct = getItemProgressPercent(item);
 
   return (
     <aside className="inspector" aria-label={t("inspectorTitle")}>
@@ -90,6 +91,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
             itemStatus={item.status}
             overallPercent={overallPct}
             segmentLabel={t("segment")}
+            segmented={item.segmented}
           />
 
           <div className="kv-card">
@@ -146,6 +148,16 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
           </div>
 
           <div className="toolbar-group">
+            {(item.status === "paused" || item.status === "error") && (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => onRequestRefreshLink(item)}
+              >
+                <RefreshCw size={14} />
+                <span>{t("actionRefreshLink")}</span>
+              </button>
+            )}
             {isCompleted && (
               <button
                 type="button"
@@ -255,9 +267,15 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
                       <tr key={chunk.id}>
                         <td>#{chunk.id + 1}</td>
                         <td>
-                          {formatBytes(chunk.start, 0)}–{formatBytes(chunk.end, 0)}
+                          {item.segmented
+                            ? `${chunk.start + 1}–${chunk.end + 1}`
+                            : `${formatBytes(chunk.start, 0)}–${formatBytes(chunk.end, 0)}`}
                         </td>
-                        <td>{formatBytes(chunk.downloaded)}</td>
+                        <td>
+                          {item.segmented
+                            ? `${chunk.downloaded.toLocaleString()} / ${len.toLocaleString()}`
+                            : formatBytes(chunk.downloaded)}
+                        </td>
                         <td>{pct.toFixed(0)}%</td>
                         <td>{t(chunkStatusKey(chunk.status))}</td>
                       </tr>
