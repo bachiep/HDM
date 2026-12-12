@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Clipboard, Download, DownloadCloud, X } from "lucide-react";
+import { Clipboard, Download, X } from "lucide-react";
 import type {
   ActiveView,
   AddDownloadRequest,
@@ -16,7 +16,7 @@ import type {
   TurboCopyRequest,
 } from "./types";
 import { getTranslator, normalizeLanguage } from "./i18n";
-import { extractFilenameFromUrl, isValidHttpUrl, normalizeCategory } from "./lib/format";
+import { extractFilenameFromUrl, formatSpeed, isValidHttpUrl, normalizeCategory } from "./lib/format";
 import {
   addDownload,
   cancelDownload,
@@ -46,9 +46,7 @@ import {
 } from "./lib/tauri";
 import { Sidebar } from "./components/Sidebar";
 import { Toolbar } from "./components/Toolbar";
-import { SpeedGraph } from "./components/SpeedGraph";
-import { DownloadCard } from "./components/DownloadCard";
-import { InspectorDrawer } from "./components/InspectorDrawer";
+import { DownloadTable } from "./components/DownloadTable";
 import { AddDownloadModal } from "./components/AddDownloadModal";
 import { BatchImportModal } from "./components/BatchImportModal";
 import { SettingsModal } from "./components/SettingsModal";
@@ -62,8 +60,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   maxConcurrentDownloads: 3,
   defaultConnections: 8,
   speedLimitKbps: 0,
-  language: "en",
-  theme: "dark",
+  language: "vi",
+  theme: "light",
   autoCategorize: true,
   clipboardWatch: false,
   wsPort: 45890,
@@ -76,8 +74,6 @@ const DEFAULT_SETTINGS: AppSettings = {
   },
   minimizeToTray: true,
 };
-
-const SPEED_HISTORY_LEN = 60;
 
 export const App: React.FC = () => {
   const [downloads, setDownloads] = useState<DownloadItem[]>([]);
@@ -109,10 +105,7 @@ export const App: React.FC = () => {
   const [clipboardPrompt, setClipboardPrompt] = useState<ClipboardUrlEvent | null>(null);
   const [turboPrefillDir, setTurboPrefillDir] = useState<string | null>(null);
 
-  // Real-time 60-tick throughput history (bytes/sec)
-  const [speedHistory, setSpeedHistory] = useState<number[]>(() =>
-    Array(SPEED_HISTORY_LEN).fill(0)
-  );
+  // Real-time throughput tracking
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -225,31 +218,9 @@ export const App: React.FC = () => {
     [downloads]
   );
 
-  const activeThreads = useMemo(
-    () =>
-      downloads.reduce((sum, d) => {
-        if (d.status !== "downloading") return sum;
-        const activeChunks = d.chunks.filter((c) => c.status === "active").length;
-        return sum + (activeChunks > 0 ? activeChunks : d.connections);
-      }, 0),
-    [downloads]
-  );
-
   useEffect(() => {
     currentSpeedRef.current = aggregateSpeed;
   }, [aggregateSpeed]);
-
-  // Sample aggregate speed every 1s for the 60-tick sparkline
-  useEffect(() => {
-    const timer = window.setInterval(() => {
-      setSpeedHistory((prev) => {
-        const next = prev.slice(1);
-        next.push(currentSpeedRef.current);
-        return next;
-      });
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, []);
 
   // Keyboard shortcuts
   useEffect(() => {
@@ -483,129 +454,127 @@ export const App: React.FC = () => {
   );
 
   const activeToken = bridgeStatus.token || settings.wsToken;
+  const activeDownloadingCount = downloads.filter((d) => d.status === "downloading").length;
 
   return (
-    <div className="app-shell">
-      <Sidebar
-        downloads={downloads}
+    <div className="idm-app-shell">
+      <Toolbar
         activeView={activeView}
-        onSelectView={setActiveView}
-        turboActiveCount={turboActiveCount}
-        statusFilter={statusFilter}
-        categoryFilter={categoryFilter}
-        onSelectStatus={setStatusFilter}
-        onSelectCategory={setCategoryFilter}
-        isPreviewMode={isPreviewMode}
+        onToggleTurboCopy={() =>
+          setActiveView((prev) => (prev === "turbocopy" ? "downloads" : "turbocopy"))
+        }
+        selectedItem={selectedItem}
+        searchQuery={searchQuery}
+        onSearchChange={setSearchQuery}
+        searchInputRef={searchInputRef}
+        language={language}
+        onLanguageChange={handleLanguageChange}
+        theme={theme}
+        onToggleTheme={handleToggleTheme}
+        onOpenAdd={() => {
+          setAddModalYtdlp(false);
+          setAddModalInitialUrl("");
+          setAddModalOpen(true);
+        }}
+        onOpenMedia={() => {
+          setAddModalYtdlp(true);
+          setAddModalInitialUrl("");
+          setAddModalOpen(true);
+        }}
+        onOpenBatch={() => setBatchModalOpen(true)}
+        onOpenSiteGrabber={() => setGrabberModalOpen(true)}
+        onOpenSettings={() => setSettingsModalOpen(true)}
+        onResumeSelected={() => {
+          if (selectedItem && selectedItem.status !== "downloading" && selectedItem.status !== "completed") {
+            void resumeDownload(selectedItem.id);
+          } else {
+            void handleResumeAll();
+          }
+        }}
+        onPauseSelected={() => {
+          if (selectedItem && selectedItem.status === "downloading") {
+            void pauseDownload(selectedItem.id);
+          }
+        }}
+        onPauseAll={handlePauseAll}
+        onDeleteSelected={() => {
+          if (selectedItem) setDeleteTarget(selectedItem);
+        }}
+        hasActiveDownloads={hasActiveDownloads}
+        hasPausedDownloads={hasPausedDownloads}
         t={t}
       />
 
-      <div className="workspace-column">
-        <Toolbar
-          searchQuery={searchQuery}
-          onSearchChange={setSearchQuery}
-          searchInputRef={searchInputRef}
-          language={language}
-          onLanguageChange={handleLanguageChange}
-          theme={theme}
-          onToggleTheme={handleToggleTheme}
-          bridgeStatus={bridgeStatus}
-          onCopyBridgeToken={() => handleCopyText(activeToken, t("tokenCopied"))}
-          onOpenAdd={() => {
-            setAddModalYtdlp(false);
-            setAddModalInitialUrl("");
-            setAddModalOpen(true);
-          }}
-          onOpenMedia={() => {
-            setAddModalYtdlp(true);
-            setAddModalInitialUrl("");
-            setAddModalOpen(true);
-          }}
-          onOpenBatch={() => setBatchModalOpen(true)}
-          onOpenSiteGrabber={() => setGrabberModalOpen(true)}
-          onOpenSettings={() => setSettingsModalOpen(true)}
-          onPauseAll={handlePauseAll}
-          onResumeAll={handleResumeAll}
-          hasActiveDownloads={hasActiveDownloads}
-          hasPausedDownloads={hasPausedDownloads}
+      <main className="idm-main-split">
+        <Sidebar
+          downloads={downloads}
+          activeView={activeView}
+          onSelectView={setActiveView}
+          turboActiveCount={turboActiveCount}
+          statusFilter={statusFilter}
+          categoryFilter={categoryFilter}
+          onSelectStatus={setStatusFilter}
+          onSelectCategory={setCategoryFilter}
+          isPreviewMode={isPreviewMode}
           t={t}
         />
 
-        <main className="content-split">
-          {activeView === "turbocopy" ? (
-            <TurboCopyPanel
-              jobs={turboJobs}
-              prefillSourceDir={turboPrefillDir}
-              onStartJob={handleStartTurboCopy}
-              onCancelJob={handleCancelTurboCopy}
-              onRunBenchmark={runTurboBenchmark}
-              t={t}
-            />
-          ) : (
+        {activeView === "turbocopy" ? (
+          <TurboCopyPanel
+            jobs={turboJobs}
+            prefillSourceDir={turboPrefillDir}
+            onStartJob={handleStartTurboCopy}
+            onCancelJob={handleCancelTurboCopy}
+            onRunBenchmark={runTurboBenchmark}
+            t={t}
+          />
+        ) : (
+          <DownloadTable
+            items={filteredDownloads}
+            selectedId={selectedId}
+            verifyingId={verifyingId}
+            onSelect={setSelectedId}
+            onPause={(id) => void pauseDownload(id)}
+            onResume={(id) => void resumeDownload(id)}
+            onOpenFile={(id) => void openDownloadedFile(id)}
+            onOpenFolder={(id) => void openDownloadFolder(id)}
+            onVerifyHash={(id) => void handleVerifyHash(id)}
+            onCopyUrl={(url) => void handleCopyText(url, t("urlCopied"))}
+            onRequestRefreshLink={(target) => setRefreshTarget(target)}
+            onRequestDelete={(target) => setDeleteTarget(target)}
+            t={t}
+          />
+        )}
+      </main>
+
+      <footer className="idm-statusbar">
+        <div className="idm-status-group tnum">
+          <span>{downloads.length} {t("navAll")}</span>
+          <span>•</span>
+          <span>{activeDownloadingCount} {t("navDownloading")}</span>
+          <span>•</span>
+          <span>{t("currentSpeed")}: {formatSpeed(aggregateSpeed)}</span>
+          {settings.speedLimitKbps > 0 && (
             <>
-              <div className="content-main">
-                <SpeedGraph
-                  history={speedHistory}
-                  currentSpeed={aggregateSpeed}
-                  activeThreads={activeThreads}
-                  speedLimitKbps={settings.speedLimitKbps}
-                  t={t}
-                />
-
-                {filteredDownloads.length === 0 ? (
-                  <div className="empty-state">
-                    <div className="empty-icon">
-                      <DownloadCloud size={26} />
-                    </div>
-                    <h3>
-                      {downloads.length === 0
-                        ? t("emptyTitle")
-                        : t("emptyFilteredTitle")}
-                    </h3>
-                    <p>
-                      {downloads.length === 0
-                        ? t("emptyDesc")
-                        : t("emptyFilteredDesc")}
-                    </p>
-                  </div>
-                ) : (
-                  <div className="download-list" role="list">
-                    {filteredDownloads.map((item) => (
-                      <DownloadCard
-                        key={item.id}
-                        item={item}
-                        selected={item.id === selectedId}
-                        onSelect={(id) =>
-                          setSelectedId((prev) => (prev === id ? null : id))
-                        }
-                        onPause={(id) => void pauseDownload(id)}
-                        onResume={(id) => void resumeDownload(id)}
-                        onOpenFile={(id) => void openDownloadedFile(id)}
-                        onOpenFolder={(id) => void openDownloadFolder(id)}
-                        onVerifyHash={(id) => void handleVerifyHash(id)}
-                        onRequestRefreshLink={(target) => setRefreshTarget(target)}
-                        onRequestDelete={(target) => setDeleteTarget(target)}
-                        t={t}
-                      />
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              <InspectorDrawer
-                item={selectedItem}
-                verifyingId={verifyingId}
-                onClose={() => setSelectedId(null)}
-                onCopyUrl={(url) => void handleCopyText(url, t("urlCopied"))}
-                onOpenFile={(id) => void openDownloadedFile(id)}
-                onOpenFolder={(id) => void openDownloadFolder(id)}
-                onVerifyHash={(id) => void handleVerifyHash(id)}
-                onRequestRefreshLink={(target) => setRefreshTarget(target)}
-                t={t}
-              />
+              <span>•</span>
+              <span>Limit: {settings.speedLimitKbps} KB/s</span>
             </>
           )}
-        </main>
-      </div>
+        </div>
+        <button
+          type="button"
+          className={`idm-bridge-indicator ${bridgeStatus.connectedClients > 0 ? "connected" : ""}`}
+          onClick={() => handleCopyText(activeToken, t("tokenCopied"))}
+          title={`ws://127.0.0.1:${bridgeStatus.port}`}
+        >
+          <span className="dot" />
+          <span>
+            {bridgeStatus.connectedClients > 0
+              ? `${t("bridgeConnected")} (${bridgeStatus.connectedClients})`
+              : t("bridgeOffline")}
+          </span>
+        </button>
+      </footer>
 
       {/* Modals */}
       <AddDownloadModal

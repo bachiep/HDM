@@ -1,6 +1,5 @@
 import React from "react";
 import {
-  Copy,
   Film,
   Globe,
   ListPlus,
@@ -10,13 +9,19 @@ import {
   Plus,
   Search,
   Settings,
+  Square,
   Sun,
-  X,
+  Trash2,
+  Zap,
 } from "lucide-react";
-import type { BridgeStatus, Language, ThemeMode } from "../types";
-import { LANGUAGES, type TranslationKey } from "../i18n";
+import type { ActiveView, DownloadItem, Language, ThemeMode } from "../types";
+import type { TranslationKey } from "../i18n";
+import { LANGUAGES } from "../i18n";
 
 interface ToolbarProps {
+  activeView: ActiveView;
+  onToggleTurboCopy: () => void;
+  selectedItem: DownloadItem | null;
   searchQuery: string;
   onSearchChange: (q: string) => void;
   searchInputRef: React.RefObject<HTMLInputElement>;
@@ -24,21 +29,24 @@ interface ToolbarProps {
   onLanguageChange: (lang: Language) => void;
   theme: ThemeMode;
   onToggleTheme: () => void;
-  bridgeStatus: BridgeStatus;
-  onCopyBridgeToken: () => void;
   onOpenAdd: () => void;
   onOpenMedia: () => void;
   onOpenBatch: () => void;
   onOpenSiteGrabber: () => void;
   onOpenSettings: () => void;
+  onResumeSelected: () => void;
+  onPauseSelected: () => void;
   onPauseAll: () => void;
-  onResumeAll: () => void;
+  onDeleteSelected: () => void;
   hasActiveDownloads: boolean;
   hasPausedDownloads: boolean;
   t: (key: TranslationKey) => string;
 }
 
 export const Toolbar: React.FC<ToolbarProps> = ({
+  activeView,
+  onToggleTurboCopy,
+  selectedItem,
   searchQuery,
   onSearchChange,
   searchInputRef,
@@ -46,156 +54,141 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   onLanguageChange,
   theme,
   onToggleTheme,
-  bridgeStatus,
-  onCopyBridgeToken,
   onOpenAdd,
   onOpenMedia,
   onOpenBatch,
   onOpenSiteGrabber,
   onOpenSettings,
+  onResumeSelected,
+  onPauseSelected,
   onPauseAll,
-  onResumeAll,
+  onDeleteSelected,
   hasActiveDownloads,
   hasPausedDownloads,
   t,
 }) => {
-  const isBridgeOnline = bridgeStatus.connectedClients > 0;
+  const canResume =
+    (selectedItem !== null &&
+      selectedItem.status !== "downloading" &&
+      selectedItem.status !== "completed") ||
+    hasPausedDownloads;
+  const canPause = selectedItem !== null && selectedItem.status === "downloading";
 
   return (
-    <header className="toolbar-wrap">
-      <div className="toolbar liquid-glass">
-        <div className="toolbar-group">
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={onOpenAdd}
-            title={`${t("addUrl")} (Ctrl+N)`}
-          >
-            <Plus size={16} strokeWidth={2.4} />
-            <span>{t("addUrl")}</span>
-          </button>
+    <header className="idm-toolbar" role="toolbar" aria-label="HDM Toolbar">
+      <div className="idm-toolbar-actions">
+        <button type="button" className="idm-tool-btn" onClick={onOpenAdd}>
+          <Plus size={18} className="ico-add" />
+          <span>{t("addUrl")}</span>
+        </button>
 
-          <button type="button" className="btn" onClick={onOpenBatch}>
-            <ListPlus size={15} />
-            <span>{t("batchImport")}</span>
-          </button>
+        <button
+          type="button"
+          className="idm-tool-btn"
+          disabled={!canResume}
+          onClick={onResumeSelected}
+        >
+          <Play size={18} className="ico-resume" />
+          <span>{t("actionResume")}</span>
+        </button>
 
-          <button type="button" className="btn" onClick={onOpenMedia}>
-            <Film size={15} />
-            <span>{t("mediaYtdlp")}</span>
-          </button>
+        <button
+          type="button"
+          className="idm-tool-btn"
+          disabled={!canPause}
+          onClick={onPauseSelected}
+        >
+          <Pause size={18} className="ico-stop" />
+          <span>{t("actionPause")}</span>
+        </button>
 
-          <button type="button" className="btn" onClick={onOpenSiteGrabber}>
-            <Globe size={15} />
-            <span>{t("siteGrabber")}</span>
-          </button>
+        <button
+          type="button"
+          className="idm-tool-btn"
+          disabled={!hasActiveDownloads}
+          onClick={onPauseAll}
+        >
+          <Square size={17} className="ico-stopall" />
+          <span>{t("pauseAll")}</span>
+        </button>
 
-          <div className="toolbar-divider" aria-hidden="true" />
+        <button
+          type="button"
+          className="idm-tool-btn"
+          disabled={!selectedItem}
+          onClick={onDeleteSelected}
+        >
+          <Trash2 size={18} className="ico-delete" />
+          <span>{t("actionDelete")}</span>
+        </button>
 
-          <button
-            type="button"
-            className="btn"
-            onClick={onPauseAll}
-            disabled={!hasActiveDownloads}
-            title={t("pauseAll")}
-          >
-            <Pause size={15} />
-            <span>{t("pauseAll")}</span>
-          </button>
+        <div className="idm-toolbar-sep" />
 
-          <button
-            type="button"
-            className="btn"
-            onClick={onResumeAll}
-            disabled={!hasPausedDownloads}
-            title={t("resumeAll")}
-          >
-            <Play size={15} />
-            <span>{t("resumeAll")}</span>
-          </button>
+        <button type="button" className="idm-tool-btn" onClick={onOpenMedia}>
+          <Film size={18} className="ico-accent" />
+          <span>{t("mediaYtdlp")}</span>
+        </button>
+
+        <button type="button" className="idm-tool-btn" onClick={onOpenBatch}>
+          <ListPlus size={18} className="ico-accent" />
+          <span>{t("batchImport")}</span>
+        </button>
+
+        <button type="button" className="idm-tool-btn" onClick={onOpenSiteGrabber}>
+          <Globe size={18} className="ico-accent" />
+          <span>{t("siteGrabber")}</span>
+        </button>
+
+        <button
+          type="button"
+          className={`idm-tool-btn ${activeView === "turbocopy" ? "active" : ""}`}
+          onClick={onToggleTurboCopy}
+        >
+          <Zap size={18} className="ico-accent" />
+          <span>{t("navTurboCopy")}</span>
+        </button>
+
+        <div className="idm-toolbar-sep" />
+
+        <button type="button" className="idm-tool-btn" onClick={onOpenSettings}>
+          <Settings size={18} />
+          <span>{t("settings")}</span>
+        </button>
+      </div>
+
+      <div className="idm-toolbar-right">
+        <div className="idm-search-box">
+          <Search size={13} />
+          <input
+            ref={searchInputRef}
+            type="text"
+            value={searchQuery}
+            onChange={(e) => onSearchChange(e.target.value)}
+            placeholder={t("searchPlaceholder")}
+          />
         </div>
 
-        <div className="toolbar-group">
-          <div className="search-box">
-            <Search size={15} className="search-icon" />
-            <input
-              ref={searchInputRef}
-              type="text"
-              className="search-input"
-              value={searchQuery}
-              onChange={(e) => onSearchChange(e.target.value)}
-              placeholder={t("searchPlaceholder")}
-              aria-label={t("searchPlaceholder")}
-            />
-            {searchQuery && (
-              <button
-                type="button"
-                className="search-clear"
-                onClick={() => onSearchChange("")}
-                aria-label="Clear search"
-              >
-                <X size={13} />
-              </button>
-            )}
-          </div>
+        <select
+          className="idm-select-compact"
+          value={language}
+          onChange={(e) => onLanguageChange(e.target.value as Language)}
+          aria-label={t("languageLabel")}
+        >
+          {LANGUAGES.map((l) => (
+            <option key={l.code} value={l.code}>
+              {l.code.toUpperCase()}
+            </option>
+          ))}
+        </select>
 
-          <div
-            className="bridge-pill"
-            title={`ws://127.0.0.1:${bridgeStatus.port}`}
-          >
-            <span
-              className={`bridge-dot ${isBridgeOnline ? "connected" : ""}`}
-              aria-hidden="true"
-            />
-            <span className="tnum">
-              {isBridgeOnline
-                ? `${t("bridgeConnected")} (${bridgeStatus.connectedClients})`
-                : `${t("bridgeOffline")} :${bridgeStatus.port}`}
-            </span>
-            <button
-              type="button"
-              className="bridge-copy-btn"
-              onClick={onCopyBridgeToken}
-              title={t("copyToken")}
-            >
-              <Copy size={11} />
-              <span>{t("copyToken")}</span>
-            </button>
-          </div>
-
-          <select
-            className="lang-select"
-            value={language}
-            onChange={(e) => onLanguageChange(e.target.value as Language)}
-            aria-label={t("languageLabel")}
-          >
-            {LANGUAGES.map((l) => (
-              <option key={l.code} value={l.code}>
-                {l.label} — {l.native}
-              </option>
-            ))}
-          </select>
-
-          <button
-            type="button"
-            className="btn btn-icon"
-            onClick={onToggleTheme}
-            title={theme === "dark" ? t("themeLight") : t("themeDark")}
-            aria-label={theme === "dark" ? t("themeLight") : t("themeDark")}
-          >
-            {theme === "dark" ? <Sun size={16} /> : <Moon size={16} />}
-          </button>
-
-          <button
-            type="button"
-            className="btn btn-icon"
-            onClick={onOpenSettings}
-            title={t("settings")}
-            aria-label={t("settings")}
-          >
-            <Settings size={16} />
-          </button>
-        </div>
+        <button
+          type="button"
+          className="idm-icon-btn"
+          onClick={onToggleTheme}
+          title={theme === "dark" ? t("themeLight") : t("themeDark")}
+        >
+          {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
+        </button>
       </div>
     </header>
   );

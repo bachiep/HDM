@@ -1,0 +1,570 @@
+/* ==========================================================================
+   HDM Classic-Clean IDM Desktop Theme (Crisp Light Default + Clean Dark)
+   ========================================================================== */
+
+:root[data-theme="light"] {
+  --idm-bg: #ffffff;
+  --idm-toolbar-bg: #f5f7fa;
+  --idm-sidebar-bg: #f8f9fb;
+  --idm-header-bg: #f1f4f8;
+  --idm-border: #d8dee6;
+  --idm-border-subtle: #e8ecf1;
+  --idm-text: #1b2430;
+  --idm-text-muted: #5b6778;
+  --idm-row-hover: #eef5ff;
+  --idm-row-selected: #d6e9ff;
+  --idm-row-selected-border: #3b82f6;
+  --idm-accent: #0078d4;
+  --idm-accent-hover: #0064b4;
+  --idm-green: #16a34a;
+  --idm-orange: #d97706;
+  --idm-red: #dc2626;
+  --idm-progress-track: #e5e9f0;
+  --idm-progress-fill: #22a06b;
+  --idm-statusbar-bg: #f1f4f8;
+}
+
+:root[data-theme="dark"] {
+  --idm-bg: #181b20;
+  --idm-toolbar-bg: #1f232a;
+  --idm-sidebar-bg: #1b1f25;
+  --idm-header-bg: #232830;
+  --idm-border: #303742;
+  --idm-border-subtle: #262c35;
+  --idm-text: #e6ebf2;
+  --idm-text-muted: #93a0b2;
+  --idm-row-hover: #242b35;
+  --idm-row-selected: #1e3a5f;
+  --idm-row-selected-border: #3b82f6;
+  --idm-accent: #3b9eff;
+  --idm-accent-hover: #2589eb;
+  --idm-green: #22c55e;
+  --idm-orange: #f59e0b;
+  --idm-red: #ef4444;
+  --idm-progress-track: #2b323d;
+  --idm-progress-fill: #22c55e;
+  --idm-statusbar-bg: #1f232a;
+}
+
+.idm-app-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  width: 100vw;
+  overflow: hidden;
+  background: var(--idm-bg);
+  color: var(--idm-text);
+  font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+  font-size: 13px;
+  user-select: none;
+}
+
+/* ── Top IDM Ribbon Toolbar ────────────────────────────────────────────── */
+.idm-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  background: var(--idm-toolbar-bg);
+  border-bottom: 1px solid var(--idm-border);
+  flex-shrink: 0;
+}
+
+.idm-toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  overflow-x: auto;
+}
+
+.idm-tool-btn {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-width: 60px;
+  height: 50px;
+  padding: 4px 8px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--idm-text);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
+  white-space: nowrap;
+}
+
+.idm-tool-btn:hover:not(:disabled) {
+  background: var(--idm-row-hover);
+  border-color: var(--idm-border);
+}
+
+.idm-tool-btn.active {
+  background: var(--idm-row-selected);
+  border-color: var(--idm-row-selected-border);
+}
+
+.idm-tool-btn:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+
+.idm-tool-btn .ico-add { color: var(--idm-green); }
+.idm-tool-btn .ico-resume { color: var(--idm-green); }
+.idm-tool-btn .ico-stop { color: var(--idm-orange); }
+.idm-tool-btn .ico-stopall { color: var(--idm-red); }
+.idm-tool-btn .ico-delete { color: var(--idm-red); }
+.idm-tool-btn .ico-accent { color: var(--idm-accent); }
+
+.idm-toolbar-sep {
+  width: 1px;
+  height: 34px;
+  background: var(--idm-border);
+  margin: 0 5px;
+  flex-shrink: 0;
+}
+
+.idm-toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.idm-search-box {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--idm-border);
+  border-radius: 4px;
+  background: var(--idm-bg);
+  color: var(--idm-text-muted);
+}
+
+.idm-search-box input {
+  width: 150px;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--idm-text);
+  font-size: 12px;
+}
+
+.idm-select-compact {
+  height: 30px;
+  padding: 0 6px;
+  border: 1px solid var(--idm-border);
+  border-radius: 4px;
+  background: var(--idm-bg);
+  color: var(--idm-text);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.idm-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border: 1px solid var(--idm-border);
+  border-radius: 4px;
+  background: var(--idm-bg);
+  color: var(--idm-text);
+  cursor: pointer;
+}
+
+.idm-icon-btn:hover {
+  background: var(--idm-row-hover);
+}
+
+/* ── Main 2-Pane Split ─────────────────────────────────────────────────── */
+.idm-main-split {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* Left Category Tree */
+.idm-tree-sidebar {
+  width: 196px;
+  flex-shrink: 0;
+  background: var(--idm-sidebar-bg);
+  border-right: 1px solid var(--idm-border);
+  padding: 8px 6px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.idm-tree-group-title {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--idm-text-muted);
+  padding: 8px 8px 4px;
+}
+
+.idm-tree-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--idm-text);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.idm-tree-item.indent {
+  padding-left: 22px;
+}
+
+.idm-tree-item:hover {
+  background: var(--idm-row-hover);
+}
+
+.idm-tree-item.active {
+  background: var(--idm-row-selected);
+  color: var(--idm-accent);
+  font-weight: 600;
+}
+
+.idm-tree-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.idm-tree-count {
+  font-size: 11px;
+  color: var(--idm-text-muted);
+}
+
+/* Right Table Pane */
+.idm-table-pane {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--idm-bg);
+  position: relative;
+}
+
+.idm-table-scroll {
+  flex: 1;
+  overflow: auto;
+}
+
+.idm-table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+  font-size: 12.5px;
+}
+
+.idm-table thead {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--idm-header-bg);
+}
+
+.idm-table th {
+  text-align: left;
+  font-weight: 600;
+  font-size: 12px;
+  color: var(--idm-text-muted);
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--idm-border);
+  border-right: 1px solid var(--idm-border-subtle);
+  white-space: nowrap;
+}
+
+.idm-table th.col-name { width: 38%; }
+.idm-table th.col-size { width: 11%; }
+.idm-table th.col-status { width: 21%; }
+.idm-table th.col-eta { width: 9%; }
+.idm-table th.col-speed { width: 10%; }
+.idm-table th.col-date { width: 11%; border-right: none; }
+
+.idm-row td {
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--idm-border-subtle);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.idm-row:hover {
+  background: var(--idm-row-hover);
+}
+
+.idm-row.selected {
+  background: var(--idm-row-selected);
+}
+
+.idm-name-cell {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.idm-filename {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 500;
+}
+
+.idm-file-ico { flex-shrink: 0; }
+.idm-file-ico.ico-video { color: #8b5cf6; }
+.idm-file-ico.ico-audio { color: #ec4899; }
+.idm-file-ico.ico-doc { color: #2563eb; }
+.idm-file-ico.ico-arc { color: #d97706; }
+.idm-file-ico.ico-prog { color: #059669; }
+.idm-file-ico.ico-other { color: var(--idm-text-muted); }
+.idm-hash-ok { color: var(--idm-green); flex-shrink: 0; }
+
+.idm-status-cell {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.idm-mini-progress {
+  width: 68px;
+  height: 8px;
+  background: var(--idm-progress-track);
+  border-radius: 2px;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.idm-mini-fill {
+  height: 100%;
+  background: var(--idm-progress-fill);
+  transition: width 180ms linear;
+}
+
+.idm-mini-fill.fill-paused { background: var(--idm-orange); }
+.idm-mini-fill.fill-error { background: var(--idm-red); }
+.idm-mini-fill.fill-queued { background: var(--idm-accent); }
+
+.idm-status-label {
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.idm-empty-row td {
+  padding: 56px 20px;
+  text-align: center;
+  border: none;
+}
+
+.idm-empty-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: var(--idm-text-muted);
+}
+
+.idm-empty-box span {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--idm-text);
+}
+
+/* ── Compact Selected Download Detail Strip ────────────────────────────── */
+.idm-detail-strip {
+  border-top: 1px solid var(--idm-border);
+  background: var(--idm-toolbar-bg);
+  padding: 8px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  flex-shrink: 0;
+}
+
+.idm-detail-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.idm-detail-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.idm-detail-name {
+  font-size: 12.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.idm-detail-url {
+  font-size: 11px;
+  color: var(--idm-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.idm-detail-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.idm-mini-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--idm-border);
+  border-radius: 4px;
+  background: var(--idm-bg);
+  color: var(--idm-text);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.idm-mini-btn:hover { background: var(--idm-row-hover); }
+.idm-mini-btn.primary {
+  background: var(--idm-accent);
+  border-color: var(--idm-accent);
+  color: #ffffff;
+}
+.idm-mini-btn.danger { color: var(--idm-red); }
+
+.idm-detail-chunks {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.idm-hash-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--idm-text-muted);
+  font-family: Consolas, monospace;
+}
+
+.hash-ok-tag {
+  color: var(--idm-green);
+  font-weight: 600;
+}
+.hash-bad-tag {
+  color: var(--idm-red);
+  font-weight: 600;
+}
+
+/* ── Context Menu ──────────────────────────────────────────────────────── */
+.idm-context-menu {
+  position: fixed;
+  z-index: 1000;
+  min-width: 185px;
+  background: var(--idm-bg);
+  border: 1px solid var(--idm-border);
+  border-radius: 6px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+}
+
+.idm-context-menu button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 10px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--idm-text);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.idm-context-menu button:hover {
+  background: var(--idm-row-hover);
+}
+
+.idm-context-menu button.danger {
+  color: var(--idm-red);
+}
+
+.idm-ctx-sep {
+  height: 1px;
+  background: var(--idm-border-subtle);
+  margin: 4px 0;
+}
+
+/* ── Compact Bottom Status Bar ─────────────────────────────────────────── */
+.idm-statusbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 26px;
+  padding: 0 12px;
+  background: var(--idm-statusbar-bg);
+  border-top: 1px solid var(--idm-border);
+  font-size: 11.5px;
+  color: var(--idm-text-muted);
+  flex-shrink: 0;
+}
+
+.idm-status-group {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.idm-bridge-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: none;
+  background: transparent;
+  color: var(--idm-text-muted);
+  font-size: 11.5px;
+  cursor: pointer;
+  padding: 0;
+}
+
+.idm-bridge-indicator .dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #9ca3af;
+}
+
+.idm-bridge-indicator.connected .dot {
+  background: var(--idm-green);
+}

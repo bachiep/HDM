@@ -3,25 +3,19 @@ import {
   Archive,
   CheckCircle2,
   Clock,
-  Cpu,
   Download,
+  File,
   FileText,
   Film,
   Folder,
-  Inbox,
   Music,
+  Package,
   PauseCircle,
   Zap,
 } from "lucide-react";
-import type {
-  ActiveView,
-  DownloadCategory,
-  DownloadItem,
-  StatusFilter,
-} from "../types";
-import { DOWNLOAD_CATEGORIES } from "../types";
+import type { ActiveView, DownloadCategory, DownloadItem, StatusFilter } from "../types";
 import type { TranslationKey } from "../i18n";
-import { formatBytes, normalizeCategory } from "../lib/format";
+import { normalizeCategory } from "../lib/format";
 
 interface SidebarProps {
   downloads: DownloadItem[];
@@ -30,29 +24,20 @@ interface SidebarProps {
   turboActiveCount: number;
   statusFilter: StatusFilter;
   categoryFilter: DownloadCategory | null;
-  onSelectStatus: (filter: StatusFilter) => void;
-  onSelectCategory: (cat: DownloadCategory | null) => void;
+  onSelectStatus: (s: StatusFilter) => void;
+  onSelectCategory: (c: DownloadCategory | null) => void;
   isPreviewMode: boolean;
   t: (key: TranslationKey) => string;
 }
 
-const CATEGORY_ICONS: Record<DownloadCategory, React.ReactNode> = {
-  Videos: <Film size={16} />,
-  Audio: <Music size={16} />,
-  Documents: <FileText size={16} />,
-  Archives: <Archive size={16} />,
-  Programs: <Cpu size={16} />,
-  Other: <Folder size={16} />,
-};
-
-const CATEGORY_KEYS: Record<DownloadCategory, TranslationKey> = {
-  Videos: "catVideos",
-  Audio: "catAudio",
-  Documents: "catDocuments",
-  Archives: "catArchives",
-  Programs: "catPrograms",
-  Other: "catOther",
-};
+const CATEGORIES: Array<{ key: DownloadCategory; icon: React.ReactNode }> = [
+  { key: "Archives", icon: <Archive size={14} /> },
+  { key: "Documents", icon: <FileText size={14} /> },
+  { key: "Audio", icon: <Music size={14} /> },
+  { key: "Programs", icon: <Package size={14} /> },
+  { key: "Videos", icon: <Film size={14} /> },
+  { key: "Other", icon: <File size={14} /> },
+];
 
 export const Sidebar: React.FC<SidebarProps> = ({
   downloads,
@@ -63,166 +48,174 @@ export const Sidebar: React.FC<SidebarProps> = ({
   categoryFilter,
   onSelectStatus,
   onSelectCategory,
-  isPreviewMode,
   t,
 }) => {
-  const counts = {
-    all: downloads.length,
-    downloading: downloads.filter(
-      (d) => d.status === "downloading" || d.status === "verifying"
-    ).length,
-    completed: downloads.filter((d) => d.status === "completed").length,
-    paused: downloads.filter((d) => d.status === "paused").length,
-    queued: downloads.filter((d) => d.status === "queued").length,
+  const countByStatus = (st: StatusFilter) => {
+    if (st === "all") return downloads.length;
+    return downloads.filter((d) => d.status === st).length;
   };
 
-  const categoryCounts = DOWNLOAD_CATEGORIES.reduce<Record<DownloadCategory, number>>(
-    (acc, cat) => {
-      acc[cat] = downloads.filter((d) => normalizeCategory(d.category) === cat).length;
-      return acc;
-    },
-    {
-      Videos: 0,
-      Audio: 0,
-      Documents: 0,
-      Archives: 0,
-      Programs: 0,
-      Other: 0,
+  const countByCategory = (cat: DownloadCategory) =>
+    downloads.filter((d) => normalizeCategory(d.category) === cat).length;
+
+  const catLabel = (cat: DownloadCategory): string => {
+    switch (cat) {
+      case "Videos":
+        return t("catVideos");
+      case "Audio":
+        return t("catAudio");
+      case "Documents":
+        return t("catDocuments");
+      case "Archives":
+        return t("catArchives");
+      case "Programs":
+        return t("catPrograms");
+      default:
+        return t("catOther");
     }
-  );
-
-  const totalDownloadedBytes = downloads.reduce((sum, d) => sum + d.downloadedSize, 0);
-
-  const statusItems: { id: StatusFilter; label: string; icon: React.ReactNode; count: number }[] = [
-    { id: "all", label: t("navAll"), icon: <Inbox size={16} />, count: counts.all },
-    {
-      id: "downloading",
-      label: t("navDownloading"),
-      icon: <Download size={16} />,
-      count: counts.downloading,
-    },
-    {
-      id: "completed",
-      label: t("navCompleted"),
-      icon: <CheckCircle2 size={16} />,
-      count: counts.completed,
-    },
-    {
-      id: "paused",
-      label: t("navPaused"),
-      icon: <PauseCircle size={16} />,
-      count: counts.paused,
-    },
-    {
-      id: "queued",
-      label: t("navQueued"),
-      icon: <Clock size={16} />,
-      count: counts.queued,
-    },
-  ];
+  };
 
   return (
-    <aside className="sidebar" aria-label="Navigation">
-      <div className="brand-header">
-        <div className="brand-mark" aria-hidden="true">
-          <Zap size={18} strokeWidth={2.4} />
-        </div>
-        <div className="brand-text">
-          <div className="brand-title">
-            <span>{t("appTitle")}</span>
-            {isPreviewMode && (
-              <span className="preview-chip">{t("previewModeBadge")}</span>
-            )}
-          </div>
-          <div className="brand-sub">{t("appSubtitle")}</div>
-        </div>
-      </div>
-
-      <div className="nav-section">
-        <div className="nav-section-label">{t("navDownloads")}</div>
-        <nav className="nav-list">
-          {statusItems.map((item) => {
-            const active =
-              activeView === "downloads" &&
-              categoryFilter === null &&
-              statusFilter === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                className={`nav-item ${active ? "active" : ""}`}
-                onClick={() => {
-                  onSelectView("downloads");
-                  onSelectCategory(null);
-                  onSelectStatus(item.id);
-                }}
-              >
-                <span className="nav-item-left">
-                  {item.icon}
-                  <span className="nav-item-label">{item.label}</span>
-                </span>
-                <span className="nav-badge tnum">{item.count}</span>
-              </button>
-            );
-          })}
-        </nav>
-      </div>
-
-      <div className="nav-section">
-        <div className="nav-section-label">{t("navCategories")}</div>
-        <nav className="nav-list">
-          {DOWNLOAD_CATEGORIES.map((cat) => {
-            const active = activeView === "downloads" && categoryFilter === cat;
-            return (
-              <button
-                key={cat}
-                type="button"
-                className={`nav-item ${active ? "active" : ""}`}
-                onClick={() => {
-                  onSelectView("downloads");
-                  onSelectCategory(active ? null : cat);
-                }}
-              >
-                <span className="nav-item-left">
-                  {CATEGORY_ICONS[cat]}
-                  <span className="nav-item-label">{t(CATEGORY_KEYS[cat])}</span>
-                </span>
-                <span className="nav-badge tnum">{categoryCounts[cat]}</span>
-              </button>
-            );
-          })}
-        </nav>
-      </div>
-
-      <div className="nav-section">
-        <div className="nav-section-label">{t("navTools")}</div>
-        <nav className="nav-list">
-          <button
-            type="button"
-            className={`nav-item ${activeView === "turbocopy" ? "active" : ""}`}
-            onClick={() => onSelectView("turbocopy")}
-          >
-            <span className="nav-item-left">
-              <Zap size={16} />
-              <span className="nav-item-label">{t("navTurboCopy")}</span>
-            </span>
-            {turboActiveCount > 0 && (
-              <span className="nav-badge tnum">{turboActiveCount}</span>
-            )}
-          </button>
-        </nav>
-      </div>
-
-      <div className="sidebar-footer">
-        <div className="sidebar-stat-row">
+    <aside className="idm-tree-sidebar" aria-label="Categories">
+      <button
+        type="button"
+        className={`idm-tree-item ${
+          activeView === "downloads" && statusFilter === "all" && categoryFilter === null
+            ? "active"
+            : ""
+        }`}
+        onClick={() => {
+          onSelectView("downloads");
+          onSelectStatus("all");
+          onSelectCategory(null);
+        }}
+      >
+        <span className="idm-tree-left">
+          <Folder size={14} />
           <span>{t("navAll")}</span>
-          <strong className="tnum">{downloads.length}</strong>
-        </div>
-        <div className="sidebar-stat-row">
-          <span>{t("chunkColDownloaded")}</span>
-          <strong className="tnum">{formatBytes(totalDownloadedBytes)}</strong>
-        </div>
-      </div>
+        </span>
+        <span className="idm-tree-count tnum">{countByStatus("all")}</span>
+      </button>
+
+      {CATEGORIES.map((c) => {
+        const active = activeView === "downloads" && categoryFilter === c.key;
+        return (
+          <button
+            key={c.key}
+            type="button"
+            className={`idm-tree-item indent ${active ? "active" : ""}`}
+            onClick={() => {
+              onSelectView("downloads");
+              onSelectStatus("all");
+              onSelectCategory(c.key);
+            }}
+          >
+            <span className="idm-tree-left">
+              {c.icon}
+              <span>{catLabel(c.key)}</span>
+            </span>
+            <span className="idm-tree-count tnum">{countByCategory(c.key)}</span>
+          </button>
+        );
+      })}
+
+      <div className="idm-tree-group-title">{t("navDownloads")}</div>
+
+      <button
+        type="button"
+        className={`idm-tree-item ${
+          activeView === "downloads" && statusFilter === "downloading" && !categoryFilter
+            ? "active"
+            : ""
+        }`}
+        onClick={() => {
+          onSelectView("downloads");
+          onSelectCategory(null);
+          onSelectStatus("downloading");
+        }}
+      >
+        <span className="idm-tree-left">
+          <Download size={14} />
+          <span>{t("navDownloading")}</span>
+        </span>
+        <span className="idm-tree-count tnum">{countByStatus("downloading")}</span>
+      </button>
+
+      <button
+        type="button"
+        className={`idm-tree-item ${
+          activeView === "downloads" && statusFilter === "paused" && !categoryFilter
+            ? "active"
+            : ""
+        }`}
+        onClick={() => {
+          onSelectView("downloads");
+          onSelectCategory(null);
+          onSelectStatus("paused");
+        }}
+      >
+        <span className="idm-tree-left">
+          <PauseCircle size={14} />
+          <span>{t("navPaused")}</span>
+        </span>
+        <span className="idm-tree-count tnum">{countByStatus("paused")}</span>
+      </button>
+
+      <button
+        type="button"
+        className={`idm-tree-item ${
+          activeView === "downloads" && statusFilter === "queued" && !categoryFilter
+            ? "active"
+            : ""
+        }`}
+        onClick={() => {
+          onSelectView("downloads");
+          onSelectCategory(null);
+          onSelectStatus("queued");
+        }}
+      >
+        <span className="idm-tree-left">
+          <Clock size={14} />
+          <span>{t("navQueued")}</span>
+        </span>
+        <span className="idm-tree-count tnum">{countByStatus("queued")}</span>
+      </button>
+
+      <button
+        type="button"
+        className={`idm-tree-item ${
+          activeView === "downloads" && statusFilter === "completed" && !categoryFilter
+            ? "active"
+            : ""
+        }`}
+        onClick={() => {
+          onSelectView("downloads");
+          onSelectCategory(null);
+          onSelectStatus("completed");
+        }}
+      >
+        <span className="idm-tree-left">
+          <CheckCircle2 size={14} />
+          <span>{t("navCompleted")}</span>
+        </span>
+        <span className="idm-tree-count tnum">{countByStatus("completed")}</span>
+      </button>
+
+      <div className="idm-tree-group-title">{t("navTools")}</div>
+
+      <button
+        type="button"
+        className={`idm-tree-item ${activeView === "turbocopy" ? "active" : ""}`}
+        onClick={() => onSelectView("turbocopy")}
+      >
+        <span className="idm-tree-left">
+          <Zap size={14} />
+          <span>{t("navTurboCopy")}</span>
+        </span>
+        {turboActiveCount > 0 && (
+          <span className="idm-tree-count tnum">{turboActiveCount}</span>
+        )}
+      </button>
     </aside>
   );
 };

@@ -39,6 +39,7 @@ let heartbeatTimer = null;
 let lastPingSentAt = 0;
 let lastPingLatencyMs = null;
 let authFailedNotified = false;
+let autoPairAttempted = false;
 let pendingQueue = [];
 
 // Per-tab detected media streams: Map<tabId, Map<url, MediaItem>>
@@ -219,12 +220,6 @@ function connectWebSocket() {
     ws = null;
   }
 
-  const token = String(config.wsToken || "").trim();
-  if (!token) {
-    setConnectionState("auth_failed", "Paste WebSocket Auth Token from HDM Settings");
-    return;
-  }
-
   const port = sanitizePort(config.wsPort);
   const wsUrl = `ws://127.0.0.1:${port}`;
   setConnectionState("connecting", "");
@@ -241,13 +236,13 @@ function connectWebSocket() {
     reconnectAttempts = 0;
     setConnectionState("authenticating", "");
 
-    const authPayload = {
-      type: "auth",
-      token: String(config.wsToken || ""),
-    };
+    const token = String(config.wsToken || "").trim();
+    const handshakePayload = token
+      ? { type: "auth", token }
+      : { type: "pair" };
 
     try {
-      ws.send(JSON.stringify(authPayload));
+      ws.send(JSON.stringify(handshakePayload));
     } catch (err) {
       setConnectionState("disconnected", String(err?.message || err));
       scheduleReconnect();
@@ -283,6 +278,22 @@ function connectWebSocket() {
       }
       return;
     }
+    if (msgType === "pair_ok" && typeof msg.token === "string" && msg.token.trim()) {
+      if (authFallbackTimer) {
+        clearTimeout(authFallbackTimer);
+        authFallbackTimer = null;
+      }
+      config.wsToken = msg.token.trim();
+      chrome.storage.local.set(config).catch(() => {});
+      authFailedNotified = false;
+      autoPairAttempted = false;
+      setConnectionState("connected", "");
+      startHeartbeat();
+      sendPing();
+      flushPendingQueue();
+      return;
+    }
+
     if (
       msgType === "auth_ok" ||
       msgType === "authenticated" ||
@@ -295,6 +306,7 @@ function connectWebSocket() {
         authFallbackTimer = null;
       }
       authFailedNotified = false;
+      autoPairAttempted = false;
       setConnectionState("connected", "");
       startHeartbeat();
       sendPing();
@@ -311,6 +323,15 @@ function connectWebSocket() {
       if (authFallbackTimer) {
         clearTimeout(authFallbackTimer);
         authFallbackTimer = null;
+      }
+      // If a stale token was rejected (e.g. HDM reinstalled), auto-pair once with fresh token
+      if (!autoPairAttempted && String(config.wsToken || "").trim()) {
+        autoPairAttempted = true;
+        config.wsToken = "";
+        chrome.storage.local.set(config).catch(() => {});
+        setConnectionState("connecting", "");
+        setTimeout(() => connectWebSocket(), 250);
+        return;
       }
       setConnectionState(
         "auth_failed",
@@ -787,6 +808,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
     config = nextConfig;
     authFailedNotified = false;
+    autoPairAttempted = false;
     chrome.storage.local.set(config).then(() => {
       if (needsReconnect) {
         reconnectAttempts = 0;
@@ -799,6 +821,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.type === "reconnect") {
     authFailedNotified = false;
+    autoPairAttempted = false;
     reconnectAttempts = 0;
     connectWebSocket();
     sendResponse({ ok: true, connectionState });

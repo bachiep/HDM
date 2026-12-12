@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter};
 use tokio::net::{TcpListener, TcpStream};
@@ -22,6 +22,8 @@ const MAX_WS_FRAME_BYTES: usize = 64 * 1024;
 enum IncomingWsMessage {
     #[serde(rename = "auth")]
     Auth { token: String },
+    #[serde(rename = "pair")]
+    Pair,
     #[serde(rename = "add_download")]
     AddDownload {
         url: String,
@@ -42,6 +44,20 @@ pub struct WsBridge {
     connected_clients: AtomicUsize,
     connection_semaphore: Arc<Semaphore>,
     app_handle: RwLock<Option<AppHandle>>,
+}
+
+pub fn is_extension_origin(origin: &str) -> bool {
+    let trimmed = origin.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return false;
+    };
+    matches!(
+        parsed.scheme(),
+        "chrome-extension" | "moz-extension" | "extension"
+    ) && parsed.host_str().is_some_and(|h| !h.is_empty())
 }
 
 pub fn is_allowed_origin(origin: &str) -> bool {
@@ -156,21 +172,23 @@ impl WsBridge {
         let mut ws_config = WebSocketConfig::default();
         ws_config.max_message_size = Some(MAX_WS_FRAME_BYTES);
         ws_config.max_frame_size = Some(MAX_WS_FRAME_BYTES);
+        let client_is_extension = Arc::new(AtomicBool::new(false));
+        let ext_flag = Arc::clone(&client_is_extension);
 
         let ws_stream = match tokio_tungstenite::accept_hdr_async_with_config(
             stream,
-            |req: &Request, response: Response| -> Result<Response, ErrorResponse> {
+            move |req: &Request, response: Response| -> Result<Response, ErrorResponse> {
                 if let Some(origin_val) = req.headers().get("origin") {
-                    let allowed = origin_val
-                        .to_str()
-                        .map(is_allowed_origin)
-                        .unwrap_or(false);
-                    if !allowed {
+                    let origin_str = origin_val.to_str().unwrap_or("");
+                    if !is_allowed_origin(origin_str) {
                         let reject = tokio_tungstenite::tungstenite::http::Response::builder()
                             .status(403)
                             .body(Some("Forbidden Origin".to_string()))
                             .unwrap();
                         return Err(reject);
+                    }
+                    if is_extension_origin(origin_str) {
+                        ext_flag.store(true, Ordering::Relaxed);
                     }
                 }
                 Ok(response)
@@ -207,9 +225,13 @@ impl WsBridge {
         };
 
         let expected_token = self.engine.get_settings().await.ws_token;
-        let auth_ok = match serde_json::from_str::<IncomingWsMessage>(&first_text) {
-            Ok(IncomingWsMessage::Auth { token }) => constant_time_eq(&token, &expected_token),
-            _ => false,
+        let is_ext = client_is_extension.load(Ordering::Relaxed);
+        let (auth_ok, paired) = match serde_json::from_str::<IncomingWsMessage>(&first_text) {
+            Ok(IncomingWsMessage::Auth { token }) => {
+                (constant_time_eq(&token, &expected_token), false)
+            }
+            Ok(IncomingWsMessage::Pair) if is_ext => (true, true),
+            _ => (false, false),
         };
 
         if !auth_ok {
@@ -235,10 +257,20 @@ impl WsBridge {
         self.connected_clients.fetch_add(1, Ordering::Relaxed);
         self.emit_status().await;
 
+        let handshake_reply = if paired {
+            json!({
+                "type": "pair_ok",
+                "token": expected_token,
+                "version": env!("CARGO_PKG_VERSION")
+            })
+        } else {
+            json!({
+                "type": "auth_ok",
+                "version": env!("CARGO_PKG_VERSION")
+            })
+        };
         let _ = write
-            .send(Message::Text(
-                json!({ "type": "auth_ok", "version": env!("CARGO_PKG_VERSION") }).to_string(),
-            ))
+            .send(Message::Text(handshake_reply.to_string()))
             .await;
 
         // Step 2: Process authenticated messages.
@@ -288,7 +320,7 @@ impl WsBridge {
                                 break;
                             }
                         }
-                        Ok(IncomingWsMessage::Auth { .. }) => {
+                        Ok(IncomingWsMessage::Auth { .. }) | Ok(IncomingWsMessage::Pair) => {
                             let _ = write
                                 .send(Message::Text(
                                     json!({ "type": "auth_ok", "version": env!("CARGO_PKG_VERSION") }).to_string(),

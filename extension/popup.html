@@ -53,61 +53,6 @@
             <span class="slider"></span>
           </label>
         </div>
-        <div class="ext-row">
-          <label for="extensionsInput" class="field-label" data-i18n="extensionsLabel">
-            File Extensions
-          </label>
-          <input
-            type="text"
-            id="extensionsInput"
-            class="glass-input mono"
-            spellcheck="false"
-            placeholder=".zip,.rar,.exe,.mp4,.pdf"
-          />
-        </div>
-      </section>
-
-      <!-- WebSocket Bridge Config Card -->
-      <section class="glass-card config-card">
-        <div class="card-header-row">
-          <span class="section-title" data-i18n="bridgeConfigTitle">Desktop Bridge</span>
-          <span class="badge-chip">127.0.0.1</span>
-        </div>
-        <div class="config-grid">
-          <div class="field-group port-group">
-            <label for="wsPortInput" class="field-label" data-i18n="wsPortLabel">Port</label>
-            <input
-              type="number"
-              id="wsPortInput"
-              class="glass-input tnum"
-              min="1024"
-              max="65535"
-              value="45890"
-            />
-          </div>
-          <div class="field-group token-group">
-            <label for="wsTokenInput" class="field-label" data-i18n="wsTokenLabel">Auth Token</label>
-            <div class="token-input-wrap">
-              <input
-                type="password"
-                id="wsTokenInput"
-                class="glass-input mono"
-                autocomplete="off"
-                spellcheck="false"
-                placeholder="Paste token from HDM"
-              />
-              <button type="button" id="toggleTokenBtn" class="icon-btn" title="Show/Hide">
-                👁
-              </button>
-            </div>
-          </div>
-        </div>
-        <div class="config-actions">
-          <span id="saveFeedback" class="feedback-text" aria-live="polite"></span>
-          <button type="button" id="saveConfigBtn" class="pill-btn primary" data-i18n="saveAndConnect">
-            Save &amp; Connect
-          </button>
-        </div>
       </section>
 
       <!-- Detected Media Streams Card -->
@@ -135,6 +80,61 @@
           No HLS/DASH or video/audio streams detected on this tab yet.
         </div>
       </section>
+
+      <!-- Collapsible Advanced Bridge & Extensions Settings -->
+      <details class="glass-card config-card">
+        <summary class="card-header-row" style="cursor: pointer; list-style: none;">
+          <span class="section-title" data-i18n="bridgeConfigTitle">Desktop Bridge</span>
+          <span class="badge-chip">127.0.0.1 ▾</span>
+        </summary>
+        <div class="ext-row" style="margin-top: 10px;">
+          <label for="extensionsInput" class="field-label" data-i18n="extensionsLabel">
+            File Extensions
+          </label>
+          <input
+            type="text"
+            id="extensionsInput"
+            class="glass-input mono"
+            spellcheck="false"
+            placeholder=".zip,.rar,.exe,.mp4,.pdf"
+          />
+        </div>
+        <div class="config-grid" style="margin-top: 8px;">
+          <div class="field-group port-group">
+            <label for="wsPortInput" class="field-label" data-i18n="wsPortLabel">Port</label>
+            <input
+              type="number"
+              id="wsPortInput"
+              class="glass-input tnum"
+              min="1024"
+              max="65535"
+              value="45890"
+            />
+          </div>
+          <div class="field-group token-group">
+            <label for="wsTokenInput" class="field-label" data-i18n="wsTokenLabel">Auth Token</label>
+            <div class="token-input-wrap">
+              <input
+                type="password"
+                id="wsTokenInput"
+                class="glass-input mono"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="Auto-paired with HDM"
+              />
+              <button type="button" id="toggleTokenBtn" class="icon-btn" title="Show/Hide">
+                👁
+              </button>
+            </div>
+          </div>
+        </div>
+        <div class="config-actions">
+          <span id="saveFeedback" class="feedback-text" aria-live="polite"></span>
+          <button type="button" id="saveConfigBtn" class="pill-btn primary" data-i18n="saveAndConnect">
+            Save &amp; Connect
+          </button>
+        </div>
+      </details>
     </div>
 
     <script src="popup.js"></script>
