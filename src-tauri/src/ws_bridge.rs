@@ -219,6 +219,14 @@ impl WsBridge {
                         .to_string(),
                 ))
                 .await;
+            let _ = write
+                .send(Message::Close(Some(
+                    tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                        code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy,
+                        reason: "Invalid authentication token".into(),
+                    },
+                )))
+                .await;
             let _ = write.close().await;
             return;
         }

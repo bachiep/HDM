@@ -38,6 +38,7 @@ let authFallbackTimer = null;
 let heartbeatTimer = null;
 let lastPingSentAt = 0;
 let lastPingLatencyMs = null;
+let authFailedNotified = false;
 let pendingQueue = [];
 
 // Per-tab detected media streams: Map<tabId, Map<url, MediaItem>>
@@ -218,6 +219,12 @@ function connectWebSocket() {
     ws = null;
   }
 
+  const token = String(config.wsToken || "").trim();
+  if (!token) {
+    setConnectionState("auth_failed", "Paste WebSocket Auth Token from HDM Settings");
+    return;
+  }
+
   const port = sanitizePort(config.wsPort);
   const wsUrl = `ws://127.0.0.1:${port}`;
   setConnectionState("connecting", "");
@@ -287,6 +294,7 @@ function connectWebSocket() {
         clearTimeout(authFallbackTimer);
         authFallbackTimer = null;
       }
+      authFailedNotified = false;
       setConnectionState("connected", "");
       startHeartbeat();
       sendPing();
@@ -308,7 +316,15 @@ function connectWebSocket() {
         "auth_failed",
         msg.message || msg.error || "Invalid auth token"
       );
-      notify("notifAuthFailedTitle", "notifAuthFailedBody");
+      if (!authFailedNotified) {
+        authFailedNotified = true;
+        notify("notifAuthFailedTitle", "notifAuthFailedBody");
+      }
+      try {
+        ws?.close(1008, "Authentication failed");
+      } catch {
+        // ignore
+      }
     }
   };
 
@@ -322,13 +338,14 @@ function connectWebSocket() {
     clearTimers();
     lastPingLatencyMs = null;
     ws = null;
-    if (ev && (ev.code === 1008 || ev.code === 4001 || ev.code === 4003)) {
-      setConnectionState("auth_failed", ev.reason || "Authentication rejected");
+    if (
+      connectionState === "auth_failed" ||
+      (ev && (ev.code === 1008 || ev.code === 4001 || ev.code === 4003))
+    ) {
+      setConnectionState("auth_failed", ev?.reason || lastError || "Authentication rejected");
       return;
     }
-    if (connectionState !== "auth_failed") {
-      setConnectionState("disconnected", "");
-    }
+    setConnectionState("disconnected", "");
     scheduleReconnect();
   };
 }
@@ -769,6 +786,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       connectionState !== "connected";
 
     config = nextConfig;
+    authFailedNotified = false;
     chrome.storage.local.set(config).then(() => {
       if (needsReconnect) {
         reconnectAttempts = 0;
@@ -780,6 +798,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "reconnect") {
+    authFailedNotified = false;
     reconnectAttempts = 0;
     connectWebSocket();
     sendResponse({ ok: true, connectionState });
