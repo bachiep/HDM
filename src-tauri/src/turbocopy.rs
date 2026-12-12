@@ -1090,4 +1090,45 @@ mod tests {
         assert!(res.total_bytes > 0);
         assert!(res.verified_ok);
     }
+
+    #[test]
+    fn test_turbocopy_unicode_vietnamese_and_empty_dirs() {
+        let base = std::env::temp_dir().join(format!("hdm_unicode_test_{}", Uuid::new_v4()));
+        let src = base.join("src");
+        let dst = base.join("dst");
+
+        let vn_dir = src.join("Tài liệu tiếng Việt");
+        let empty_dir = src.join("Thư mục rỗng").join("NestedEmpty");
+        fs::create_dir_all(&vn_dir).unwrap();
+        fs::create_dir_all(&empty_dir).unwrap();
+
+        let vn_file = vn_dir.join("Báo cáo tổng hợp — 日中한.txt");
+        let payload = "Nội dung kiểm thử Unicode đa ngôn ngữ 🚀".as_bytes();
+        fs::write(&vn_file, payload).unwrap();
+
+        let counters = LiveCounters::new();
+        let (tf, tb) = execute_turbocopy_pipeline(
+            &src,
+            &dst,
+            "ssd",
+            true,
+            4,
+            2,
+            Arc::clone(&counters),
+        )
+        .unwrap();
+
+        assert_eq!(tf, 1);
+        assert_eq!(tb, payload.len() as u64);
+        assert_eq!(counters.verified_count.load(Ordering::Relaxed), 1);
+
+        let copied_file = dst
+            .join("Tài liệu tiếng Việt")
+            .join("Báo cáo tổng hợp — 日中한.txt");
+        assert!(copied_file.exists());
+        assert_eq!(fs::read(&copied_file).unwrap(), payload);
+        assert!(dst.join("Thư mục rỗng").join("NestedEmpty").is_dir());
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

@@ -9,8 +9,13 @@ use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, Semaphore};
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
+
+const MAX_WS_CONNECTIONS: usize = 32;
+const MAX_WS_FRAME_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type")]
@@ -35,7 +40,28 @@ pub struct WsBridge {
     engine: Arc<DownloadEngine>,
     bound_port: AtomicU16,
     connected_clients: AtomicUsize,
+    connection_semaphore: Arc<Semaphore>,
     app_handle: RwLock<Option<AppHandle>>,
+}
+
+pub fn is_allowed_origin(origin: &str) -> bool {
+    let trimmed = origin.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return false;
+    };
+    match parsed.scheme() {
+        "chrome-extension" | "moz-extension" | "extension" => {
+            parsed.host_str().is_some_and(|h| !h.is_empty())
+        }
+        "http" | "https" => matches!(
+            parsed.host_str(),
+            Some("localhost") | Some("127.0.0.1") | Some("[::1]")
+        ),
+        _ => false,
+    }
 }
 
 fn constant_time_eq(a: &str, b: &str) -> bool {
@@ -57,6 +83,7 @@ impl WsBridge {
             engine,
             bound_port: AtomicU16::new(45890),
             connected_clients: AtomicUsize::new(0),
+            connection_semaphore: Arc::new(Semaphore::new(MAX_WS_CONNECTIONS)),
             app_handle: RwLock::new(None),
         })
     }
@@ -121,7 +148,37 @@ impl WsBridge {
     }
 
     async fn handle_connection(self: Arc<Self>, stream: TcpStream) {
-        let ws_stream = match tokio_tungstenite::accept_async(stream).await {
+        let Ok(_conn_permit) = Arc::clone(&self.connection_semaphore).try_acquire_owned() else {
+            drop(stream);
+            return;
+        };
+
+        let mut ws_config = WebSocketConfig::default();
+        ws_config.max_message_size = Some(MAX_WS_FRAME_BYTES);
+        ws_config.max_frame_size = Some(MAX_WS_FRAME_BYTES);
+
+        let ws_stream = match tokio_tungstenite::accept_hdr_async_with_config(
+            stream,
+            |req: &Request, response: Response| -> Result<Response, ErrorResponse> {
+                if let Some(origin_val) = req.headers().get("origin") {
+                    let allowed = origin_val
+                        .to_str()
+                        .map(is_allowed_origin)
+                        .unwrap_or(false);
+                    if !allowed {
+                        let reject = tokio_tungstenite::tungstenite::http::Response::builder()
+                            .status(403)
+                            .body(Some("Forbidden Origin".to_string()))
+                            .unwrap();
+                        return Err(reject);
+                    }
+                }
+                Ok(response)
+            },
+            Some(ws_config),
+        )
+        .await
+        {
             Ok(ws) => ws,
             Err(_) => return,
         };
@@ -260,6 +317,80 @@ impl WsBridge {
 mod tests {
     use super::*;
     use tokio_tungstenite::connect_async;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    #[test]
+    fn test_is_allowed_origin() {
+        assert!(is_allowed_origin("chrome-extension://abcdefghijklmnop"));
+        assert!(is_allowed_origin("moz-extension://1234-5678"));
+        assert!(is_allowed_origin("extension://edge-id"));
+        assert!(is_allowed_origin("http://localhost"));
+        assert!(is_allowed_origin("http://localhost:1420"));
+        assert!(is_allowed_origin("http://127.0.0.1:45890"));
+
+        assert!(!is_allowed_origin("https://evil.com"));
+        assert!(!is_allowed_origin("http://localhost.evil.com"));
+        assert!(!is_allowed_origin("file://"));
+        assert!(!is_allowed_origin(""));
+    }
+
+    #[tokio::test]
+    async fn test_ws_bridge_origin_enforcement() {
+        let engine = DownloadEngine::new();
+        let bridge = WsBridge::new(Arc::clone(&engine));
+        let token = engine.get_settings().await.ws_token;
+
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let b_srv = Arc::clone(&bridge);
+        let server_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let b = Arc::clone(&b_srv);
+                tokio::spawn(async move {
+                    b.handle_connection(stream).await;
+                });
+            }
+        });
+
+        // 1. Disallowed Origin must be rejected during WS upgrade with 403
+        let mut bad_req = format!("ws://{}", addr).into_client_request().unwrap();
+        bad_req
+            .headers_mut()
+            .insert("Origin", "https://evil.com".parse().unwrap());
+        let bad_res = connect_async(bad_req).await;
+        assert!(bad_res.is_err(), "Expected evil.com Origin to be rejected");
+
+        // 2. Prefix-spoofed localhost Origin must also be rejected
+        let mut spoof_req = format!("ws://{}", addr).into_client_request().unwrap();
+        spoof_req
+            .headers_mut()
+            .insert("Origin", "http://localhost.evil.com".parse().unwrap());
+        assert!(connect_async(spoof_req).await.is_err());
+
+        // 3. chrome-extension:// Origin must be allowed and authenticate cleanly
+        let mut ext_req = format!("ws://{}", addr).into_client_request().unwrap();
+        ext_req.headers_mut().insert(
+            "Origin",
+            "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                .parse()
+                .unwrap(),
+        );
+        let (mut ws_ext, _) = connect_async(ext_req).await.unwrap();
+        ws_ext
+            .send(Message::Text(
+                json!({ "type": "auth", "token": token }).to_string(),
+            ))
+            .await
+            .unwrap();
+        let reply = ws_ext.next().await.unwrap().unwrap().into_text().unwrap();
+        assert!(reply.contains("auth_ok"), "unexpected: {}", reply);
+
+        let _ = ws_ext.close(None).await;
+        server_task.abort();
+    }
 
     #[tokio::test]
     async fn test_ws_bridge_auth_reject_and_accept() {

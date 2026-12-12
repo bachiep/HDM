@@ -74,6 +74,23 @@ pub fn parse_progress_line(line: &str) -> Option<YtdlpProgressUpdate> {
     None
 }
 
+pub fn format_ytdlp_output_template(save_dir: &Path, desired_filename: Option<&str>) -> String {
+    match desired_filename
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(name) => {
+            // Escape '%' as '%%' so user-supplied filenames cannot trigger yt-dlp template expansion.
+            let safe = sanitize_filename(name).replace('%', "%%");
+            save_dir.join(safe).to_string_lossy().to_string()
+        }
+        None => save_dir
+            .join("%(title).180B.%(ext)s")
+            .to_string_lossy()
+            .to_string(),
+    }
+}
+
 /// Safely runs `yt-dlp` directly (no shell) with `--` separating options from the URL.
 pub async fn run_ytdlp_download<F>(
     url: &str,
@@ -93,19 +110,7 @@ where
         .await
         .map_err(|e| format!("Failed to create save directory {:?}: {}", save_dir, e))?;
 
-    let output_template = match desired_filename
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(name) => {
-            let safe = sanitize_filename(name);
-            save_dir.join(safe).to_string_lossy().to_string()
-        }
-        None => save_dir
-            .join("%(title).180B.%(ext)s")
-            .to_string_lossy()
-            .to_string(),
-    };
+    let output_template = format_ytdlp_output_template(save_dir, desired_filename);
 
     let mut cmd = Command::new("yt-dlp");
     cmd.arg("--newline")
@@ -237,5 +242,20 @@ where
             format!("yt-dlp failed ({}): {}", status, stderr_tail.trim())
         };
         Err(detail)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_ytdlp_output_template_escapes_percent() {
+        let dir = Path::new("C:\\Downloads");
+        let tpl = format_ytdlp_output_template(dir, Some("%(title)s_100%.mp4"));
+        assert!(tpl.ends_with("%%(title)s_100%%.mp4"), "got: {}", tpl);
+
+        let default_tpl = format_ytdlp_output_template(dir, None);
+        assert!(default_tpl.ends_with("%(title).180B.%(ext)s"));
     }
 }

@@ -377,12 +377,34 @@ pub fn extract_filename_from_url(url: &Url) -> Option<String> {
     }
 }
 
-fn build_header_map(headers: Option<&HashMap<String, String>>) -> HeaderMap {
+pub fn build_header_map(headers: Option<&HashMap<String, String>>) -> HeaderMap {
+    const FORBIDDEN_HEADERS: &[&str] = &[
+        "host",
+        "transfer-encoding",
+        "content-length",
+        "connection",
+        "upgrade",
+        "range",
+        "te",
+        "trailer",
+        "keep-alive",
+        "proxy-connection",
+        "proxy-authenticate",
+        "proxy-authorization",
+    ];
+
     let mut map = HeaderMap::new();
     if let Some(hdrs) = headers {
         for (k, v) in hdrs {
+            let trimmed_key = k.trim();
+            if FORBIDDEN_HEADERS
+                .iter()
+                .any(|&f| trimmed_key.eq_ignore_ascii_case(f))
+            {
+                continue;
+            }
             if let (Ok(name), Ok(val)) = (
-                HeaderName::from_bytes(k.trim().as_bytes()),
+                HeaderName::from_bytes(trimmed_key.as_bytes()),
                 HeaderValue::from_str(v.trim()),
             ) {
                 map.insert(name, val);
@@ -452,10 +474,30 @@ impl DownloadEngine {
         let downloads = Arc::new(RwLock::new(storage::load_downloads()));
         let rate_limiter = Arc::new(RateLimiter::new(Arc::clone(&settings)));
 
+        let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                return attempt.error("Too many HTTP redirects (max 10)");
+            }
+            let next_scheme = attempt.url().scheme();
+            if next_scheme != "http" && next_scheme != "https" {
+                return attempt.error("Blocked redirect to non-HTTP(S) scheme");
+            }
+            let downgraded = attempt
+                .previous()
+                .iter()
+                .any(|prev| prev.scheme() == "https")
+                && next_scheme == "http";
+            if downgraded {
+                return attempt.error("Blocked HTTPS to HTTP redirect downgrade");
+            }
+            attempt.follow()
+        });
+
         let client = Client::builder()
             .user_agent("HDM/1.0 (Hyper Download Manager)")
             .connect_timeout(Duration::from_secs(20))
             .pool_max_idle_per_host(32)
+            .redirect(redirect_policy)
             .build()
             .expect("Failed to initialize reqwest HTTP client");
 
@@ -888,31 +930,36 @@ impl DownloadEngine {
             self.persist_downloads().await;
             self.emit_downloads().await;
             for id in to_start {
-                self.spawn_download_worker(id);
+                let (tx, rx) = watch::channel(ControlSignal::Run);
+                self.controls.lock().await.insert(id.clone(), tx);
+
+                // Re-check status after inserting control handle so an immediate pause/cancel
+                // that raced before insertion is never lost.
+                let is_media = {
+                    let list = self.downloads.read().await;
+                    match list.iter().find(|d| d.id == id) {
+                        Some(d) if d.status == "downloading" => Some(d.is_media),
+                        _ => None,
+                    }
+                };
+
+                if let Some(media) = is_media {
+                    self.spawn_download_worker(id, media, rx);
+                } else {
+                    self.controls.lock().await.remove(&id);
+                }
             }
         }
     }
 
-    fn spawn_download_worker(self: &Arc<Self>, id: String) {
+    fn spawn_download_worker(
+        self: &Arc<Self>,
+        id: String,
+        is_media: bool,
+        rx: watch::Receiver<ControlSignal>,
+    ) {
         let engine = Arc::clone(self);
         tokio::spawn(async move {
-            let (tx, rx) = watch::channel(ControlSignal::Run);
-            {
-                let mut map = engine.controls.lock().await;
-                map.insert(id.clone(), tx);
-            }
-
-            let is_media = {
-                engine
-                    .downloads
-                    .read()
-                    .await
-                    .iter()
-                    .find(|d| d.id == id)
-                    .map(|d| d.is_media)
-                    .unwrap_or(false)
-            };
-
             let outcome = if is_media {
                 engine.run_media_download(&id, rx).await
             } else {
@@ -1433,7 +1480,17 @@ impl DownloadEngine {
             );
 
             let resp = match self.client.get(url).headers(hdr_map).send().await {
-                Ok(r) if r.status() == reqwest::StatusCode::PARTIAL_CONTENT || r.status().is_success() => r,
+                Ok(r) if r.status() == reqwest::StatusCode::PARTIAL_CONTENT => r,
+                Ok(r) if current_pos == 0 && r.status().is_success() => r,
+                Ok(r) if current_pos > 0 && r.status().is_success() => {
+                    let msg = format!(
+                        "Chunk {} expected 206 Partial Content for offset {}, got HTTP {} (refusing to corrupt file)",
+                        chunk_id, current_pos, r.status()
+                    );
+                    self.update_chunk_state(download_id, chunk_id, chunk.downloaded, "error")
+                        .await;
+                    return Err(msg);
+                }
                 Ok(r) => {
                     let msg = format!("Chunk {} HTTP error {}", chunk_id, r.status());
                     if attempt < CHUNK_RETRY_LIMIT {
@@ -2029,6 +2086,284 @@ mod tests {
 
         // Cleanup
         let _ = engine.cancel_download(&id, true).await;
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        server_task.abort();
+    }
+
+    #[test]
+    fn test_build_header_map_strips_forbidden_headers() {
+        let mut hdrs = HashMap::new();
+        hdrs.insert("Host".to_string(), "evil.com".to_string());
+        hdrs.insert("Transfer-Encoding".to_string(), "chunked".to_string());
+        hdrs.insert("Content-Length".to_string(), "999".to_string());
+        hdrs.insert("Connection".to_string(), "keep-alive".to_string());
+        hdrs.insert("Upgrade".to_string(), "websocket".to_string());
+        hdrs.insert("Range".to_string(), "bytes=0-1".to_string());
+        hdrs.insert("TE".to_string(), "trailers".to_string());
+        hdrs.insert("Trailer".to_string(), "X-Check".to_string());
+        hdrs.insert("Keep-Alive".to_string(), "timeout=5".to_string());
+        hdrs.insert("Referer".to_string(), "https://trusted.example/".to_string());
+        hdrs.insert("Cookie".to_string(), "sid=abc123".to_string());
+
+        let map = build_header_map(Some(&hdrs));
+        assert!(!map.contains_key("host"));
+        assert!(!map.contains_key("transfer-encoding"));
+        assert!(!map.contains_key("content-length"));
+        assert!(!map.contains_key("connection"));
+        assert!(!map.contains_key("upgrade"));
+        assert!(!map.contains_key("range"));
+        assert!(!map.contains_key("te"));
+        assert!(!map.contains_key("trailer"));
+        assert!(!map.contains_key("keep-alive"));
+        assert_eq!(map.get("referer").unwrap(), "https://trusted.example/");
+        assert_eq!(map.get("cookie").unwrap(), "sid=abc123");
+    }
+
+    #[tokio::test]
+    async fn test_range_200_ok_on_nonzero_offset_rejected_without_corruption() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let is_head = req.starts_with("HEAD ");
+                    let range_hdr = req
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                        .map(|l| l.to_string())
+                        .unwrap_or_default();
+
+                    if is_head {
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n";
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    } else if range_hdr.contains("bytes=0-") {
+                        // Chunk 0 receives 206
+                        let body = vec![0xAAu8; 524288];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-524287/1048576\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = socket.write_all(hdr.as_bytes()).await;
+                        let _ = socket.write_all(&body).await;
+                    } else {
+                        // Non-zero offset chunk erroneously gets 200 OK instead of 206!
+                        let body = vec![0xBBu8; 524288];
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = socket.write_all(hdr.as_bytes()).await;
+                        let _ = socket.write_all(&body).await;
+                    }
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let temp_dir = std::env::temp_dir().join(format!("hdm_200_corrupt_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let engine = DownloadEngine::new();
+        let req = AddDownloadRequest {
+            url: format!("http://{}/bad_range.bin", addr),
+            filename: Some("bad_range.bin".to_string()),
+            save_dir: Some(temp_dir.to_string_lossy().to_string()),
+            connections: Some(2),
+            category: Some("Other".to_string()),
+            expected_hash: None,
+            use_ytdlp: Some(false),
+            headers: None,
+        };
+
+        let added = engine.add_download(req).await.unwrap();
+        let id = added.id.clone();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut final_item = None;
+        while Instant::now() < deadline {
+            if let Some(it) = engine.get_downloads().await.into_iter().find(|d| d.id == id) {
+                if it.status == "error" || it.status == "completed" {
+                    final_item = Some(it);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+
+        let item = final_item.expect("Download did not settle");
+        assert_eq!(item.status, "error", "Expected error when non-zero chunk got 200 OK");
+        assert!(
+            item.error
+                .as_deref()
+                .unwrap_or("")
+                .contains("206 Partial Content"),
+            "Unexpected error message: {:?}",
+            item.error
+        );
+
+        let _ = engine.cancel_download(&id, true).await;
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_chunked_unknown_length_download_and_duplicate_collision() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let payload = b"Streamed-Chunked-No-Content-Length-Payload-1234567890";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv_payload = payload.to_vec();
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let data = srv_payload.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("HEAD ") {
+                        // No Content-Length, no Accept-Ranges
+                        let resp = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    } else {
+                        // Chunked transfer encoding (no Content-Length)
+                        let chunk_hdr = format!("{:x}\r\n", data.len());
+                        let resp_hdr = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                        let _ = socket.write_all(resp_hdr.as_bytes()).await;
+                        let _ = socket.write_all(chunk_hdr.as_bytes()).await;
+                        let _ = socket.write_all(&data).await;
+                        let _ = socket.write_all(b"\r\n0\r\n\r\n").await;
+                    }
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let temp_dir = std::env::temp_dir().join(format!("hdm_chunked_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let engine = DownloadEngine::new();
+        let req1 = AddDownloadRequest {
+            url: format!("http://{}/stream.bin", addr),
+            filename: Some("dup_test.bin".to_string()),
+            save_dir: Some(temp_dir.to_string_lossy().to_string()),
+            connections: Some(8),
+            category: Some("Other".to_string()),
+            expected_hash: None,
+            use_ytdlp: Some(false),
+            headers: None,
+        };
+        let req2 = req1.clone();
+
+        let item1 = engine.add_download(req1).await.unwrap();
+        let item2 = engine.add_download(req2).await.unwrap();
+
+        assert_eq!(item1.filename, "dup_test.bin");
+        assert_eq!(item2.filename, "dup_test (1).bin");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let list = engine.get_downloads().await;
+            let done1 = list.iter().find(|d| d.id == item1.id).is_some_and(|d| d.status == "completed");
+            let done2 = list.iter().find(|d| d.id == item2.id).is_some_and(|d| d.status == "completed");
+            if done1 && done2 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Chunked downloads timed out");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+
+        let saved1 = std::fs::read(&item1.save_path).unwrap();
+        let saved2 = std::fs::read(&item2.save_path).unwrap();
+        assert_eq!(saved1, payload);
+        assert_eq!(saved2, payload);
+
+        let _ = engine.cancel_download(&item1.id, true).await;
+        let _ = engine.cancel_download(&item2.id, true).await;
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_immediate_add_then_pause_race_condition() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = socket.read(&mut buf).await;
+                    // Slowly respond so pause happens right at worker startup
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n";
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let temp_dir = std::env::temp_dir().join(format!("hdm_race_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let engine = DownloadEngine::new();
+        let req = AddDownloadRequest {
+            url: format!("http://{}/race.bin", addr),
+            filename: Some("race.bin".to_string()),
+            save_dir: Some(temp_dir.to_string_lossy().to_string()),
+            connections: Some(4),
+            category: Some("Other".to_string()),
+            expected_hash: None,
+            use_ytdlp: Some(false),
+            headers: None,
+        };
+
+        // Call pause immediately without waiting after add_download
+        let added = engine.add_download(req).await.unwrap();
+        engine.pause_download(&added.id).await.unwrap();
+
+        // Wait longer than server response delay; status must remain paused (never overwritten)
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let current = engine
+            .get_downloads()
+            .await
+            .into_iter()
+            .find(|d| d.id == added.id)
+            .unwrap();
+        assert_eq!(current.status, "paused");
+
+        let _ = engine.cancel_download(&added.id, true).await;
         let _ = std::fs::remove_dir_all(&temp_dir);
         server_task.abort();
     }

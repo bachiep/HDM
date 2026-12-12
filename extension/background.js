@@ -577,8 +577,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.type === "content_media_detected") {
     const tabId = sender?.tab?.id;
-    if (typeof tabId === "number" && Array.isArray(msg.items)) {
-      for (const item of msg.items) {
+    if (typeof tabId === "number" && tabId >= 0 && Array.isArray(msg.items)) {
+      const boundedItems = msg.items.slice(0, 50);
+      for (const item of boundedItems) {
         if (item && isValidHttpUrl(item.url)) {
           recordTabMedia(tabId, {
             url: item.url,
@@ -618,17 +619,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "update_config") {
-    const patch = msg.config || {};
+    const patch = msg.config && typeof msg.config === "object" ? msg.config : {};
     const nextConfig = {
       ...config,
-      ...patch,
       wsPort: sanitizePort(patch.wsPort ?? config.wsPort),
       wsToken: String(patch.wsToken ?? config.wsToken).trim(),
       autoIntercept: Boolean(patch.autoIntercept ?? config.autoIntercept),
       interceptExtensions: String(
         patch.interceptExtensions ?? config.interceptExtensions
       ),
-      language: patch.language === "vi" ? "vi" : "en",
+      language: (patch.language ?? config.language) === "vi" ? "vi" : "en",
     };
 
     const needsReconnect =
