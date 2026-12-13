@@ -30,7 +30,43 @@ mod win {
         fn GlobalSize(hmem: *mut c_void) -> usize;
     }
 
+    #[link(name = "shell32")]
+    extern "system" {
+        fn DragQueryFileW(hdrop: *mut c_void, i_file: u32, lpsz_file: *mut u16, cch: u32) -> u32;
+    }
+
     const CF_UNICODETEXT: u32 = 13;
+    const CF_HDROP: u32 = 15;
+
+    /// Reads copied file/folder paths (CF_HDROP) from Windows Explorer Ctrl+C.
+    pub fn read_clipboard_drop_files() -> Vec<String> {
+        let mut paths = Vec::new();
+        unsafe {
+            if IsClipboardFormatAvailable(CF_HDROP) == 0 {
+                return paths;
+            }
+            if OpenClipboard(std::ptr::null_mut()) == 0 {
+                return paths;
+            }
+            let handle = GetClipboardData(CF_HDROP);
+            if !handle.is_null() {
+                let count = DragQueryFileW(handle, 0xFFFF_FFFF, std::ptr::null_mut(), 0);
+                for idx in 0..count.min(50_000) {
+                    let len = DragQueryFileW(handle, idx, std::ptr::null_mut(), 0);
+                    if len == 0 {
+                        continue;
+                    }
+                    let mut buf = vec![0u16; (len as usize) + 1];
+                    let written = DragQueryFileW(handle, idx, buf.as_mut_ptr(), buf.len() as u32);
+                    if written > 0 {
+                        paths.push(String::from_utf16_lossy(&buf[..written as usize]));
+                    }
+                }
+            }
+            CloseClipboard();
+        }
+        paths
+    }
 
     /// Reads UTF-16 text from the clipboard (capped to `max_chars`). Returns `None` when the
     /// clipboard is busy, empty, or holds non-text data.
@@ -66,6 +102,14 @@ mod win {
     pub fn read_clipboard_text(_max_chars: usize) -> Option<String> {
         None
     }
+    pub fn read_clipboard_drop_files() -> Vec<String> {
+        Vec::new()
+    }
+}
+
+/// Public helper: returns file/folder paths copied in Windows Explorer (`Ctrl+C`).
+pub fn read_clipboard_drop_files() -> Vec<String> {
+    win::read_clipboard_drop_files()
 }
 
 const DOWNLOADABLE_EXTENSIONS: &[&str] = &[

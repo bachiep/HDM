@@ -261,7 +261,19 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             show_main_window(app);
-            if let Some(dir) = shell_ext::parse_turbocopy_arg(args.iter()) {
+            if let Some(dest) = shell_ext::parse_turbocopy_paste_arg(args.iter()) {
+                let tc = Arc::clone(&app.state::<AppState>().turbocopy);
+                let h = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let sources = tokio::task::spawn_blocking(clipboard::read_clipboard_drop_files)
+                        .await
+                        .unwrap_or_default();
+                    if !sources.is_empty() {
+                        let _ = tc.start_paste_job(sources, dest).await;
+                    }
+                    let _ = h.emit("open-turbocopy-dir", String::new());
+                });
+            } else if let Some(dir) = shell_ext::parse_turbocopy_arg(args.iter()) {
                 let _ = app.emit("open-turbocopy-dir", dir);
             }
         }))
@@ -349,8 +361,28 @@ pub fn run() {
             }
             tray.build(app)?;
 
-            // Launched from the Explorer context menu: `hdm.exe --turbocopy "<dir>"`.
-            if let Some(dir) = shell_ext::parse_turbocopy_arg(std::env::args()) {
+            // Auto-register Windows Explorer right-click menu ("HDM TurboCopy: Dán vào đây")
+            tauri::async_runtime::spawn_blocking(|| {
+                if !shell_ext::is_explorer_context_menu_enabled() {
+                    let _ = shell_ext::set_explorer_context_menu(true);
+                }
+            });
+
+            // Launched from Explorer right-click: `--turbocopy-paste "<dest>"` or `--turbocopy "<dir>"`.
+            if let Some(dest) = shell_ext::parse_turbocopy_paste_arg(std::env::args()) {
+                let h = app.handle().clone();
+                let tc = Arc::clone(&app.state::<AppState>().turbocopy);
+                tauri::async_runtime::spawn(async move {
+                    let sources = tokio::task::spawn_blocking(clipboard::read_clipboard_drop_files)
+                        .await
+                        .unwrap_or_default();
+                    tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+                    let _ = h.emit("open-turbocopy-dir", String::new());
+                    if !sources.is_empty() {
+                        let _ = tc.start_paste_job(sources, dest).await;
+                    }
+                });
+            } else if let Some(dir) = shell_ext::parse_turbocopy_arg(std::env::args()) {
                 let h = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_millis(1800)).await;

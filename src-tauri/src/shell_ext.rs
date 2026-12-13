@@ -3,7 +3,8 @@
 //! Uses only per-user (HKCU) registry keys via `reg.exe` — no shell-extension DLL,
 //! no kernel/driver, no admin rights, fully reversible.
 
-const MENU_LABEL: &str = "Transfer with HDM TurboCopy";
+const MENU_LABEL_DIR: &str = "HDM TurboCopy...";
+const MENU_LABEL_PASTE: &str = "HDM TurboCopy: Dán vào đây";
 const KEY_DIR: &str = r"Software\Classes\Directory\shell\HDMTurboCopy";
 const KEY_BG: &str = r"Software\Classes\Directory\Background\shell\HDMTurboCopy";
 
@@ -13,9 +14,26 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
+    parse_flag_arg(args, "--turbocopy")
+}
+
+/// Extracts the destination directory following `--turbocopy-paste` from a CLI arg list.
+pub fn parse_turbocopy_paste_arg<I, S>(args: I) -> Option<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    parse_flag_arg(args, "--turbocopy-paste")
+}
+
+fn parse_flag_arg<I, S>(args: I, flag: &str) -> Option<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
-        if a.as_ref() == "--turbocopy" {
+        if a.as_ref() == flag {
             let dir = it.next()?;
             let d = dir.as_ref().trim().trim_matches('"').to_string();
             if d.is_empty() {
@@ -55,12 +73,12 @@ mod imp {
         }
     }
 
-    fn add_key(root: &str, placeholder: &str, exe: &str) -> Result<(), String> {
+    fn add_key(root: &str, label: &str, flag: &str, placeholder: &str, exe: &str) -> Result<(), String> {
         let hk = format!(r"HKCU\{}", root);
         let cmd_key = format!(r"{}\command", hk);
-        let command = format!("\"{}\" --turbocopy \"{}\"", exe, placeholder);
+        let command = format!("\"{}\" {} \"{}\"", exe, flag, placeholder);
         let icon = format!("\"{}\",0", exe);
-        reg_ok(&["add", &hk, "/ve", "/d", MENU_LABEL, "/f"])?;
+        reg_ok(&["add", &hk, "/ve", "/d", label, "/f"])?;
         reg_ok(&["add", &hk, "/v", "Icon", "/d", &icon, "/f"])?;
         reg_ok(&["add", &cmd_key, "/ve", "/d", &command, "/f"])
     }
@@ -71,8 +89,8 @@ mod imp {
                 .map_err(|e| format!("Cannot resolve current exe: {}", e))?
                 .to_string_lossy()
                 .to_string();
-            add_key(dir_key, "%1", &exe)?;
-            add_key(bg_key, "%V", &exe)?;
+            add_key(dir_key, MENU_LABEL_DIR, "--turbocopy", "%1", &exe)?;
+            add_key(bg_key, MENU_LABEL_PASTE, "--turbocopy-paste", "%V", &exe)?;
         } else {
             for key in [dir_key, bg_key] {
                 let hk = format!(r"HKCU\{}", key);

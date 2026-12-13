@@ -230,7 +230,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     }))
                   }
                 />
-                <span className="form-hint">{t("speedLimitHint")}</span>
               </div>
             </div>
 
@@ -286,7 +285,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="toggle-card">
                 <div className="toggle-info">
                   <span className="toggle-title">{t("autoCategorize")}</span>
-                  <span className="toggle-desc">{t("autoCategorizeHint")}</span>
                 </div>
                 <button
                   type="button"
@@ -304,7 +302,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="toggle-card">
                 <div className="toggle-info">
                   <span className="toggle-title">{t("clipboardWatch")}</span>
-                  <span className="toggle-desc">{t("clipboardWatchHint")}</span>
                 </div>
                 <button
                   type="button"
@@ -327,7 +324,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="toggle-card">
                 <div className="toggle-info">
                   <span className="toggle-title">{t("schedulerEnabled")}</span>
-                  <span className="toggle-desc">{t("schedulerEnabledHint")}</span>
                 </div>
                 <button
                   type="button"
@@ -393,17 +389,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="toggle-card">
                 <div className="toggle-info">
                   <span className="toggle-title">{t("minimizeToTray")}</span>
-                  <span className="toggle-desc">{t("minimizeToTrayHint")}</span>
                 </div>
                 <button
                   type="button"
                   role="switch"
-                  aria-checked={Boolean(draft.minimizeToTray ?? true)}
-                  className={`switch ${draft.minimizeToTray ?? true ? "on" : ""}`}
+                  aria-checked={Boolean(draft.minimizeToTray ?? false)}
+                  className={`switch ${draft.minimizeToTray ?? false ? "on" : ""}`}
                   onClick={() =>
                     setDraft((p) => ({
                       ...p,
-                      minimizeToTray: !(p.minimizeToTray ?? true),
+                      minimizeToTray: !(p.minimizeToTray ?? false),
                     }))
                   }
                 >
@@ -414,7 +409,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="toggle-card">
                 <div className="toggle-info">
                   <span className="toggle-title">{t("explorerMenuLabel")}</span>
-                  <span className="toggle-desc">{t("explorerMenuHint")}</span>
                 </div>
                 <button
                   type="button"

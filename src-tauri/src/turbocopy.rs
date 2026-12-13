@@ -1124,6 +1124,215 @@ impl TurboCopyManager {
 
         Ok(job)
     }
+
+    /// 1-click automatic paste from Windows Explorer (`Ctrl+C` -> Right-click `HDM TurboCopy: Dán vào đây`).
+    /// Supports both copied folders and arbitrary lists of individual files.
+    pub async fn start_paste_job(
+        self: &Arc<Self>,
+        sources: Vec<String>,
+        dest_dir: String,
+    ) -> Result<TurboCopyJob, String> {
+        let valid_sources: Vec<PathBuf> = sources
+            .into_iter()
+            .map(PathBuf::from)
+            .filter(|p| p.exists())
+            .collect();
+        if valid_sources.is_empty() {
+            return Err("Clipboard has no copied files or folders".to_string());
+        }
+
+        let dst_root = PathBuf::from(dest_dir.trim());
+        fs::create_dir_all(&dst_root)
+            .map_err(|e| format!("Cannot access destination folder: {}", e))?;
+
+        // Fast-path: single folder copied -> preserve folder name and run full adaptive pipeline
+        if valid_sources.len() == 1 && valid_sources[0].is_dir() {
+            let folder_name = valid_sources[0]
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "CopiedFolder".to_string());
+            let target = dst_root.join(folder_name);
+            return self
+                .start_job(TurboCopyRequest {
+                    source_dir: valid_sources[0].to_string_lossy().to_string(),
+                    dest_dir: target.to_string_lossy().to_string(),
+                    mode: "auto".to_string(),
+                    verify_hash: false,
+                })
+                .await;
+        }
+
+        // Mixed / multi-file selection (e.g. 262 MP3 files copied via Ctrl+C)
+        let id = Uuid::new_v4().to_string();
+        let src_label = format!("{} items (Clipboard)", valid_sources.len());
+        let job = TurboCopyJob {
+            id: id.clone(),
+            source_dir: src_label,
+            dest_dir: dest_dir.clone(),
+            mode: "auto".to_string(),
+            status: "scanning".to_string(),
+            total_files: 0,
+            copied_files: 0,
+            total_bytes: 0,
+            copied_bytes: 0,
+            speed_bytes_per_sec: 0,
+            files_per_sec: 0.0,
+            reader_threads: 4,
+            writer_threads: 2,
+            verify_hash: false,
+            verified_count: 0,
+            error: None,
+            created_at: Utc::now().to_rfc3339(),
+        };
+
+        {
+            let mut list = self.jobs.write().await;
+            list.insert(0, job.clone());
+        }
+        self.emit_jobs().await;
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.cancels
+            .lock()
+            .unwrap()
+            .insert(id.clone(), Arc::clone(&cancel_flag));
+
+        let manager = Arc::clone(self);
+        let job_id = id.clone();
+
+        tokio::spawn(async move {
+            let mut pairs: Vec<(PathBuf, PathBuf, u64)> = Vec::new();
+            for s in valid_sources {
+                if s.is_file() {
+                    if let (Ok(meta), Some(name)) = (fs::metadata(&s), s.file_name()) {
+                        pairs.push((s.clone(), dst_root.join(name), meta.len()));
+                    }
+                } else if s.is_dir() {
+                    let base_name = s
+                        .file_name()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from("folder"));
+                    if let Ok((dirs, files, _)) = scan_source_tree(&s) {
+                        let sub_dst = dst_root.join(&base_name);
+                        let _ = fs::create_dir_all(&sub_dst);
+                        for d in dirs {
+                            let _ = fs::create_dir_all(sub_dst.join(d));
+                        }
+                        for f in files {
+                            pairs.push((f.src_path, sub_dst.join(f.rel_path), f.size));
+                        }
+                    }
+                }
+            }
+
+            let total_files = pairs.len() as u64;
+            let total_bytes: u64 = pairs.iter().map(|p| p.2).sum();
+            {
+                let mut list = manager.jobs.write().await;
+                if let Some(j) = list.iter_mut().find(|x| x.id == job_id) {
+                    j.total_files = total_files;
+                    j.total_bytes = total_bytes;
+                    j.status = "copying".to_string();
+                }
+            }
+            manager.emit_jobs().await;
+
+            let started = Instant::now();
+            let copied_files = Arc::new(AtomicU64::new(0));
+            let copied_bytes = Arc::new(AtomicU64::new(0));
+            let mut copy_err: Option<String> = None;
+
+            let cf = Arc::clone(&copied_files);
+            let cb = Arc::clone(&copied_bytes);
+            let cancel_copy = Arc::clone(&cancel_flag);
+            let mgr_poll = Arc::clone(&manager);
+            let jid_poll = job_id.clone();
+
+            let poller = tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    let files_done = cf.load(Ordering::Relaxed);
+                    let bytes_done = cb.load(Ordering::Relaxed);
+                    let elapsed = started.elapsed().as_secs_f64().max(0.001);
+                    {
+                        let mut list = mgr_poll.jobs.write().await;
+                        if let Some(j) = list.iter_mut().find(|x| x.id == jid_poll) {
+                            j.copied_files = files_done;
+                            j.copied_bytes = bytes_done;
+                            j.speed_bytes_per_sec = (bytes_done as f64 / elapsed) as u64;
+                            j.files_per_sec = files_done as f64 / elapsed;
+                        }
+                    }
+                    mgr_poll.emit_jobs().await;
+                }
+            });
+
+            let cf_work = Arc::clone(&copied_files);
+            let cb_work = Arc::clone(&copied_bytes);
+            let work_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+                let mut buf = vec![0u8; 2 * 1024 * 1024];
+                for (src_file, dst_file, _sz) in pairs {
+                    if cancel_copy.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    if let Some(parent) = dst_file.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let mut reader = File::open(&src_file)
+                        .map_err(|e| format!("Open {:?}: {}", src_file, e))?;
+                    let mut writer = File::create(&dst_file)
+                        .map_err(|e| format!("Create {:?}: {}", dst_file, e))?;
+                    loop {
+                        if cancel_copy.load(Ordering::Relaxed) {
+                            return Ok(());
+                        }
+                        let n = reader
+                            .read(&mut buf)
+                            .map_err(|e| format!("Read {:?}: {}", src_file, e))?;
+                        if n == 0 {
+                            break;
+                        }
+                        writer
+                            .write_all(&buf[..n])
+                            .map_err(|e| format!("Write {:?}: {}", dst_file, e))?;
+                        cb_work.fetch_add(n as u64, Ordering::Relaxed);
+                    }
+                    cf_work.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(())
+            })
+            .await;
+
+            poller.abort();
+            manager.cancels.lock().unwrap().remove(&job_id);
+
+            match work_res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => copy_err = Some(e),
+                Err(e) => copy_err = Some(format!("Copy worker panicked: {}", e)),
+            }
+
+            {
+                let mut list = manager.jobs.write().await;
+                if let Some(j) = list.iter_mut().find(|x| x.id == job_id) {
+                    j.copied_files = copied_files.load(Ordering::Relaxed);
+                    j.copied_bytes = copied_bytes.load(Ordering::Relaxed);
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        j.status = "cancelled".to_string();
+                    } else if let Some(err) = copy_err {
+                        j.status = "error".to_string();
+                        j.error = Some(err);
+                    } else {
+                        j.status = "completed".to_string();
+                    }
+                }
+            }
+            manager.emit_jobs().await;
+        });
+
+        Ok(job)
+    }
+
 }
 
 /// Runs a real 1,000 small-file (4 KiB – 32 KiB) benchmark comparing

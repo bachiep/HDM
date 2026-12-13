@@ -201,7 +201,6 @@ export const TurboCopyPanel: React.FC<TurboCopyPanelProps> = ({
           </div>
           <div>
             <h1 className="turbo-hero-title">{t("turboTitle")}</h1>
-            <p className="turbo-hero-sub">{t("turboSubtitle")}</p>
           </div>
         </div>
         <button
@@ -276,7 +275,6 @@ export const TurboCopyPanel: React.FC<TurboCopyPanelProps> = ({
                       {opt.icon}
                       <span>{t(opt.titleKey)}</span>
                     </div>
-                    <span className="mode-card-desc">{t(opt.descKey)}</span>
                   </button>
                 );
               })}
@@ -287,7 +285,6 @@ export const TurboCopyPanel: React.FC<TurboCopyPanelProps> = ({
             <div className="toggle-card" style={{ flex: 1 }}>
               <div className="toggle-info">
                 <span className="toggle-title">{t("turboVerifyHash")}</span>
-                <span className="toggle-desc">{t("turboVerifyHashHint")}</span>
               </div>
               <button
                 type="button"
@@ -313,79 +310,66 @@ export const TurboCopyPanel: React.FC<TurboCopyPanelProps> = ({
           {formError && <div className="dl-error-banner">{formError}</div>}
         </form>
 
-        {/* Benchmark Card (Opaque / Tonal Content Layer) */}
-        <section className="turbo-card benchmark-card" aria-label={t("turboBenchTitle")}>
-          <div className="inspector-section-title">
-            <span>{t("turboBenchTitle")}</span>
-            {benchResult && (
-              <span
-                className={`mini-pill ${
-                  benchResult.verifiedOk ? "verified-ok" : "verified-fail"
-                }`}
-              >
-                {benchResult.verifiedOk ? (
-                  <>
-                    <CheckCircle2 size={11} />
-                    <span>{t("turboBenchVerifiedPass")}</span>
-                  </>
-                ) : (
-                  <>
-                    <ShieldAlert size={11} />
-                    <span>{t("turboBenchVerifiedFail")}</span>
-                  </>
-                )}
-              </span>
-            )}
-          </div>
-
-          <p className="form-hint" style={{ margin: 0 }}>
-            {t("turboBenchDesc")}
-          </p>
-
-          {benchError && <div className="dl-error-banner">{benchError}</div>}
-
-          {benchResult ? (
-            <div className="benchmark-compare tnum">
-              <div className="bench-box">
-                <span className="bench-label">{t("turboBenchSingle")}</span>
-                <strong className="bench-time">{benchResult.singleThreadMs} ms</strong>
-                <span className="bench-rate">
-                  {benchResult.singleThreadMbPerSec.toFixed(2)} MB/s
+        {/* Show Benchmark Result only after running */}
+        {(benchResult || benchError) && (
+          <section className="turbo-card benchmark-card" aria-label={t("turboBenchTitle")}>
+            <div className="inspector-section-title">
+              <span>{t("turboBenchTitle")}</span>
+              {benchResult && (
+                <span
+                  className={`mini-pill ${
+                    benchResult.verifiedOk ? "verified-ok" : "verified-fail"
+                  }`}
+                >
+                  {benchResult.verifiedOk ? (
+                    <>
+                      <CheckCircle2 size={11} />
+                      <span>{t("turboBenchVerifiedPass")}</span>
+                    </>
+                  ) : (
+                    <>
+                      <ShieldAlert size={11} />
+                      <span>{t("turboBenchVerifiedFail")}</span>
+                    </>
+                  )}
                 </span>
-              </div>
-
-              <div className="bench-box highlight">
-                <span className="bench-label">{t("turboBenchTurbo")}</span>
-                <strong className="bench-time">{benchResult.turboMs} ms</strong>
-                <span className="bench-rate">
-                  {benchResult.turboMbPerSec.toFixed(2)} MB/s
-                </span>
-              </div>
-
-              <div className="bench-box speedup">
-                <span className="bench-label">{t("turboBenchSpeedup")}</span>
-                <strong className="bench-ratio">
-                  {benchResult.speedupRatio.toFixed(2)}x
-                </strong>
-                <span className="bench-rate">
-                  {benchResult.fileCount.toLocaleString()} •{" "}
-                  {formatBytes(benchResult.totalBytes)}
-                </span>
-              </div>
+              )}
             </div>
-          ) : (
-            <button
-              type="button"
-              className="btn"
-              onClick={handleBenchmark}
-              disabled={benchRunning}
-              style={{ alignSelf: "flex-start" }}
-            >
-              <Gauge size={15} />
-              <span>{benchRunning ? t("turboBenchRunning") : t("turboBenchRun")}</span>
-            </button>
-          )}
-        </section>
+
+            {benchError && <div className="dl-error-banner">{benchError}</div>}
+
+            {benchResult && (
+              <div className="benchmark-compare tnum">
+                <div className="bench-box">
+                  <span className="bench-label">{t("turboBenchSingle")}</span>
+                  <strong className="bench-time">{benchResult.singleThreadMs} ms</strong>
+                  <span className="bench-rate">
+                    {benchResult.singleThreadMbPerSec.toFixed(2)} MB/s
+                  </span>
+                </div>
+
+                <div className="bench-box highlight">
+                  <span className="bench-label">{t("turboBenchTurbo")}</span>
+                  <strong className="bench-time">{benchResult.turboMs} ms</strong>
+                  <span className="bench-rate">
+                    {benchResult.turboMbPerSec.toFixed(2)} MB/s
+                  </span>
+                </div>
+
+                <div className="bench-box speedup">
+                  <span className="bench-label">{t("turboBenchSpeedup")}</span>
+                  <strong className="bench-ratio">
+                    {benchResult.speedupRatio.toFixed(2)}x
+                  </strong>
+                  <span className="bench-rate">
+                    {benchResult.fileCount.toLocaleString()} •{" "}
+                    {formatBytes(benchResult.totalBytes)}
+                  </span>
+                </div>
+              </div>
+            )}
+          </section>
+        )}
       </div>
 
       {/* Live TurboCopy Jobs List */}

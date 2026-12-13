@@ -884,6 +884,27 @@ chrome.runtime.onStartup.addListener(async () => {
   connectWebSocket();
 });
 
+// Clicking toolbar icon acts silently like IDM (no popup): toggle auto-intercept or reconnect
+if (chrome.action && chrome.action.onClicked) {
+  chrome.action.onClicked.addListener(() => {
+    if (connectionState !== "connected") {
+      authFailedNotified = false;
+      autoPairAttempted = false;
+      reconnectAttempts = 0;
+      connectWebSocket();
+      return;
+    }
+    config.autoIntercept = !config.autoIntercept;
+    chrome.storage.local.set(config).catch(() => {});
+    chrome.action
+      .setBadgeText({ text: config.autoIntercept ? "" : "OFF" })
+      .catch(() => {});
+    chrome.action
+      .setBadgeBackgroundColor({ color: "#64748b" })
+      .catch(() => {});
+  });
+}
+
 // Immediate initialization on service worker wake
 (async () => {
   await loadConfig();
