@@ -193,6 +193,140 @@ pub fn is_tool_available(name: &str) -> bool {
     cmd.status().map(|s| s.success()).unwrap_or(false)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedStream {
+    pub url: String,
+    pub title: String,
+    pub ext: String,
+    pub filesize: Option<u64>,
+    pub headers: HashMap<String, String>,
+}
+
+/// Parses `yt-dlp --dump-single-json` output and returns `Some(ResolvedStream)` only when
+/// it resolves to a direct non-manifest HTTP(S) media file URL (e.g., `googlevideo.com/videoplayback`).
+pub fn parse_dump_single_json(raw: &str) -> Result<Option<ResolvedStream>, String> {
+    let val: serde_json::Value = serde_json::from_str(raw.trim())
+        .map_err(|e| format!("Invalid yt-dlp JSON output: {}", e))?;
+
+    let Some(stream_url) = val.get("url").and_then(|v| v.as_str()).map(str::trim) else {
+        return Ok(None);
+    };
+    if stream_url.is_empty() {
+        return Ok(None);
+    }
+    let Ok(parsed) = validate_url(stream_url) else {
+        return Ok(None);
+    };
+
+    let path_lc = parsed.path().to_ascii_lowercase();
+    let proto_lc = val
+        .get("protocol")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if path_lc.ends_with(".m3u8")
+        || path_lc.ends_with(".mpd")
+        || proto_lc.contains("m3u8")
+        || proto_lc.contains("dash")
+        || proto_lc == "ism"
+    {
+        return Ok(None);
+    }
+
+    let title = val
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("video")
+        .to_string();
+
+    let ext = val
+        .get("ext")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 10 && s.chars().all(|c| c.is_ascii_alphanumeric()))
+        .unwrap_or("mp4")
+        .to_string();
+
+    let filesize = val
+        .get("filesize")
+        .and_then(|v| v.as_u64())
+        .or_else(|| val.get("filesize_approx").and_then(|v| v.as_u64()))
+        .filter(|&sz| sz > 0);
+
+    let mut headers = HashMap::new();
+    if let Some(obj) = val.get("http_headers").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            if let Some(vs) = v.as_str() {
+                let ck = sanitize_header_value(k);
+                let cv = sanitize_header_value(vs);
+                if !ck.trim().is_empty() {
+                    headers.insert(ck.trim().to_string(), cv.trim().to_string());
+                }
+            }
+        }
+    }
+
+    Ok(Some(ResolvedStream {
+        url: parsed.to_string(),
+        title,
+        ext,
+        filesize,
+        headers,
+    }))
+}
+
+/// Resolves a video site URL (e.g., YouTube) to a direct HTTP(S) media stream via `yt-dlp --dump-single-json`.
+pub async fn resolve_direct_stream(
+    url: &str,
+    headers: Option<&HashMap<String, String>>,
+) -> Result<Option<ResolvedStream>, String> {
+    let validated_url = validate_url(url)?;
+    validate_media_target(&validated_url)?;
+
+    let mut cmd = Command::new("yt-dlp");
+    cmd.arg("--dump-single-json")
+        .arg("--no-warnings")
+        .arg("--no-playlist")
+        .arg("-f")
+        .arg("b[ext=mp4]/b");
+
+    if let Some(hdrs) = headers {
+        for (k, v) in hdrs {
+            let clean_k = sanitize_header_value(k);
+            let clean_v = sanitize_header_value(v);
+            if !clean_k.trim().is_empty() {
+                cmd.arg("--add-header")
+                    .arg(format!("{}: {}", clean_k.trim(), clean_v.trim()));
+            }
+        }
+    }
+
+    cmd.arg("--").arg(validated_url.as_str());
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let output = tokio::time::timeout(Duration::from_secs(20), cmd.output())
+        .await
+        .map_err(|_| "yt-dlp stream resolution timed out".to_string())?
+        .map_err(|e| format!("Failed to spawn yt-dlp: {}", e))?;
+
+    if !output.status.success() {
+        return Ok(None);
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_dump_single_json(&stdout)
+}
+
 pub fn format_ytdlp_output_template(save_dir: &Path, desired_filename: Option<&str>) -> String {
     match desired_filename
         .map(str::trim)
@@ -237,6 +371,9 @@ where
     let mut cmd = Command::new("yt-dlp");
     cmd.arg("--newline")
         .arg("--no-colors")
+        .arg("--concurrent-fragments")
+        .arg("8")
+        .arg("--continue")
         .arg("--progress")
         .arg("--progress-template")
         .arg("download:HDM_PROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s")
@@ -458,5 +595,34 @@ mod tests {
 
         let default_tpl = format_ytdlp_output_template(dir, None);
         assert!(default_tpl.ends_with("%(title).180B.%(ext)s"));
+    }
+
+    #[test]
+    fn test_parse_dump_single_json_direct_and_manifest() {
+        let yt_json = r#"{
+            "title": "Sample: Video/Title?",
+            "ext": "mp4",
+            "filesize": 285524000,
+            "protocol": "https",
+            "url": "https://rr3---sn-abc.googlevideo.com/videoplayback?expire=999&id=1",
+            "http_headers": {
+                "User-Agent": "Mozilla/5.0",
+                "Accept": "*/*"
+            }
+        }"#;
+        let stream = parse_dump_single_json(yt_json).unwrap().unwrap();
+        assert_eq!(stream.title, "Sample: Video/Title?");
+        assert_eq!(stream.ext, "mp4");
+        assert_eq!(stream.filesize, Some(285_524_000));
+        assert!(stream.url.contains("googlevideo.com/videoplayback"));
+        assert_eq!(stream.headers.get("User-Agent").unwrap(), "Mozilla/5.0");
+
+        // Rejects HLS/DASH manifests so caller falls back to yt-dlp/segmented
+        let hls_json = r#"{"title":"Stream","ext":"mp4","protocol":"m3u8_native","url":"https://cdn.example.com/a/index.m3u8"}"#;
+        assert!(parse_dump_single_json(hls_json).unwrap().is_none());
+
+        // Rejects missing URL
+        let no_url = r#"{"title":"NoURL","ext":"mp4"}"#;
+        assert!(parse_dump_single_json(no_url).unwrap().is_none());
     }
 }

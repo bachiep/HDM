@@ -995,6 +995,7 @@ impl DownloadEngine {
             headers: req.headers,
             segmented: false,
             speed_limit_kbps: None,
+            direct_url: None,
         };
 
         {
@@ -1382,6 +1383,54 @@ impl DownloadEngine {
             }
         }
 
+        // Try resolving direct HTTP(S) media stream first so YouTube/video downloads use
+        // HDM's 8-connection HTTP Range engine (with live chunks, work-stealing, and pause/resume).
+        if media_parser::manifest_kind_from_url(&url).is_none() {
+            if let Ok(Some(stream)) = ytdlp::resolve_direct_stream(&url, headers.as_ref()).await {
+                let target_conns = self
+                    .settings
+                    .read()
+                    .await
+                    .default_connections
+                    .clamp(1, MAX_CONNECTIONS);
+                let mut merged_headers = headers.unwrap_or_default();
+                for (k, v) in stream.headers {
+                    merged_headers.insert(k, v);
+                }
+
+                let existing_paths: Vec<String> = self
+                    .downloads
+                    .read()
+                    .await
+                    .iter()
+                    .filter(|d| d.id != id)
+                    .map(|d| d.save_path.clone())
+                    .collect();
+                let desired_filename = sanitize_filename(&format!("{}.{}", stream.title, stream.ext));
+                let (final_name, final_path) =
+                    resolve_unique_save_path(&save_dir, &desired_filename, &existing_paths);
+
+                {
+                    let mut list = self.downloads.write().await;
+                    if let Some(item) = list.iter_mut().find(|d| d.id == id) {
+                        item.filename = final_name;
+                        item.save_path = final_path.to_string_lossy().to_string();
+                        item.connections = target_conns;
+                        item.is_media = false;
+                        item.direct_url = Some(stream.url.clone());
+                        item.headers = if merged_headers.is_empty() {
+                            None
+                        } else {
+                            Some(merged_headers)
+                        };
+                    }
+                }
+                self.persist_downloads().await;
+                self.emit_downloads().await;
+                return self.run_http_download(id, control_rx).await;
+            }
+        }
+
         // If user explicitly provided a filename other than placeholder `media_download.mp4`, pass it;
         // otherwise let yt-dlp name it cleanly from media title.
         let desired_name = save_path
@@ -1414,6 +1463,16 @@ impl DownloadEngine {
                         }
                         if let Some(eta) = upd.eta_seconds {
                             item.eta_seconds = Some(eta);
+                        }
+                        if item.downloaded_size > 0 || item.total_size.is_some() {
+                            let end = item.total_size.unwrap_or(item.downloaded_size).saturating_sub(1);
+                            item.chunks = vec![ChunkProgress {
+                                id: 0,
+                                start: 0,
+                                end,
+                                downloaded: item.downloaded_size,
+                                status: "active".to_string(),
+                            }];
                         }
                         if let Some(fp) = upd.final_filepath {
                             let p = Path::new(&fp);
@@ -1992,8 +2051,13 @@ impl DownloadEngine {
             && item_snapshot.total_size.is_some()
             && Path::new(&item_snapshot.save_path).exists();
 
+        let effective_url = item_snapshot
+            .direct_url
+            .clone()
+            .unwrap_or_else(|| item_snapshot.url.clone());
+
         // Native HLS/DASH path (previously segmented items resume here too).
-        if item_snapshot.segmented || media_parser::manifest_kind_from_url(&item_snapshot.url).is_some() {
+        if item_snapshot.segmented || media_parser::manifest_kind_from_url(&effective_url).is_some() {
             return self.run_segmented_download(id, control_rx).await;
         }
 
@@ -2007,7 +2071,7 @@ impl DownloadEngine {
         } else {
             // Fresh probe
             let probe = self
-                .probe_url(&item_snapshot.url, item_snapshot.headers.as_ref())
+                .probe_url(&effective_url, item_snapshot.headers.as_ref())
                 .await?;
 
             if probe.manifest.is_some() {
@@ -2110,7 +2174,7 @@ impl DownloadEngine {
         if resumable && total_size.is_some_and(|s| s > 0) && !chunks.is_empty() {
             self.run_multi_chunk_download(
                 id,
-                &item_snapshot.url,
+                &effective_url,
                 item_snapshot.headers.as_ref(),
                 &save_path,
                 chunks,
@@ -2120,7 +2184,7 @@ impl DownloadEngine {
         } else {
             self.run_single_stream_download(
                 id,
-                &item_snapshot.url,
+                &effective_url,
                 item_snapshot.headers.as_ref(),
                 &save_path,
                 control_rx,

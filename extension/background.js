@@ -179,6 +179,14 @@ function startHeartbeat() {
   }, 25000);
 }
 
+function scheduleNativePoll(delayMs = 10000) {
+  if (reconnectTimer) return;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connectWebSocket();
+  }, delayMs);
+}
+
 function scheduleReconnect() {
   if (reconnectTimer) return;
   const delayMs = Math.min(30000, 1000 * Math.pow(2, reconnectAttempts));
@@ -187,6 +195,30 @@ function scheduleReconnect() {
     reconnectTimer = null;
     connectWebSocket();
   }, delayMs);
+}
+
+function isDesktopBridgeRunning() {
+  return new Promise((resolve) => {
+    if (!chrome.runtime || typeof chrome.runtime.sendNativeMessage !== "function") {
+      resolve(false);
+      return;
+    }
+    try {
+      chrome.runtime.sendNativeMessage(
+        "com.bachiep.hdm",
+        { action: "ping" },
+        (resp) => {
+          if (chrome.runtime.lastError || !resp) {
+            resolve(false);
+            return;
+          }
+          resolve(Boolean(resp.ok && resp.running === true));
+        }
+      );
+    } catch {
+      resolve(false);
+    }
+  });
 }
 
 function flushPendingQueue() {
@@ -204,33 +236,47 @@ function flushPendingQueue() {
   }
 }
 
-function connectWebSocket() {
-  clearTimers();
+let isConnectingWs = false;
 
-  if (ws) {
-    try {
-      ws.onopen = null;
-      ws.onmessage = null;
-      ws.onerror = null;
-      ws.onclose = null;
-      ws.close();
-    } catch {
-      // ignore
-    }
-    ws = null;
-  }
-
-  const port = sanitizePort(config.wsPort);
-  const wsUrl = `ws://127.0.0.1:${port}`;
-  setConnectionState("connecting", "");
-
+async function connectWebSocket({ skipPing = false } = {}) {
+  if (isConnectingWs) return;
+  isConnectingWs = true;
   try {
-    ws = new WebSocket(wsUrl);
-  } catch (err) {
-    setConnectionState("disconnected", String(err?.message || err));
-    scheduleReconnect();
-    return;
-  }
+    clearTimers();
+
+    if (ws) {
+      try {
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onerror = null;
+        ws.onclose = null;
+        ws.close();
+      } catch {
+        // ignore
+      }
+      ws = null;
+    }
+
+    if (!skipPing) {
+      const running = await isDesktopBridgeRunning();
+      if (!running) {
+        setConnectionState("disconnected", "");
+        scheduleNativePoll(10000);
+        return;
+      }
+    }
+
+    const port = sanitizePort(config.wsPort);
+    const wsUrl = `ws://127.0.0.1:${port}`;
+    setConnectionState("connecting", "");
+
+    try {
+      ws = new WebSocket(wsUrl);
+    } catch (err) {
+      setConnectionState("disconnected", String(err?.message || err));
+      scheduleReconnect();
+      return;
+    }
 
   ws.onopen = () => {
     reconnectAttempts = 0;
@@ -369,6 +415,9 @@ function connectWebSocket() {
     setConnectionState("disconnected", "");
     scheduleReconnect();
   };
+  } finally {
+    isConnectingWs = false;
+  }
 }
 
 function getCachedHeadersForUrl(url, fallbackReferrer) {
@@ -402,7 +451,7 @@ function sendViaNativeHost(payload) {
         } else {
           // Reconnect WS shortly since HDM desktop is now running
           reconnectAttempts = 0;
-          setTimeout(() => connectWebSocket(), 500);
+          setTimeout(() => connectWebSocket({ skipPing: true }), 500);
           resolve({ ok: true, via: "native" });
         }
       });

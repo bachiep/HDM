@@ -1007,6 +1007,35 @@
   max-height: none;
 }
 
+.idm-conn-cell {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.idm-conn-mini-track {
+  width: 72px;
+  height: 7px;
+  border-radius: 2px;
+  background: var(--idm-progress-track);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.idm-conn-mini-fill {
+  height: 100%;
+  background: var(--idm-accent);
+  transition: width 180ms linear;
+}
+
+.idm-conn-mini-fill.done {
+  background: var(--idm-green);
+}
+
+.idm-conn-mini-fill.err {
+  background: var(--idm-red);
+}
+
 .idm-limiter-box,
 .idm-options-box {
   display: flex;

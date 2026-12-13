@@ -26,6 +26,7 @@ import {
   openDownloadFolder,
   pauseDownload,
   resumeDownload,
+  setCurrentWindowSize,
   setCurrentWindowTitle,
   setDownloadSpeedLimit,
 } from "../lib/tauri";
@@ -155,6 +156,29 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
       // Ignore error on cancel
     }
     await closeCurrentWindow();
+  };
+
+  const handleToggleDetails = () => {
+    setShowDetails((prev) => {
+      const next = !prev;
+      void setCurrentWindowSize(560, next ? 460 : 285);
+      return next;
+    });
+  };
+
+  const chunkStatusLabel = (status: string): string => {
+    switch (status) {
+      case "active":
+        return "Receiving data…";
+      case "done":
+        return "Done";
+      case "error":
+        return "Error";
+      case "pending":
+        return "Waiting…";
+      default:
+        return status;
+    }
   };
 
   const isDownloading = item?.status === "downloading";
@@ -296,28 +320,68 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
             </div>
 
             {/* Toggleable Per-Connection Table */}
-            {showDetails && item.chunks.length > 0 && (
+            {showDetails && (
               <div className="idm-prog-chunk-table-wrap idm-standalone-chunks">
                 <table className="idm-prog-chunk-table tnum">
                   <thead>
                     <tr>
-                      <th>#</th>
+                      <th style={{ width: 34 }}>#</th>
                       <th>{t("chunkColDownloaded")}</th>
-                      <th>{t("chunkColStatus")}</th>
+                      <th style={{ width: 135 }}>{t("chunkColStatus")}</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {item.chunks.map((c) => (
-                      <tr key={c.id}>
-                        <td>{c.id + 1}</td>
+                    {item.chunks.length > 0 ? (
+                      item.chunks.map((c) => {
+                        const segLen = Math.max(1, c.end - c.start + 1);
+                        const segPct = Math.min(100, Math.max(0, (c.downloaded / segLen) * 100));
+                        const fillCls =
+                          c.status === "done" || segPct >= 99.95
+                            ? "done"
+                            : c.status === "error"
+                              ? "err"
+                              : "";
+                        return (
+                          <tr key={c.id}>
+                            <td>{c.id + 1}</td>
+                            <td>
+                              <div className="idm-conn-cell">
+                                <div className="idm-conn-mini-track">
+                                  <div
+                                    className={`idm-conn-mini-fill ${fillCls}`}
+                                    style={{ width: `${segPct}%` }}
+                                  />
+                                </div>
+                                <span>
+                                  {item.segmented
+                                    ? `${c.downloaded} / ${segLen}`
+                                    : formatBytes(c.downloaded)}
+                                </span>
+                              </div>
+                            </td>
+                            <td>{chunkStatusLabel(c.status)}</td>
+                          </tr>
+                        );
+                      })
+                    ) : (
+                      <tr>
+                        <td>1</td>
                         <td>
-                          {item.segmented
-                            ? `${c.downloaded} / ${c.end - c.start + 1}`
-                            : formatBytes(c.downloaded)}
+                          <div className="idm-conn-cell">
+                            <div className="idm-conn-mini-track">
+                              <div
+                                className={`idm-conn-mini-fill ${
+                                  isError ? "err" : isCompleted ? "done" : ""
+                                }`}
+                                style={{ width: `${Math.min(100, Math.max(0, pct))}%` }}
+                              />
+                            </div>
+                            <span>{formatBytes(item.downloadedSize)}</span>
+                          </div>
                         </td>
-                        <td>{c.status}</td>
+                        <td>{statusText()}</td>
                       </tr>
-                    ))}
+                    )}
                   </tbody>
                 </table>
               </div>
@@ -432,7 +496,7 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
             <button
               type="button"
               className="idm-mini-btn"
-              onClick={() => setShowDetails((v) => !v)}
+              onClick={handleToggleDetails}
             >
               {showDetails ? (
                 <>

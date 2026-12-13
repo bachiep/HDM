@@ -157,9 +157,23 @@ fn write_native_message(val: &Value) -> io::Result<()> {
     stdout.flush()
 }
 
+pub fn is_bridge_running(ws_port: u16) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], ws_port));
+    TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()
+}
+
+/// Handles `{"action": "ping"}` without spawning `hdm.exe`.
+pub fn handle_ping_action(msg: &Value, ws_port: u16) -> Option<Value> {
+    if msg.get("action").and_then(|v| v.as_str()) == Some("ping") {
+        Some(json!({ "ok": true, "running": is_bridge_running(ws_port) }))
+    } else {
+        None
+    }
+}
+
 fn ensure_hdm_gui_running(ws_port: u16) -> Result<(), String> {
     let addr = SocketAddr::from(([127, 0, 0, 1], ws_port));
-    if TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
+    if is_bridge_running(ws_port) {
         return Ok(());
     }
 
@@ -230,6 +244,11 @@ pub fn run_native_host() {
         }
     };
 
+    if let Some(ping_reply) = handle_ping_action(&msg, settings.ws_port) {
+        let _ = write_native_message(&ping_reply);
+        return;
+    }
+
     if let Err(e) = ensure_hdm_gui_running(settings.ws_port) {
         let _ = write_native_message(&json!({ "ok": false, "error": e }));
         return;
@@ -283,5 +302,19 @@ mod tests {
             "G:\\Music"
         ]));
         assert!(!is_chromium_native_host_args(["hdm.exe"]));
+    }
+
+    #[test]
+    fn test_handle_ping_action_without_spawning() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let open_port = listener.local_addr().unwrap().port();
+        let reply_up = handle_ping_action(&json!({ "action": "ping" }), open_port).unwrap();
+        assert_eq!(reply_up, json!({ "ok": true, "running": true }));
+        drop(listener);
+
+        let reply_down = handle_ping_action(&json!({ "action": "ping" }), open_port).unwrap();
+        assert_eq!(reply_down, json!({ "ok": true, "running": false }));
+
+        assert!(handle_ping_action(&json!({ "type": "add_download" }), open_port).is_none());
     }
 }

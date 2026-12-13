@@ -98,7 +98,7 @@ pub async fn open_progress_window_for(app: &AppHandle, id: &str) -> Result<(), S
     let url = WebviewUrl::App(format!("index.html?window=progress&id={}", id).into());
     let w = WebviewWindowBuilder::new(app, &label, url)
         .title("Download Progress")
-        .inner_size(560.0, 420.0)
+        .inner_size(560.0, 460.0)
         .min_inner_size(480.0, 320.0)
         .resizable(true)
         .center()
@@ -547,13 +547,10 @@ pub fn run() {
                 });
             }
 
-            let background = std::env::args().any(|a| a == "--background");
+            let is_background = std::env::args().any(|a| a == "--background");
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_title("HDM — Hyper Download Manager");
-                if background {
-                    // Launched by the browser native host: stay in the tray, no main window.
-                    let _ = window.hide();
-                } else {
+                if !is_background {
                     let _ = window.unminimize();
                     let _ = window.show();
                     let _ = window.set_focus();

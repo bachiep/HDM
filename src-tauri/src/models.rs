@@ -45,6 +45,9 @@ pub struct DownloadItem {
     /// Per-download speed cap in KB/s (`None` = follow only the global limit).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed_limit_kbps: Option<u64>,
+    /// Resolved direct media stream URL (e.g. googlevideo.com) while `url` keeps the page URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import type {
   AddDownloadRequest,
@@ -541,6 +541,18 @@ export async function setCurrentWindowTitle(title: string): Promise<void> {
     await getCurrentWindow().setTitle(title);
   } else if (typeof document !== "undefined") {
     document.title = title;
+  }
+}
+
+export async function setCurrentWindowSize(
+  width: number,
+  height: number
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await getCurrentWindow().setSize(new LogicalSize(width, height));
+  } catch {
+    // Ignore if window resize is unsupported or permission denied
   }
 }
 
