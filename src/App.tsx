@@ -179,8 +179,8 @@ export const App: React.FC = () => {
           }
         });
         unlistenTurboDir = await listenOpenTurboCopyDir((dir) => {
-          if (active && dir) {
-            setTurboPrefillDir(dir);
+          if (active) {
+            if (dir) setTurboPrefillDir(dir);
             setActiveView("turbocopy");
           }
         });

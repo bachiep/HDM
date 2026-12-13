@@ -35,9 +35,14 @@ where
     while let Some(a) = it.next() {
         if a.as_ref() == flag {
             let dir = it.next()?;
-            let d = dir.as_ref().trim().trim_matches('"').to_string();
+            let mut d = dir.as_ref().trim().trim_matches('"').to_string();
             if d.is_empty() {
                 return None;
+            }
+            // Windows expands "%V" at a drive root to `"I:\"`, where `\"` escapes the quote
+            // leaving `"I:"` after trimming. Normalize bare drive letters (`I:`) back to `I:\`.
+            if d.len() == 2 && d.as_bytes()[0].is_ascii_alphabetic() && d.as_bytes()[1] == b':' {
+                d.push('\\');
             }
             return Some(d);
         }
