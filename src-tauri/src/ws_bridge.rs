@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{RwLock, Semaphore};
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
@@ -296,11 +296,21 @@ impl WsBridge {
                             };
 
                             let reply = match self.engine.add_download(req).await {
-                                Ok(item) => json!({
-                                    "type": "download_added",
-                                    "id": item.id,
-                                    "filename": item.filename
-                                }),
+                                Ok(item) => {
+                                    // Pop HDM window to front so the legendary download progress dialog shows immediately
+                                    if let Some(app) = self.app_handle.read().await.clone() {
+                                        if let Some(w) = app.get_webview_window("main") {
+                                            let _ = w.unminimize();
+                                            let _ = w.show();
+                                            let _ = w.set_focus();
+                                        }
+                                    }
+                                    json!({
+                                        "type": "download_added",
+                                        "id": item.id,
+                                        "filename": item.filename
+                                    })
+                                }
                                 Err(err) => json!({
                                     "type": "error",
                                     "message": err

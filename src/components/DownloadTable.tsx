@@ -32,6 +32,7 @@ interface DownloadTableProps {
   selectedId: string | null;
   verifyingId: string | null;
   onSelect: (id: string | null) => void;
+  onOpenProgress: (id: string) => void;
   onPause: (id: string) => void;
   onResume: (id: string) => void;
   onOpenFile: (id: string) => void;
@@ -83,6 +84,7 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
   selectedId,
   verifyingId,
   onSelect,
+  onOpenProgress,
   onPause,
   onResume,
   onOpenFile,
@@ -133,7 +135,7 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
         <table className="idm-table">
           <thead>
             <tr>
-              <th className="col-name">{t("filenameLabel")}</th>
+              <th className="col-name">File</th>
               <th className="col-size">{t("chunkColDownloaded")}</th>
               <th className="col-status">{t("chunkColStatus")}</th>
               <th className="col-eta">{t("etaLabel")}</th>
@@ -168,8 +170,11 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
                     onDoubleClick={() => {
                       if (item.status === "completed") {
                         onOpenFile(item.id);
+                      } else if (item.status === "downloading" || item.status === "queued" || item.status === "verifying") {
+                        onOpenProgress(item.id);
                       } else if (item.status === "paused" || item.status === "error") {
                         onResume(item.id);
+                        onOpenProgress(item.id);
                       }
                     }}
                     onContextMenu={(e) => {

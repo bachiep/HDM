@@ -119,18 +119,15 @@
       e.preventDefault();
       e.stopPropagation();
       const directUrl = getDirectVideoUrl(video);
-      const targetUrl = directUrl || window.location.href;
-      const isMedia = !directUrl || /\.(m3u8|mpd)(\?|#|$)/i.test(directUrl);
       const title = (document.title || "video").replace(/[\\/:*?"<>|]+/g, "_").slice(0, 80);
 
       if (chrome.runtime && chrome.runtime.id) {
         chrome.runtime.sendMessage(
           {
-            type: "send_download",
-            url: targetUrl,
-            filename: directUrl ? "" : `${title}.mp4`,
-            referrer: window.location.href,
-            isMedia,
+            type: "download_best_video",
+            directUrl: directUrl || "",
+            pageUrl: window.location.href,
+            filename: `${title}.mp4`,
           },
           (resp) => {
             if (chrome.runtime.lastError || (resp && resp.ok === false)) {

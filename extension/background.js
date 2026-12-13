@@ -844,6 +844,49 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return false;
   }
 
+  if (msg.type === "download_best_video") {
+    const tabId = sender?.tab?.id;
+    const sniffed = typeof tabId === "number" ? getTabMediaList(tabId) : [];
+
+    // Pick the best real video stream sniffed on this tab (prefer HLS/DASH or largest video/* over audio-only)
+    const videoCandidates = sniffed.filter((m) => m.type !== "AUDIO");
+    const best =
+      videoCandidates.find((m) => m.type === "HLS" || m.type === "DASH") ||
+      videoCandidates.sort((a, b) => (b.size || 0) - (a.size || 0))[0] ||
+      null;
+
+    let targetUrl = "";
+    let isMedia = false;
+    let filename = msg.filename || "";
+
+    if (best && isValidHttpUrl(best.url)) {
+      targetUrl = best.url;
+      isMedia = best.type === "HLS" || best.type === "DASH";
+      if (!filename && best.filename) filename = best.filename;
+    } else if (msg.directUrl && isValidHttpUrl(msg.directUrl)) {
+      targetUrl = msg.directUrl;
+      isMedia = /\.(m3u8|mpd)(\?|#|$)/i.test(targetUrl);
+    } else if (msg.pageUrl && isValidHttpUrl(msg.pageUrl)) {
+      targetUrl = msg.pageUrl;
+      isMedia = true;
+    }
+
+    if (!targetUrl) {
+      sendResponse({ ok: false, error: "No downloadable video stream detected yet" });
+      return false;
+    }
+
+    const headers = getCachedHeadersForUrl(targetUrl, msg.pageUrl || "");
+    const result = sendDownloadToHdm({
+      url: targetUrl,
+      filename,
+      headers,
+      isMedia,
+    });
+    sendResponse(result);
+    return false;
+  }
+
   if (msg.type === "send_download") {
     const headers = {
       ...getCachedHeadersForUrl(msg.url, msg.referrer || ""),

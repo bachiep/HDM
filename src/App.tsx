@@ -47,6 +47,7 @@ import {
 import { Sidebar } from "./components/Sidebar";
 import { Toolbar } from "./components/Toolbar";
 import { DownloadTable } from "./components/DownloadTable";
+import { DownloadProgressModal } from "./components/DownloadProgressModal";
 import { AddDownloadModal } from "./components/AddDownloadModal";
 import { BatchImportModal } from "./components/BatchImportModal";
 import { SettingsModal } from "./components/SettingsModal";
@@ -91,7 +92,10 @@ export const App: React.FC = () => {
   const [categoryFilter, setCategoryFilter] = useState<DownloadCategory | null>(null);
   const [searchQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [progressModalId, setProgressModalId] = useState<string | null>(null);
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
+  const seenDownloadIdsRef = useRef<Set<string>>(new Set());
+  const initialLoadedRef = useRef<boolean>(false);
 
   // Modals & Prompts
   const [addModalOpen, setAddModalOpen] = useState(false);
@@ -155,6 +159,10 @@ export const App: React.FC = () => {
             getTurboCopyJobs(),
           ]);
         if (!active) return;
+        for (const d of initialDownloads) {
+          seenDownloadIdsRef.current.add(d.id);
+        }
+        initialLoadedRef.current = true;
         setDownloads(initialDownloads);
         setSettings(initialSettings);
         setBridgeStatus(initialBridge);
@@ -165,7 +173,21 @@ export const App: React.FC = () => {
 
       try {
         unlistenDownloads = await listenDownloadsUpdated((items) => {
-          if (active) setDownloads(items);
+          if (active) {
+            if (initialLoadedRef.current) {
+              const newlyAdded = items.find(
+                (d) => !seenDownloadIdsRef.current.has(d.id)
+              );
+              if (newlyAdded) {
+                setProgressModalId(newlyAdded.id);
+              }
+            }
+            for (const d of items) {
+              seenDownloadIdsRef.current.add(d.id);
+            }
+            initialLoadedRef.current = true;
+            setDownloads(items);
+          }
         });
         unlistenBridge = await listenBridgeStatus((status) => {
           if (active) setBridgeStatus(status);
@@ -530,6 +552,7 @@ export const App: React.FC = () => {
             selectedId={selectedId}
             verifyingId={verifyingId}
             onSelect={setSelectedId}
+            onOpenProgress={setProgressModalId}
             onPause={(id) => void pauseDownload(id)}
             onResume={(id) => void resumeDownload(id)}
             onOpenFile={(id) => void openDownloadedFile(id)}
@@ -571,6 +594,18 @@ export const App: React.FC = () => {
           </span>
         </button>
       </footer>
+
+      {/* Legendary IDM Download Progress Dialog */}
+      <DownloadProgressModal
+        item={downloads.find((d) => d.id === progressModalId) ?? null}
+        onClose={() => setProgressModalId(null)}
+        onPause={(id) => void pauseDownload(id)}
+        onResume={(id) => void resumeDownload(id)}
+        onOpenFile={(id) => void openDownloadedFile(id)}
+        onOpenFolder={(id) => void openDownloadFolder(id)}
+        onCancel={(target) => setDeleteTarget(target)}
+        t={t}
+      />
 
       {/* Modals */}
       <AddDownloadModal
