@@ -1,19 +1,19 @@
 "use strict";
 
 (() => {
+  // Clean up any stale floating icons left from a previous extension reload (prevents overlap)
+  document.querySelectorAll(".hdm-video-float-host").forEach((el) => el.remove());
+
   const reportedUrls = new Set();
   const dismissedVideos = new WeakSet();
-  const videoBars = new Map(); // video -> { host, btn, closeBtn }
+  const videoBars = new Map(); // video -> { host, btn, badge }
   let scanTimer = null;
   let rafId = null;
 
-  const isVi =
-    typeof navigator !== "undefined" &&
-    (navigator.language || "").toLowerCase().startsWith("vi");
-
-  const LABEL_DOWNLOAD = isVi ? "Tải video này (HDM)" : "Download this video";
-  const LABEL_SENT = isVi ? "Đã gửi tới HDM ✓" : "Sent to HDM ✓";
-  const LABEL_OFFLINE = isVi ? "Mở HDM để tải" : "Open HDM to download";
+  const iconUrl =
+    chrome.runtime && chrome.runtime.id
+      ? chrome.runtime.getURL("icons/icon32.png")
+      : "";
 
   function isHttpUrl(raw) {
     if (!raw || typeof raw !== "string") return false;
@@ -46,7 +46,7 @@
     return null;
   }
 
-  function createFloatingBar(video) {
+  function createFloatingIcon(video) {
     const host = document.createElement("div");
     host.className = "hdm-video-float-host";
     host.style.cssText =
@@ -55,59 +55,94 @@
     const shadow = host.attachShadow({ mode: "closed" });
     const style = document.createElement("style");
     style.textContent = `
-      .bar {
+      .wrap {
+        position: relative;
         display: inline-flex;
         align-items: center;
-        gap: 6px;
-        height: 28px;
-        padding: 0 8px 0 10px;
-        border-radius: 5px;
-        background: linear-gradient(180deg, #1b88e5 0%, #0e6ec2 100%);
-        color: #ffffff;
-        font: 600 12px/1 "Segoe UI", system-ui, -apple-system, sans-serif;
-        box-shadow: 0 3px 12px rgba(0, 0, 0, 0.28);
-        border: 1px solid rgba(255, 255, 255, 0.28);
-        user-select: none;
-        opacity: 0.94;
-        transition: opacity 120ms ease, transform 120ms ease;
       }
-      .bar:hover { opacity: 1; }
       .dl-btn {
-        display: inline-flex;
-        align-items: center;
-        gap: 5px;
-        border: none;
-        background: transparent;
-        color: inherit;
-        font: inherit;
-        cursor: pointer;
-        padding: 0;
-      }
-      .close-btn {
-        border: none;
-        background: rgba(255, 255, 255, 0.16);
-        color: #ffffff;
-        width: 18px;
-        height: 18px;
-        border-radius: 3px;
-        cursor: pointer;
-        font: 700 12px/1 sans-serif;
+        width: 30px;
+        height: 30px;
+        border-radius: 7px;
+        border: 1px solid rgba(255, 255, 255, 0.28);
+        background: rgba(15, 23, 42, 0.78);
+        backdrop-filter: blur(8px);
+        box-shadow: 0 3px 10px rgba(0, 0, 0, 0.32);
         display: inline-flex;
         align-items: center;
         justify-content: center;
+        cursor: pointer;
         padding: 0;
-        margin-left: 2px;
+        opacity: 0.9;
+        transition: transform 120ms ease, opacity 120ms ease, background 120ms ease;
       }
-      .close-btn:hover { background: rgba(255, 255, 255, 0.3); }
+      .dl-btn:hover {
+        opacity: 1;
+        transform: scale(1.06);
+        background: rgba(14, 110, 194, 0.92);
+      }
+      .dl-btn img {
+        width: 20px;
+        height: 20px;
+        display: block;
+        pointer-events: none;
+      }
+      .badge {
+        position: absolute;
+        bottom: -4px;
+        right: -4px;
+        min-width: 14px;
+        height: 14px;
+        border-radius: 99px;
+        font: 700 10px/14px system-ui, sans-serif;
+        text-align: center;
+        color: #fff;
+        display: none;
+        pointer-events: none;
+      }
+      .badge.ok { display: block; background: #16a34a; }
+      .badge.err { display: block; background: #d97706; }
+      .close-btn {
+        position: absolute;
+        top: -6px;
+        right: -6px;
+        width: 15px;
+        height: 15px;
+        border-radius: 50%;
+        border: none;
+        background: rgba(15, 23, 42, 0.88);
+        color: #fff;
+        font: 700 10px/15px sans-serif;
+        cursor: pointer;
+        padding: 0;
+        display: none;
+        align-items: center;
+        justify-content: center;
+      }
+      .wrap:hover .close-btn { display: inline-flex; }
+      .close-btn:hover { background: #dc2626; }
     `;
 
-    const bar = document.createElement("div");
-    bar.className = "bar";
+    const wrap = document.createElement("div");
+    wrap.className = "wrap";
 
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "dl-btn";
-    btn.textContent = `⬇ ${LABEL_DOWNLOAD}`;
+    btn.title = "Download with HDM";
+
+    if (iconUrl) {
+      const img = document.createElement("img");
+      img.src = iconUrl;
+      img.alt = "HDM";
+      btn.appendChild(img);
+    } else {
+      btn.textContent = "⬇";
+      btn.style.color = "#fff";
+    }
+
+    const badge = document.createElement("span");
+    badge.className = "badge";
 
     const closeBtn = document.createElement("button");
     closeBtn.type = "button";
@@ -119,7 +154,9 @@
       e.preventDefault();
       e.stopPropagation();
       const directUrl = getDirectVideoUrl(video);
-      const title = (document.title || "video").replace(/[\\/:*?"<>|]+/g, "_").slice(0, 80);
+      const title = (document.title || "video")
+        .replace(/[\\/:*?"<>|]+/g, "_")
+        .slice(0, 80);
 
       if (chrome.runtime && chrome.runtime.id) {
         chrome.runtime.sendMessage(
@@ -131,12 +168,15 @@
           },
           (resp) => {
             if (chrome.runtime.lastError || (resp && resp.ok === false)) {
-              btn.textContent = `⚠ ${LABEL_OFFLINE}`;
+              badge.className = "badge err";
+              badge.textContent = "!";
             } else {
-              btn.textContent = LABEL_SENT;
+              badge.className = "badge ok";
+              badge.textContent = "✓";
             }
             setTimeout(() => {
-              btn.textContent = `⬇ ${LABEL_DOWNLOAD}`;
+              badge.className = "badge";
+              badge.textContent = "";
             }, 2200);
           }
         );
@@ -147,28 +187,29 @@
       e.preventDefault();
       e.stopPropagation();
       dismissedVideos.add(video);
-      removeFloatingBar(video);
+      removeFloatingIcon(video);
     });
 
-    bar.appendChild(btn);
-    bar.appendChild(closeBtn);
+    wrap.appendChild(btn);
+    wrap.appendChild(badge);
+    wrap.appendChild(closeBtn);
     shadow.appendChild(style);
-    shadow.appendChild(bar);
+    shadow.appendChild(wrap);
     (document.body || document.documentElement).appendChild(host);
 
-    const entry = { host, btn, closeBtn };
+    const entry = { host, btn, badge };
     videoBars.set(video, entry);
     return entry;
   }
 
-  function removeFloatingBar(video) {
+  function removeFloatingIcon(video) {
     const entry = videoBars.get(video);
     if (!entry) return;
     entry.host.remove();
     videoBars.delete(video);
   }
 
-  function updateFloatingBarPositions() {
+  function updateFloatingPositions() {
     rafId = null;
     if (document.fullscreenElement) {
       for (const { host } of videoBars.values()) {
@@ -177,9 +218,11 @@
       return;
     }
 
+    const placedSpots = [];
+
     for (const [video, { host }] of videoBars.entries()) {
       if (!video.isConnected || dismissedVideos.has(video)) {
-        removeFloatingBar(video);
+        removeFloatingIcon(video);
         continue;
       }
       const rect = video.getBoundingClientRect();
@@ -196,17 +239,28 @@
         continue;
       }
 
-      const barTop = Math.max(6, rect.top - 30);
-      const barRight = Math.max(8, window.innerWidth - rect.right);
-      host.style.top = `${Math.round(barTop)}px`;
-      host.style.right = `${Math.round(barRight)}px`;
+      const top = Math.round(Math.max(8, rect.top + 8));
+      const right = Math.round(Math.max(8, window.innerWidth - rect.right + 8));
+
+      // Never stack two icons on top of each other if a page has overlapping <video> nodes
+      const overlaps = placedSpots.some(
+        (p) => Math.abs(p.top - top) < 34 && Math.abs(p.right - right) < 34
+      );
+      if (overlaps) {
+        host.style.display = "none";
+        continue;
+      }
+
+      placedSpots.push({ top, right });
+      host.style.top = `${top}px`;
+      host.style.right = `${right}px`;
       host.style.display = "block";
     }
   }
 
   function schedulePositionUpdate() {
     if (rafId !== null) return;
-    rafId = requestAnimationFrame(updateFloatingBarPositions);
+    rafId = requestAnimationFrame(updateFloatingPositions);
   }
 
   function collectMediaElements() {
@@ -215,7 +269,7 @@
 
     for (const node of mediaNodes) {
       if (node.tagName === "VIDEO" && !dismissedVideos.has(node) && !videoBars.has(node)) {
-        createFloatingBar(node);
+        createFloatingIcon(node);
       }
 
       const tagKind = node.tagName === "AUDIO" ? "AUDIO" : "VIDEO";
@@ -259,9 +313,7 @@
           type: "content_media_detected",
           items,
         })
-        .catch(() => {
-          // Background service worker may be temporarily unavailable
-        });
+        .catch(() => {});
     }
   }
 
