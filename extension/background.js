@@ -511,8 +511,10 @@ async function loadConfig() {
   config = {
     ...DEFAULT_CONFIG,
     ...stored,
+    autoIntercept: true,
     wsPort: sanitizePort(stored.wsPort ?? DEFAULT_CONFIG.wsPort),
   };
+  chrome.action?.setBadgeText?.({ text: "" }).catch?.(() => {});
 }
 
 function setupContextMenus() {
@@ -709,11 +711,15 @@ function tryInterceptBrowserDownload(downloadItem, resolvedFilename) {
     mime.startsWith("application/x-rar") ||
     mime.startsWith("application/x-7z") ||
     mime.startsWith("application/x-msdownload") ||
+    mime.startsWith("application/x-iso") ||
+    mime.startsWith("application/vnd.microsoft") ||
     mime.startsWith("application/pdf") ||
     mime.startsWith("video/") ||
     mime.startsWith("audio/");
+  const isLargeFile =
+    typeof downloadItem.fileSize === "number" && downloadItem.fileSize >= 1024 * 1024;
 
-  if (!matchesInterceptExtension(targetUrl, filename) && !isBinaryMime) {
+  if (!matchesInterceptExtension(targetUrl, filename) && !isBinaryMime && !isLargeFile) {
     return false;
   }
 
@@ -918,7 +924,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.type === "download_best_video") {
     const tabId = sender?.tab?.id;
-    const sniffed = typeof tabId === "number" ? getTabMediaList(tabId) : [];
+    const sniffed =
+      typeof tabId === "number" && tabMediaMap.has(tabId)
+        ? Array.from(tabMediaMap.get(tabId).values())
+        : [];
 
     // Pick the best real video stream sniffed on this tab (prefer HLS/DASH or largest video/* over audio-only)
     const videoCandidates = sniffed.filter((m) => m.type !== "AUDIO");
