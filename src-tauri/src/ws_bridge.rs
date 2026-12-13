@@ -489,4 +489,61 @@ mod tests {
 
         server_task.abort();
     }
+
+    #[tokio::test]
+    async fn test_ws_bridge_pair_allows_extension_and_rejects_localhost() {
+        let engine = DownloadEngine::new();
+        let bridge = WsBridge::new(Arc::clone(&engine));
+        let expected_token = engine.get_settings().await.ws_token;
+
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let b_srv = Arc::clone(&bridge);
+        let server_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let b = Arc::clone(&b_srv);
+                tokio::spawn(async move {
+                    b.handle_connection(stream).await;
+                });
+            }
+        });
+
+        // 1. Localhost web page trying {"type":"pair"} MUST be rejected (cannot steal token)
+        let mut local_req = format!("ws://{}", addr).into_client_request().unwrap();
+        local_req
+            .headers_mut()
+            .insert("Origin", "http://localhost:3000".parse().unwrap());
+        let (mut ws_local, _) = connect_async(local_req).await.unwrap();
+        ws_local
+            .send(Message::Text(json!({ "type": "pair" }).to_string()))
+            .await
+            .unwrap();
+        let local_reply = ws_local.next().await.unwrap().unwrap().into_text().unwrap();
+        assert!(local_reply.contains("auth_error"), "unexpected: {}", local_reply);
+
+        // 2. Browser extension origin trying {"type":"pair"} MUST receive pair_ok + token
+        let mut ext_req = format!("ws://{}", addr).into_client_request().unwrap();
+        ext_req.headers_mut().insert(
+            "Origin",
+            "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                .parse()
+                .unwrap(),
+        );
+        let (mut ws_ext, _) = connect_async(ext_req).await.unwrap();
+        ws_ext
+            .send(Message::Text(json!({ "type": "pair" }).to_string()))
+            .await
+            .unwrap();
+        let ext_reply: serde_json::Value =
+            serde_json::from_str(&ws_ext.next().await.unwrap().unwrap().into_text().unwrap())
+                .unwrap();
+        assert_eq!(ext_reply["type"], "pair_ok");
+        assert_eq!(ext_reply["token"], expected_token);
+
+        let _ = ws_ext.close(None).await;
+        server_task.abort();
+    }
 }

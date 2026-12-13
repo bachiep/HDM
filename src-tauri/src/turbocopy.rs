@@ -1125,6 +1125,39 @@ impl TurboCopyManager {
         Ok(job)
     }
 
+    /// Prevents self-overwrite data loss when pasting a file into its own parent folder
+    /// (e.g. `Ctrl+C` -> `Dán vào đây` in the same folder), auto-renaming to `<stem> - Copy.<ext>`.
+    fn resolve_paste_file_dest(src: &Path, dst_root: &Path, name: &std::ffi::OsStr) -> PathBuf {
+        let mut candidate = dst_root.join(name);
+        let same = match (fs::canonicalize(src), fs::canonicalize(&candidate)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        };
+        if !same {
+            return candidate;
+        }
+        let stem = Path::new(name)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "file".to_string());
+        let ext = Path::new(name)
+            .extension()
+            .map(|e| format!(".{}", e.to_string_lossy()))
+            .unwrap_or_default();
+        for n in 1u32..10_000 {
+            let renamed = if n == 1 {
+                format!("{} - Copy{}", stem, ext)
+            } else {
+                format!("{} - Copy ({}){}", stem, n, ext)
+            };
+            candidate = dst_root.join(renamed);
+            if !candidate.exists() {
+                return candidate;
+            }
+        }
+        dst_root.join(format!("{} - {}{}", stem, Uuid::new_v4(), ext))
+    }
+
     /// 1-click automatic paste from Windows Explorer (`Ctrl+C` -> Right-click `HDM TurboCopy: Dán vào đây`).
     /// Supports both copied folders and arbitrary lists of individual files.
     pub async fn start_paste_job(
@@ -1144,14 +1177,41 @@ impl TurboCopyManager {
         let dst_root = PathBuf::from(dest_dir.trim());
         fs::create_dir_all(&dst_root)
             .map_err(|e| format!("Cannot access destination folder: {}", e))?;
+        let dst_canon = fs::canonicalize(&dst_root).unwrap_or_else(|_| dst_root.clone());
 
-        // Fast-path: single folder copied -> preserve folder name and run full adaptive pipeline
+        // Guard against pasting a folder into itself or a subdirectory of itself
+        for s in &valid_sources {
+            if s.is_dir() {
+                if let Ok(src_canon) = fs::canonicalize(s) {
+                    if dst_canon.starts_with(&src_canon) && dst_canon != src_canon {
+                        return Err(format!(
+                            "Cannot paste folder '{}' inside itself",
+                            s.display()
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Fast-path: single folder copied -> preserve folder name (or `- Copy` if same parent)
         if valid_sources.len() == 1 && valid_sources[0].is_dir() {
             let folder_name = valid_sources[0]
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| "CopiedFolder".to_string());
-            let target = dst_root.join(folder_name);
+            let mut target = dst_root.join(&folder_name);
+            let same_dir = match (fs::canonicalize(&valid_sources[0]), fs::canonicalize(&target)) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => false,
+            };
+            if same_dir {
+                target = dst_root.join(format!("{} - Copy", folder_name));
+                let mut n = 2u32;
+                while target.exists() && n < 10_000 {
+                    target = dst_root.join(format!("{} - Copy ({})", folder_name, n));
+                    n += 1;
+                }
+            }
             return self
                 .start_job(TurboCopyRequest {
                     source_dir: valid_sources[0].to_string_lossy().to_string(),
@@ -1201,29 +1261,48 @@ impl TurboCopyManager {
         let job_id = id.clone();
 
         tokio::spawn(async move {
-            let mut pairs: Vec<(PathBuf, PathBuf, u64)> = Vec::new();
-            for s in valid_sources {
-                if s.is_file() {
-                    if let (Ok(meta), Some(name)) = (fs::metadata(&s), s.file_name()) {
-                        pairs.push((s.clone(), dst_root.join(name), meta.len()));
+            let dst_scan = dst_root.clone();
+            let pairs = tokio::task::spawn_blocking(move || {
+                let mut pairs: Vec<(PathBuf, PathBuf, u64)> = Vec::new();
+                for s in valid_sources {
+                    if fs::symlink_metadata(&s)
+                        .map(|m| m.file_type().is_symlink())
+                        .unwrap_or(false)
+                    {
+                        continue;
                     }
-                } else if s.is_dir() {
-                    let base_name = s
-                        .file_name()
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| PathBuf::from("folder"));
-                    if let Ok((dirs, files, _)) = scan_source_tree(&s) {
-                        let sub_dst = dst_root.join(&base_name);
-                        let _ = fs::create_dir_all(&sub_dst);
-                        for d in dirs {
-                            let _ = fs::create_dir_all(sub_dst.join(d));
+                    if s.is_file() {
+                        if let (Ok(meta), Some(name)) = (fs::metadata(&s), s.file_name()) {
+                            let dest_file = Self::resolve_paste_file_dest(&s, &dst_scan, name);
+                            pairs.push((s.clone(), dest_file, meta.len()));
                         }
-                        for f in files {
-                            pairs.push((f.src_path, sub_dst.join(f.rel_path), f.size));
+                    } else if s.is_dir() {
+                        let base_name = s
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "folder".to_string());
+                        if let Ok((dirs, files, _)) = scan_source_tree(&s) {
+                            let mut sub_dst = dst_scan.join(&base_name);
+                            if matches!(
+                                (fs::canonicalize(&s), fs::canonicalize(&sub_dst)),
+                                (Ok(a), Ok(b)) if a == b
+                            ) {
+                                sub_dst = dst_scan.join(format!("{} - Copy", base_name));
+                            }
+                            let _ = fs::create_dir_all(&sub_dst);
+                            for d in dirs {
+                                let _ = fs::create_dir_all(sub_dst.join(d));
+                            }
+                            for f in files {
+                                pairs.push((f.src_path, sub_dst.join(f.rel_path), f.size));
+                            }
                         }
                     }
                 }
-            }
+                pairs
+            })
+            .await
+            .unwrap_or_default();
 
             let total_files = pairs.len() as u64;
             let total_bytes: u64 = pairs.iter().map(|p| p.2).sum();
@@ -1618,6 +1697,42 @@ mod tests {
         assert!(copied_file.exists());
         assert_eq!(fs::read(&copied_file).unwrap(), payload);
         assert!(dst.join("Thư mục rỗng").join("NestedEmpty").is_dir());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn test_paste_same_folder_auto_renames_without_truncation() {
+        let base = std::env::temp_dir().join(format!("hdm_paste_same_{}", Uuid::new_v4()));
+        fs::create_dir_all(&base).unwrap();
+        let orig = base.join("song.mp3");
+        let payload = b"ID3-TEST-AUDIO-PAYLOAD-DO-NOT-TRUNCATE";
+        fs::write(&orig, payload).unwrap();
+
+        let mgr = TurboCopyManager::new();
+        let job = mgr
+            .start_paste_job(
+                vec![orig.to_string_lossy().to_string()],
+                base.to_string_lossy().to_string(),
+            )
+            .await
+            .expect("paste job must succeed");
+
+        for _ in 0..40 {
+            let jobs = mgr.get_jobs().await;
+            if let Some(j) = jobs.iter().find(|x| x.id == job.id) {
+                if j.status == "completed" {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // Original file MUST NOT be truncated to 0 bytes!
+        assert_eq!(fs::read(&orig).unwrap(), payload);
+        let copy_path = base.join("song - Copy.mp3");
+        assert!(copy_path.exists(), "expected auto-renamed copy {:?}", copy_path);
+        assert_eq!(fs::read(&copy_path).unwrap(), payload);
 
         let _ = fs::remove_dir_all(&base);
     }

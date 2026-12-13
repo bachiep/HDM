@@ -643,3 +643,23 @@
 .idm-bridge-indicator.connected .dot {
   background: var(--idm-green);
 }
+
+/* ── Minimal-Text Clean Modals & TurboCopy ─────────────────────────────── */
+.modal .form-hint,
+.modal .toggle-desc,
+.modal-panel .form-hint,
+.modal-panel .toggle-desc,
+.turbo-panel .form-hint,
+.turbo-panel .toggle-desc {
+  display: none;
+}
+
+.modal .toggle-card,
+.modal-panel .toggle-card,
+.turbo-panel .toggle-card {
+  padding: 8px 12px;
+}
+
+.turbo-panel .mode-card {
+  padding: 8px 10px;
+}
