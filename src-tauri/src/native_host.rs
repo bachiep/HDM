@@ -165,7 +165,8 @@ fn ensure_hdm_gui_running(ws_port: u16) -> Result<(), String> {
 
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut cmd = Command::new(exe);
-    cmd.stdin(Stdio::null())
+    cmd.arg("--background")
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     cmd.spawn()

@@ -5,6 +5,7 @@ pub mod hasher;
 pub mod media_parser;
 pub mod models;
 pub mod native_host;
+pub mod prompts;
 pub mod shell_ext;
 pub mod storage;
 pub mod turbocopy;
@@ -14,13 +15,16 @@ pub mod ytdlp;
 use engine::DownloadEngine;
 use models::{
     AddDownloadRequest, AppSettings, BridgeStatus, DownloadItem, GrabbedResource, GrabberRequest,
-    HashResult, ProbeUrlResult, RefreshUrlRequest, ToolCapabilities,
+    HashResult, IncomingBrowserDownload, ProbeUrlResult, RefreshUrlRequest, ToolCapabilities,
 };
+use prompts::{is_safe_token, PromptStore};
 use std::path::Path;
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri::{
+    AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+};
 use tauri_plugin_opener::OpenerExt;
 use turbocopy::{BenchmarkResult, TurboCopyJob, TurboCopyManager, TurboCopyRequest};
 use ws_bridge::WsBridge;
@@ -29,6 +33,131 @@ pub struct AppState {
     pub engine: Arc<DownloadEngine>,
     pub bridge: Arc<WsBridge>,
     pub turbocopy: Arc<TurboCopyManager>,
+    /// Browser captures waiting for the user to confirm in a standalone "Download File Info" window.
+    pub pending_prompts: Arc<PromptStore>,
+}
+
+/// Opens a standalone, compact "Download File Info" OS window for a browser capture.
+/// Never shows or focuses the main window. Returns the prompt id.
+pub async fn spawn_confirm_window(
+    app: &AppHandle,
+    payload: IncomingBrowserDownload,
+) -> Result<String, String> {
+    let state = app.state::<AppState>();
+    let prompt_id = state.pending_prompts.insert(payload).await;
+    let label = format!("confirm-{}", prompt_id);
+    let url = WebviewUrl::App(
+        format!("index.html?window=confirm&promptId={}", prompt_id).into(),
+    );
+
+    let built = WebviewWindowBuilder::new(app, &label, url)
+        .title("Download File Info")
+        .inner_size(540.0, 330.0)
+        .resizable(false)
+        .maximizable(false)
+        .center()
+        .focused(true)
+        .always_on_top(true)
+        .build();
+
+    match built {
+        Ok(w) => {
+            let _ = w.set_focus();
+            // Pop over the browser once, then behave like a normal window.
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+                let _ = w.set_always_on_top(false);
+            });
+            Ok(prompt_id)
+        }
+        Err(e) => {
+            state.pending_prompts.remove(&prompt_id).await;
+            Err(format!("Failed to open confirmation window: {}", e))
+        }
+    }
+}
+
+/// Opens (or focuses) the standalone "Download Progress" window for a download.
+pub async fn open_progress_window_for(app: &AppHandle, id: &str) -> Result<(), String> {
+    if !is_safe_token(id) {
+        return Err("Invalid download id".to_string());
+    }
+    let state = app.state::<AppState>();
+    if !state.engine.get_downloads().await.iter().any(|d| d.id == id) {
+        return Err(format!("Download '{}' not found", id));
+    }
+
+    let label = format!("progress-{}", id);
+    if let Some(w) = app.get_webview_window(&label) {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+        return Ok(());
+    }
+
+    let url = WebviewUrl::App(format!("index.html?window=progress&id={}", id).into());
+    let w = WebviewWindowBuilder::new(app, &label, url)
+        .title("Download Progress")
+        .inner_size(560.0, 420.0)
+        .min_inner_size(480.0, 320.0)
+        .resizable(true)
+        .center()
+        .focused(true)
+        .build()
+        .map_err(|e| format!("Failed to open progress window: {}", e))?;
+    let _ = w.set_focus();
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_pending_prompt(
+    state: State<'_, AppState>,
+    prompt_id: String,
+) -> Result<IncomingBrowserDownload, String> {
+    state
+        .pending_prompts
+        .get(&prompt_id)
+        .await
+        .ok_or_else(|| format!("Prompt '{}' not found", prompt_id))
+}
+
+#[tauri::command]
+async fn remove_pending_prompt(
+    state: State<'_, AppState>,
+    prompt_id: String,
+) -> Result<(), String> {
+    state.pending_prompts.remove(&prompt_id).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn open_confirm_window(
+    app: AppHandle,
+    payload: IncomingBrowserDownload,
+) -> Result<String, String> {
+    let parsed = engine::validate_url(&payload.url)?;
+    let payload = IncomingBrowserDownload {
+        url: parsed.to_string(),
+        ..payload
+    };
+    spawn_confirm_window(&app, payload).await
+}
+
+#[tauri::command]
+async fn open_progress_window(app: AppHandle, id: String) -> Result<(), String> {
+    open_progress_window_for(&app, &id).await
+}
+
+#[tauri::command]
+async fn set_download_speed_limit(
+    state: State<'_, AppState>,
+    id: String,
+    speed_limit_kbps: u64,
+) -> Result<(), String> {
+    state
+        .engine
+        .set_download_speed_limit(&id, speed_limit_kbps)
+        .await
 }
 
 #[tauri::command]
@@ -266,11 +395,15 @@ pub fn run() {
         engine: Arc::clone(&engine),
         bridge: Arc::clone(&bridge),
         turbocopy: Arc::clone(&turbocopy),
+        pending_prompts: Arc::new(PromptStore::new()),
     };
 
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            show_main_window(app);
+            // `--background` launches (browser captures) must never raise the main window.
+            if !args.iter().any(|a| a == "--background") {
+                show_main_window(app);
+            }
             if let Some(dest) = shell_ext::parse_turbocopy_paste_arg(args.iter()) {
                 let tc = Arc::clone(&app.state::<AppState>().turbocopy);
                 let h = app.clone();
@@ -291,8 +424,8 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .manage(state)
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
                 if window.label() == "main" {
                     let minimize = window
                         .app_handle()
@@ -308,6 +441,20 @@ pub fn run() {
                     }
                 }
             }
+            WindowEvent::Destroyed => {
+                // Closing a confirm window with the X button must not leak its prompt.
+                if let Some(prompt_id) = window.label().strip_prefix("confirm-") {
+                    let prompt_id = prompt_id.to_string();
+                    let app = window.app_handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        app.state::<AppState>()
+                            .pending_prompts
+                            .remove(&prompt_id)
+                            .await;
+                    });
+                }
+            }
+            _ => {}
         })
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -400,11 +547,17 @@ pub fn run() {
                 });
             }
 
+            let background = std::env::args().any(|a| a == "--background");
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_title("HDM — Hyper Download Manager");
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
+                if background {
+                    // Launched by the browser native host: stay in the tray, no main window.
+                    let _ = window.hide();
+                } else {
+                    let _ = window.unminimize();
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
             }
             Ok(())
         })
@@ -430,7 +583,12 @@ pub fn run() {
             set_explorer_context_menu,
             pause_all_downloads,
             resume_all_downloads,
-            probe_url
+            probe_url,
+            get_pending_prompt,
+            remove_pending_prompt,
+            open_confirm_window,
+            open_progress_window,
+            set_download_speed_limit
         ])
         .run(tauri::generate_context!())
         .expect("error while running HDM application");

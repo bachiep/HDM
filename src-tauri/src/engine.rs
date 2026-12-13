@@ -14,7 +14,7 @@ use reqwest::header::{
 };
 use reqwest::Client;
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
@@ -174,26 +174,20 @@ fn run_completion_action(action: &str) {
 #[cfg(not(target_os = "windows"))]
 fn run_completion_action(_action: &str) {}
 
-struct SpeedSample {
-    last_bytes: u64,
-    last_instant: Instant,
-    smoothed_bps: f64,
-}
-
 struct RateLimiterState {
     tokens: f64,
     last_refill: Instant,
 }
 
-pub struct RateLimiter {
-    settings: Arc<RwLock<AppSettings>>,
+/// Classic token bucket. The refill rate is supplied per call so the same bucket type serves
+/// the live-reloadable global limit and per-download overrides.
+pub struct TokenBucket {
     state: Mutex<RateLimiterState>,
 }
 
-impl RateLimiter {
-    pub fn new(settings: Arc<RwLock<AppSettings>>) -> Self {
+impl TokenBucket {
+    pub fn new() -> Self {
         Self {
-            settings,
             state: Mutex::new(RateLimiterState {
                 tokens: 0.0,
                 last_refill: Instant::now(),
@@ -201,13 +195,10 @@ impl RateLimiter {
         }
     }
 
-    pub async fn acquire(&self, bytes: usize) {
-        let limit_kbps = self.settings.read().await.speed_limit_kbps;
-        if limit_kbps == 0 || bytes == 0 {
+    pub async fn take(&self, bytes: usize, rate_bps: f64) {
+        if rate_bps <= 0.0 || bytes == 0 {
             return;
         }
-
-        let rate_bps = (limit_kbps as f64) * 1024.0;
         let max_burst = rate_bps.max(65_536.0);
 
         let sleep_dur = {
@@ -229,6 +220,60 @@ impl RateLimiter {
         if let Some(dur) = sleep_dur {
             tokio::time::sleep(dur).await;
         }
+    }
+}
+
+pub struct RateLimiter {
+    settings: Arc<RwLock<AppSettings>>,
+    bucket: TokenBucket,
+}
+
+impl RateLimiter {
+    pub fn new(settings: Arc<RwLock<AppSettings>>) -> Self {
+        Self {
+            settings,
+            bucket: TokenBucket::new(),
+        }
+    }
+
+    pub async fn acquire(&self, bytes: usize) {
+        let limit_kbps = self.settings.read().await.speed_limit_kbps;
+        if limit_kbps == 0 || bytes == 0 {
+            return;
+        }
+        self.bucket.take(bytes, (limit_kbps as f64) * 1024.0).await;
+    }
+}
+
+/// Sliding window used for instantaneous transfer speed (not a cumulative average).
+pub const SPEED_WINDOW: Duration = Duration::from_millis(1500);
+
+/// Records `(now, bytes)` and returns bytes/sec over the last `window` of samples.
+pub fn sliding_window_speed(
+    samples: &mut VecDeque<(Instant, u64)>,
+    now: Instant,
+    bytes: u64,
+    window: Duration,
+) -> u64 {
+    samples.push_back((now, bytes));
+    while samples.len() > 2 && now.duration_since(samples[0].0) > window {
+        samples.pop_front();
+    }
+    let (t0, b0) = samples[0];
+    let (t1, b1) = *samples.back().unwrap_or(&(now, bytes));
+    let dt = t1.duration_since(t0).as_secs_f64();
+    if dt < 0.05 {
+        return 0;
+    }
+    (b1.saturating_sub(b0) as f64 / dt).round() as u64
+}
+
+/// Smaller non-zero of two optional KB/s limits (0 / None mean "unlimited").
+pub fn effective_limit_kbps(global: u64, per_item: Option<u64>) -> u64 {
+    match (global, per_item.unwrap_or(0)) {
+        (0, i) => i,
+        (g, 0) => g,
+        (g, i) => g.min(i),
     }
 }
 
@@ -622,8 +667,11 @@ pub struct DownloadEngine {
     client: Client,
     rate_limiter: Arc<RateLimiter>,
     app_handle: Arc<RwLock<Option<AppHandle>>>,
-    speed_tracker: Arc<Mutex<HashMap<String, SpeedSample>>>,
+    speed_tracker: Arc<Mutex<HashMap<String, VecDeque<(Instant, u64)>>>>,
     scheduler_paused: Arc<Mutex<HashSet<String>>>,
+    /// Per-download KB/s overrides (0 / absent = follow the global limit only).
+    item_limits: Arc<std::sync::RwLock<HashMap<String, u64>>>,
+    item_buckets: Arc<Mutex<HashMap<String, Arc<TokenBucket>>>>,
 }
 
 impl DownloadEngine {
@@ -640,6 +688,15 @@ impl DownloadEngine {
             .build()
             .expect("Failed to initialize reqwest HTTP client");
 
+        let item_limits: HashMap<String, u64> = downloads
+            .try_read()
+            .map(|l| {
+                l.iter()
+                    .filter_map(|d| d.speed_limit_kbps.filter(|k| *k > 0).map(|k| (d.id.clone(), k)))
+                    .collect()
+            })
+            .unwrap_or_default();
+
         Arc::new(Self {
             downloads,
             settings,
@@ -649,7 +706,62 @@ impl DownloadEngine {
             app_handle: Arc::new(RwLock::new(None)),
             speed_tracker: Arc::new(Mutex::new(HashMap::new())),
             scheduler_paused: Arc::new(Mutex::new(HashSet::new())),
+            item_limits: Arc::new(std::sync::RwLock::new(item_limits)),
+            item_buckets: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    /// Global limit first, then the per-download override (both are enforced).
+    async fn throttle(&self, id: &str, bytes: usize) {
+        self.rate_limiter.acquire(bytes).await;
+        let limit = self
+            .item_limits
+            .read()
+            .ok()
+            .and_then(|m| m.get(id).copied())
+            .filter(|k| *k > 0);
+        if let Some(kbps) = limit {
+            let bucket = {
+                let mut m = self.item_buckets.lock().await;
+                Arc::clone(
+                    m.entry(id.to_string())
+                        .or_insert_with(|| Arc::new(TokenBucket::new())),
+                )
+            };
+            bucket.take(bytes, (kbps as f64) * 1024.0).await;
+        }
+    }
+
+    /// Sets (or with `0` clears) a per-download speed cap in KB/s. HTTP/HLS/DASH downloads pick
+    /// it up immediately; a running yt-dlp process applies it on its next (re)start.
+    pub async fn set_download_speed_limit(
+        self: &Arc<Self>,
+        id: &str,
+        speed_limit_kbps: u64,
+    ) -> Result<(), String> {
+        {
+            let mut list = self.downloads.write().await;
+            let item = list
+                .iter_mut()
+                .find(|d| d.id == id)
+                .ok_or_else(|| format!("Download '{}' not found", id))?;
+            item.speed_limit_kbps = if speed_limit_kbps > 0 {
+                Some(speed_limit_kbps)
+            } else {
+                None
+            };
+        }
+        if let Ok(mut m) = self.item_limits.write() {
+            if speed_limit_kbps > 0 {
+                m.insert(id.to_string(), speed_limit_kbps);
+            } else {
+                m.remove(id);
+            }
+        }
+        self.item_buckets.lock().await.remove(id);
+        self.persist_downloads().await;
+        self.emit_downloads().await;
+        Ok(())
     }
 
     pub async fn attach_app_handle(self: &Arc<Self>, handle: AppHandle) {
@@ -693,32 +805,16 @@ impl DownloadEngine {
                 any_active = true;
                 // Only compute speed from downloaded_size delta for HTTP downloads (yt-dlp sets its own if available)
                 if !item.is_media {
-                    let entry = tracker.entry(item.id.clone()).or_insert_with(|| SpeedSample {
-                        last_bytes: item.downloaded_size,
-                        last_instant: now,
-                        smoothed_bps: 0.0,
-                    });
-
-                    let dt = now.duration_since(entry.last_instant).as_secs_f64();
-                    if dt >= 0.1 {
-                        let delta = item.downloaded_size.saturating_sub(entry.last_bytes) as f64;
-                        let inst_bps = delta / dt;
-                        entry.smoothed_bps = if entry.smoothed_bps == 0.0 {
-                            inst_bps
-                        } else {
-                            entry.smoothed_bps * 0.65 + inst_bps * 0.35
-                        };
-                        entry.last_bytes = item.downloaded_size;
-                        entry.last_instant = now;
-                        item.speed_bytes_per_sec = entry.smoothed_bps.round() as u64;
-
-                        item.eta_seconds = match (item.total_size, item.speed_bytes_per_sec) {
-                            (Some(total), bps) if bps > 0 && total >= item.downloaded_size => {
-                                Some((total - item.downloaded_size) / bps)
-                            }
-                            _ => None,
-                        };
-                    }
+                    let samples = tracker.entry(item.id.clone()).or_default();
+                    let bps =
+                        sliding_window_speed(samples, now, item.downloaded_size, SPEED_WINDOW);
+                    item.speed_bytes_per_sec = bps;
+                    item.eta_seconds = match (item.total_size, bps) {
+                        (Some(total), b) if b > 0 && total >= item.downloaded_size => {
+                            Some((total - item.downloaded_size) / b)
+                        }
+                        _ => None,
+                    };
                 }
             } else if item.status == "verifying" {
                 any_active = true;
@@ -736,7 +832,9 @@ impl DownloadEngine {
         let handle = self.app_handle.read().await.clone();
         if let Some(app) = handle {
             let snapshot = self.downloads.read().await.clone();
-            let _ = app.emit("downloads-updated", snapshot);
+            let _ = app.emit("downloads-updated", snapshot.clone());
+            // Same payload under the name used by the standalone progress windows.
+            let _ = app.emit("download-progress", snapshot);
         }
     }
 
@@ -797,6 +895,10 @@ impl DownloadEngine {
         let settings = self.settings.read().await.clone();
 
         let is_media = req.use_ytdlp.unwrap_or_else(|| is_media_url(parsed_url.as_str()));
+        if is_media {
+            // Fail fast instead of creating a download that yt-dlp would "finish" with 0 bytes.
+            ytdlp::validate_media_target(&parsed_url)?;
+        }
         let connections = req
             .connections
             .unwrap_or(settings.default_connections)
@@ -892,6 +994,7 @@ impl DownloadEngine {
             created_at: Utc::now().to_rfc3339(),
             headers: req.headers,
             segmented: false,
+            speed_limit_kbps: None,
         };
 
         {
@@ -1140,18 +1243,47 @@ impl DownloadEngine {
 
             match outcome {
                 Ok(ControlSignal::Run) => {
+                    // Never trust "finished": the file must really exist and be non-empty.
+                    let target_path = engine
+                        .downloads
+                        .read()
+                        .await
+                        .iter()
+                        .find(|d| d.id == id)
+                        .map(|d| d.save_path.clone());
+                    let guard_err: Option<String> = match target_path {
+                        Some(p) => match tokio::fs::metadata(&p).await {
+                            Ok(m) if m.is_file() && m.len() > 0 => None,
+                            Ok(m) if m.is_file() => {
+                                Some("Download finished but the file is empty (0 bytes)".to_string())
+                            }
+                            Ok(_) => Some("Download target is not a regular file".to_string()),
+                            Err(_) => {
+                                Some("Download finished but the file is missing on disk".to_string())
+                            }
+                        },
+                        None => None,
+                    };
+
                     // Finished downloading! Run auto-hash if expected_hash is present.
                     let auto_hash = {
                         let mut list = engine.downloads.write().await;
                         if let Some(item) = list.iter_mut().find(|d| d.id == id) {
                             item.speed_bytes_per_sec = 0;
-                            item.eta_seconds = Some(0);
-                            if item.expected_hash.is_some() {
-                                item.status = "verifying".to_string();
-                                Some((item.save_path.clone(), item.expected_hash.clone()))
-                            } else {
-                                item.status = "completed".to_string();
+                            if let Some(msg) = &guard_err {
+                                item.status = "error".to_string();
+                                item.error = Some(msg.clone());
+                                item.eta_seconds = None;
                                 None
+                            } else {
+                                item.eta_seconds = Some(0);
+                                if item.expected_hash.is_some() {
+                                    item.status = "verifying".to_string();
+                                    Some((item.save_path.clone(), item.expected_hash.clone()))
+                                } else {
+                                    item.status = "completed".to_string();
+                                    None
+                                }
                             }
                         } else {
                             None
@@ -1226,12 +1358,12 @@ impl DownloadEngine {
                 .iter()
                 .find(|d| d.id == id)
                 .ok_or_else(|| "Download not found".to_string())?;
-            let limit = self.settings.read().await.speed_limit_kbps;
+            let global = self.settings.read().await.speed_limit_kbps;
             (
                 item.url.clone(),
                 PathBuf::from(&item.save_path),
                 item.headers.clone(),
-                limit,
+                effective_limit_kbps(global, item.speed_limit_kbps),
             )
         };
 
@@ -1297,7 +1429,19 @@ impl DownloadEngine {
         .await?;
 
         match outcome {
-            YtdlpOutcome::Completed => Ok(ControlSignal::Run),
+            YtdlpOutcome::Completed(verified) => {
+                // Record the real, verified output (name/path/size) before reporting success.
+                let mut list = self.downloads.write().await;
+                if let Some(item) = list.iter_mut().find(|d| d.id == id) {
+                    if let Some(name) = verified.path.file_name().and_then(|n| n.to_str()) {
+                        item.filename = name.to_string();
+                    }
+                    item.save_path = verified.path.to_string_lossy().to_string();
+                    item.downloaded_size = verified.size;
+                    item.total_size = Some(verified.size);
+                }
+                Ok(ControlSignal::Run)
+            }
             YtdlpOutcome::Paused => Ok(ControlSignal::Pause),
             YtdlpOutcome::Cancelled => Ok(ControlSignal::Cancel),
         }
@@ -1674,7 +1818,7 @@ impl DownloadEngine {
                 next = stream.next() => {
                     match next {
                         Some(Ok((i, bytes))) => {
-                            self.rate_limiter.acquire(bytes.len()).await;
+                            self.throttle(id, bytes.len()).await;
                             file.write_all(&bytes)
                                 .await
                                 .map_err(|e| format!("Segment write error: {}", e))?;
@@ -2272,7 +2416,7 @@ impl DownloadEngine {
                                 let remaining = cur_expected.saturating_sub(chunk.downloaded) as usize;
                                 let to_write = bytes.len().min(remaining);
                                 if to_write > 0 {
-                                    self.rate_limiter.acquire(to_write).await;
+                                    self.throttle(download_id, to_write).await;
                                     file.write_all(&bytes[..to_write])
                                         .await
                                         .map_err(|e| format!("Chunk {} write error: {}", chunk_id, e))?;
@@ -2382,7 +2526,7 @@ impl DownloadEngine {
                 next_bytes = stream.next() => {
                     match next_bytes {
                         Some(Ok(bytes)) => {
-                            self.rate_limiter.acquire(bytes.len()).await;
+                            self.throttle(download_id, bytes.len()).await;
                             file.write_all(&bytes)
                                 .await
                                 .map_err(|e| format!("File write error: {}", e))?;
@@ -3735,5 +3879,46 @@ mod tests {
         let _ = engine.cancel_download(&item.id, true).await;
         let _ = std::fs::remove_dir_all(&temp_dir);
         server_task.abort();
+    }
+
+    #[test]
+    fn test_sliding_window_speed_and_effective_limit() {
+        let mut samples = VecDeque::new();
+        let t0 = Instant::now();
+        // First sample (<50ms window) returns 0
+        assert_eq!(
+            sliding_window_speed(&mut samples, t0, 0, SPEED_WINDOW),
+            0
+        );
+        // 500 KB in 0.5s => ~1,000,000 B/s
+        let bps1 = sliding_window_speed(
+            &mut samples,
+            t0 + Duration::from_millis(500),
+            500_000,
+            SPEED_WINDOW,
+        );
+        assert!((999_000..=1_001_000).contains(&bps1), "bps1 = {}", bps1);
+
+        // Stalls between t=2.0s and t=4.0s: old samples >1.5s ago are evicted so speed drops to 0
+        let _ = sliding_window_speed(
+            &mut samples,
+            t0 + Duration::from_millis(2000),
+            1_500_000,
+            SPEED_WINDOW,
+        );
+        let stalled = sliding_window_speed(
+            &mut samples,
+            t0 + Duration::from_millis(4000),
+            1_500_000,
+            SPEED_WINDOW,
+        );
+        assert_eq!(stalled, 0, "stalled speed must drop to 0, got {}", stalled);
+
+        assert_eq!(effective_limit_kbps(0, None), 0);
+        assert_eq!(effective_limit_kbps(0, Some(500)), 500);
+        assert_eq!(effective_limit_kbps(1000, None), 1000);
+        assert_eq!(effective_limit_kbps(1000, Some(0)), 1000);
+        assert_eq!(effective_limit_kbps(1000, Some(250)), 250);
+        assert_eq!(effective_limit_kbps(250, Some(1000)), 250);
     }
 }

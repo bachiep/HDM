@@ -922,7 +922,33 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return false;
   }
 
+  if (msg.type === "has_tab_media") {
+    const tabId = sender?.tab?.id;
+    const count =
+      typeof tabId === "number" && tabMediaMap.has(tabId)
+        ? tabMediaMap.get(tabId).size
+        : 0;
+    sendResponse({ hasMedia: count > 0, count });
+    return false;
+  }
+
   if (msg.type === "download_best_video") {
+    const isBareVideoSiteHomepage = (raw) => {
+      try {
+        const u = new URL(raw);
+        const h = u.hostname.toLowerCase();
+        const isVideoSite =
+          /(^|\.)(youtube\.com|youtu\.be|facebook\.com|fb\.watch|tiktok\.com|vimeo\.com|bilibili\.com|twitch\.tv|instagram\.com|x\.com|twitter\.com)$/i.test(
+            h
+          );
+        if (!isVideoSite) return false;
+        const p = u.pathname || "/";
+        return (p === "/" || p === "") && !u.searchParams.get("v");
+      } catch {
+        return true;
+      }
+    };
+
     const tabId = sender?.tab?.id;
     const sniffed =
       typeof tabId === "number" && tabMediaMap.has(tabId)
@@ -940,14 +966,28 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     let isMedia = false;
     let filename = msg.filename || "";
 
-    if (best && isValidHttpUrl(best.url)) {
+    if (
+      msg.resolvedUrl &&
+      isValidHttpUrl(msg.resolvedUrl) &&
+      !isBareVideoSiteHomepage(msg.resolvedUrl)
+    ) {
+      targetUrl = msg.resolvedUrl;
+      isMedia =
+        typeof msg.isMedia === "boolean"
+          ? msg.isMedia
+          : /\.(m3u8|mpd)(\?|#|$)/i.test(targetUrl);
+    } else if (best && isValidHttpUrl(best.url)) {
       targetUrl = best.url;
       isMedia = best.type === "HLS" || best.type === "DASH";
       if (!filename && best.filename) filename = best.filename;
     } else if (msg.directUrl && isValidHttpUrl(msg.directUrl)) {
       targetUrl = msg.directUrl;
       isMedia = /\.(m3u8|mpd)(\?|#|$)/i.test(targetUrl);
-    } else if (msg.pageUrl && isValidHttpUrl(msg.pageUrl)) {
+    } else if (
+      msg.pageUrl &&
+      isValidHttpUrl(msg.pageUrl) &&
+      !isBareVideoSiteHomepage(msg.pageUrl)
+    ) {
       targetUrl = msg.pageUrl;
       isMedia = true;
     }

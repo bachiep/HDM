@@ -4,9 +4,26 @@ import "./styles/tokens.css";
 import "./styles/app.css";
 import "./styles/idm.css";
 import App from "./App";
+import { StandaloneConfirmWindow } from "./components/StandaloneConfirmWindow";
+import { StandaloneProgressWindow } from "./components/StandaloneProgressWindow";
+
+function renderRoot(): React.ReactNode {
+  const params = new URLSearchParams(window.location.search);
+  const windowKind = params.get("window");
+
+  if (windowKind === "confirm") {
+    const promptId = params.get("promptId") ?? "";
+    return <StandaloneConfirmWindow promptId={promptId} />;
+  }
+
+  if (windowKind === "progress") {
+    const id = params.get("id") ?? "";
+    return <StandaloneProgressWindow downloadId={id} />;
+  }
+
+  return <App />;
+}
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
-  <React.StrictMode>
-    <App />
-  </React.StrictMode>
+  <React.StrictMode>{renderRoot()}</React.StrictMode>
 );

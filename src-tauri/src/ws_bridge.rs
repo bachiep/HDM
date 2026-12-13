@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{RwLock, Semaphore};
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
@@ -292,25 +292,28 @@ impl WsBridge {
                                 // Validate URL before popping the IDM Download File Info dialog
                                 let reply = match crate::engine::validate_url(&url) {
                                     Ok(parsed) => {
+                                        let fname = filename.clone().unwrap_or_default();
+                                        let url_str = parsed.to_string();
                                         let incoming = IncomingBrowserDownload {
-                                            url: parsed.to_string(),
-                                            filename: filename.clone(),
-                                            headers: headers.clone(),
+                                            url: url_str.clone(),
+                                            filename,
+                                            headers,
                                             is_media: is_media.unwrap_or(false),
                                         };
-                                        let _ = app.emit("incoming-browser-download", &incoming);
-                                        if let Some(w) = app.get_webview_window("main") {
-                                            let _ = w.unminimize();
-                                            let _ = w.show();
-                                            let _ = w.set_always_on_top(true);
-                                            let _ = w.set_focus();
-                                            let _ = w.set_always_on_top(false);
+                                        // Open ONLY the standalone "Download File Info" window;
+                                        // never raise or focus the main HDM window.
+                                        match crate::spawn_confirm_window(&app, incoming).await {
+                                            Ok(prompt_id) => json!({
+                                                "type": "download_prompted",
+                                                "promptId": prompt_id,
+                                                "url": url_str,
+                                                "filename": fname
+                                            }),
+                                            Err(err) => json!({
+                                                "type": "error",
+                                                "message": err
+                                            }),
                                         }
-                                        json!({
-                                            "type": "download_prompted",
-                                            "url": incoming.url,
-                                            "filename": incoming.filename.unwrap_or_default()
-                                        })
                                     }
                                     Err(err) => json!({
                                         "type": "error",

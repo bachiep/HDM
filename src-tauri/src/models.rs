@@ -42,6 +42,9 @@ pub struct DownloadItem {
     /// True when downloaded natively as HLS/DASH segments (chunk 0 tracks segment progress).
     #[serde(default)]
     pub segmented: bool,
+    /// Per-download speed cap in KB/s (`None` = follow only the global limit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_limit_kbps: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

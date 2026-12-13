@@ -3,20 +3,22 @@
 </p>
 
 <p align="center">
-  <strong>Hyper Download Manager (HDM) v1.1.0</strong> — A modern, open-source, high-speed multi-connection download manager and adaptive small-file transfer accelerator built with <strong>Rust</strong>, <strong>Tauri v2</strong>, and <strong>React + TypeScript</strong>.
+  <strong>Hyper Download Manager (HDM) v2.0.0</strong> — A modern, open-source, high-speed multi-connection download manager and adaptive small-file transfer accelerator built with <strong>Rust</strong>, <strong>Tauri v2</strong>, and <strong>React + TypeScript</strong>.
 </p>
 
 ---
 
-## Highlights (v1.1.0)
+## Highlights (v2.0.0)
 
-- **Async Multi-Connection HTTP/1.1 & HTTP/2 Engine**: Splits files into up to 32 concurrent byte-range chunks with pre-allocation, disjoint offset writes, strict `206 Partial Content` range checks, automatic retries, true Pause & Resume, **Refresh Expired Link** (resume without losing downloaded bytes), dynamic global speed limiter, and atomic JSON state persistence.
+- **True Standalone IDM Multi-Window Architecture**: Browser captures launch `--background` silently (keeping the main window hidden) and pop up compact standalone native OS windows for **Download File Info (`540×330`)** and **Download Progress (`560×420`, 3-tab status / per-download speed limiter / options)** with live OS titlebar percentage updates.
+- **Async Multi-Connection HTTP/1.1 & HTTP/2 Engine**: Splits files into up to 32 concurrent byte-range chunks with pre-allocation, disjoint offset writes, strict `206 Partial Content` range checks, 1.5s sliding-window live speed & ETA, dynamic work-stealing, per-download + global speed limits, true Pause & Resume, **Refresh Expired Link**, and atomic JSON state persistence.
+- **Zero-Byte Output Guard & Real Video URL Resolution**: `content.js` resolves real `/watch?v=...`, `/shorts/...`, `/reel/...` links from feed cards on YouTube/Facebook/TikTok/etc. (never bare homepages), while `ytdlp.rs` and `engine.rs` reject bare homepages and verify a non-empty file exists on disk before marking any download completed.
 - **Native Pure-Rust HLS & MPEG-DASH Downloader (`media_parser.rs`) + `yt-dlp`**: Parses HLS (`.m3u8` master/media playlists + `#EXT-X-MAP`) and DASH (`.mpd` `BaseURL`, `SegmentList`, `SegmentTemplate`) natively with 6 concurrent segment workers when `yt-dlp` is absent or bypassed, plus full `yt-dlp` support for YouTube, Vimeo, Twitch, TikTok, and encrypted streams.
 - **Site Grabber (`grabber.rs`)**: Same-host HTML crawler (depth `1–2`, capped at 2 MiB/page and 500 resources) with category/extension filters and 1-click batch queueing.
 - **Download Scheduler + System Tray + Windows Clipboard Watcher**: Local `HH:MM` active-window scheduler with post-completion actions (`notify`, `none`, `sleep`, `shutdown`), single-instance system tray (`Show HDM`, `Pause All`, `Resume All`, `Quit`, minimize-to-tray), and live clipboard URL detection banner.
 - **HDM TurboCopy (AIMD Adaptive Multi-Thread Small-File Transfer)**: Decoupled multi-reader RAM-buffered pipeline (`auto` with Win32 `GetDriveTypeW` + `GetVolumeInformationW` FAT32/exFAT/NTFS detection and AIMD writer tuning `2..=12`, `ssd`, `removable`, and `burst_tar` POSIX USTAR 0%-store sequential archiver) + Windows Explorer HKCU context menu (`Transfer with HDM TurboCopy`).
 - **Built-in Cryptographic Integrity Verification**: Single-pass streaming SHA-256 & MD5 hashing with instant match/mismatch badges against expected checksums.
-- **Chrome & Edge Manifest V3 Extension (v1.1.0)**: Automatic download interception, context menus, per-tab HLS/DASH/video/audio media sniffer, **Send All Page Media**, and 25s heartbeat ping latency over an authenticated localhost-only WebSocket bridge.
+- **Chrome & Edge Manifest V3 Extension (v2.0.0)**: Native Messaging auto-launch (`--background`), automatic download interception, context menus, per-tab HLS/DASH/video/audio media sniffer, **Send All Page Media**, and 25s heartbeat ping latency over an authenticated localhost-only WebSocket bridge.
 - **Apple HIG Liquid Glass UI + 8 Languages**: Dark & Light themes, 60-tick throughput sparkline, per-chunk visual progress bars, tabular numerals (`tnum`), and live-switchable **English (`en`)**, **Vietnamese (`vi`)**, **Japanese (`ja`)**, **Simplified Chinese (`zh`)**, **Korean (`ko`)**, **Spanish (`es`)**, **French (`fr`)**, and **German (`de`)**.
 
 ---
@@ -126,7 +128,7 @@ npm run tauri build
 
 Artifacts produced:
 - Standalone executable: `src-tauri/target/release/hdm.exe`
-- Windows NSIS installer: `src-tauri/target/release/bundle/nsis/HDM_1.1.0_x64-setup.exe`
+- Windows NSIS installer: `src-tauri/target/release/bundle/nsis/HDM_2.0.0_x64-setup.exe`
 
 ---
 

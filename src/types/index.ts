@@ -55,6 +55,7 @@ export interface DownloadItem {
   hashMatched: boolean | null;
   error: string | null;
   createdAt: string;
+  speedLimitKbps?: number;
 }
 
 export interface AddDownloadRequest {

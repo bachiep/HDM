@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import type {
   AddDownloadRequest,
@@ -463,11 +464,84 @@ export async function probeUrl(
   }
   return {
     url,
-    filename: "download.bin",
+    filename: extractFilenameFromUrl(url),
     totalSize: null,
     resumable: true,
     category: "Other",
   };
+}
+
+// ---------- v2.0.0 Standalone Multi-Window & Per-Item Speed Limit IPC ----------
+
+const mockPendingPrompts = new Map<string, IncomingBrowserDownload>();
+
+export async function getPendingPrompt(
+  promptId: string
+): Promise<IncomingBrowserDownload> {
+  if (isTauriRuntime()) {
+    return invoke<IncomingBrowserDownload>("get_pending_prompt", { promptId });
+  }
+  const existing = mockPendingPrompts.get(promptId);
+  if (existing) return existing;
+  return {
+    url: "https://releases.ubuntu.com/24.04.1/ubuntu-24.04.1-desktop-amd64.iso",
+    filename: "ubuntu-24.04.1-desktop-amd64.iso",
+    headers: null,
+    isMedia: false,
+  };
+}
+
+export async function removePendingPrompt(promptId: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke("remove_pending_prompt", { promptId });
+    return;
+  }
+  mockPendingPrompts.delete(promptId);
+}
+
+export async function openConfirmWindow(
+  payload: IncomingBrowserDownload
+): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>("open_confirm_window", { payload });
+  }
+  const id = `mock-prompt-${Date.now()}`;
+  mockPendingPrompts.set(id, payload);
+  return id;
+}
+
+export async function openProgressWindow(id: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke("open_progress_window", { id });
+  }
+}
+
+export async function setDownloadSpeedLimit(
+  id: string,
+  speedLimitKbps: number
+): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke("set_download_speed_limit", { id, speedLimitKbps });
+    return;
+  }
+  mockDownloads = mockDownloads.map((d) =>
+    d.id === id ? { ...d, speedLimitKbps } : d
+  );
+  emitMockDownloads();
+}
+
+export async function closeCurrentWindow(): Promise<void> {
+  if (isTauriRuntime()) {
+    await getCurrentWindow().close();
+  }
+}
+
+export async function setCurrentWindowTitle(title: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await getCurrentWindow().setTitle(title);
+  } else if (typeof document !== "undefined") {
+    document.title = title;
+  }
 }
 
 export async function cancelDownload(id: string, deleteFile: boolean): Promise<void> {

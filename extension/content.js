@@ -9,11 +9,15 @@
   const videoBars = new Map(); // video -> { host, btn, badge }
   let scanTimer = null;
   let rafId = null;
+  let cachedTabHasSniffedMedia = false;
 
   const iconUrl =
-    chrome.runtime && chrome.runtime.id
-      ? chrome.runtime.getURL("icons/icon32.png")
+    typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.id
+      ? chrome.runtime.getURL("icons/icon48.png")
       : "";
+
+  const KNOWN_VIDEO_SITE_REGEX =
+    /(^|\.)(youtube\.com|youtu\.be|facebook\.com|fb\.watch|tiktok\.com|vimeo\.com|bilibili\.com|twitch\.tv|instagram\.com|x\.com|twitter\.com)$/i;
 
   function isHttpUrl(raw) {
     if (!raw || typeof raw !== "string") return false;
@@ -33,16 +37,233 @@
     }
   }
 
+  function sanitizeTitle(raw) {
+    return String(raw || "video")
+      .replace(/\s+/g, " ")
+      .replace(/[\\/:*?"<>|]+/g, "_")
+      .trim()
+      .slice(0, 100);
+  }
+
+  function cleanDocumentTitle() {
+    const raw = (document.title || "video")
+      .replace(/^\(\d+\)\s*/, "")
+      .replace(/\s*-\s*YouTube$/i, "")
+      .replace(/\s*\|\s*Facebook$/i, "")
+      .trim();
+    return sanitizeTitle(raw || "video");
+  }
+
   function getDirectVideoUrl(video) {
+    if (!video) return null;
     const candidates = [video.currentSrc, video.src];
-    for (const srcEl of video.querySelectorAll("source")) {
-      if (srcEl.src) candidates.push(srcEl.src);
+    if (typeof video.querySelectorAll === "function") {
+      for (const srcEl of video.querySelectorAll("source")) {
+        if (srcEl.src) candidates.push(srcEl.src);
+      }
     }
     for (const raw of candidates) {
       if (!raw || raw.startsWith("blob:") || raw.startsWith("data:")) continue;
       const resolved = resolveUrl(raw);
       if (isHttpUrl(resolved)) return resolved;
     }
+    return null;
+  }
+
+  function isKnownVideoSite(hostname) {
+    return KNOWN_VIDEO_SITE_REGEX.test(String(hostname || "").toLowerCase());
+  }
+
+  function isBareHomepageUrl(rawUrl) {
+    try {
+      const u = new URL(rawUrl);
+      const path = u.pathname || "/";
+      if (isKnownVideoSite(u.hostname)) {
+        return (path === "/" || path === "") && !u.searchParams.get("v");
+      }
+      return false;
+    } catch {
+      return true;
+    }
+  }
+
+  function findNearestLink(videoEl, selectors) {
+    if (!videoEl) return null;
+    const card =
+      typeof videoEl.closest === "function"
+        ? videoEl.closest(
+            [
+              "ytd-video-preview",
+              "ytd-rich-item-renderer",
+              "ytd-video-renderer",
+              "ytd-compact-video-renderer",
+              "ytd-reel-item-renderer",
+              "ytd-grid-video-renderer",
+              "ytm-video-with-context-renderer",
+              "ytm-rich-item-renderer",
+              '[role="article"]',
+              "article",
+              "[data-pagelet]",
+            ].join(", ")
+          )
+        : null;
+
+    const scopes = [];
+    if (card) scopes.push(card);
+    let parent = videoEl.parentElement;
+    for (let i = 0; i < 6 && parent; i += 1) {
+      if (!scopes.includes(parent)) scopes.push(parent);
+      parent = parent.parentElement;
+    }
+
+    for (const scope of scopes) {
+      if (typeof scope.querySelector !== "function") continue;
+      for (const sel of selectors) {
+        const anchor = scope.querySelector(sel);
+        if (anchor) {
+          const href = anchor.getAttribute("href") || anchor.href || "";
+          const resolved = resolveUrl(href);
+          if (isHttpUrl(resolved) && !isBareHomepageUrl(resolved)) {
+            const titleEl = scope.querySelector("#video-title, [id='video-title'], h3, h2");
+            const title =
+              (titleEl && titleEl.textContent) ||
+              anchor.getAttribute("aria-label") ||
+              anchor.getAttribute("title") ||
+              anchor.textContent ||
+              "";
+            return { url: resolved, title: sanitizeTitle(title || "video"), container: scope };
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  function resolveRealVideoTarget(videoEl, hasSniffedStream = cachedTabHasSniffedMedia) {
+    let loc;
+    try {
+      loc = new URL(window.location.href);
+    } catch {
+      return null;
+    }
+
+    const host = loc.hostname.toLowerCase();
+    const path = loc.pathname || "/";
+
+    // 1. YouTube
+    if (host.endsWith("youtube.com") || host === "youtu.be") {
+      if (
+        (path === "/watch" && loc.searchParams.get("v")) ||
+        path.startsWith("/shorts/") ||
+        path.startsWith("/live/") ||
+        (host === "youtu.be" && path.length > 1)
+      ) {
+        return { url: loc.href, title: cleanDocumentTitle(), isMedia: true };
+      }
+      const match = findNearestLink(videoEl, [
+        'a[href*="/watch?v="]',
+        'a[href*="/shorts/"]',
+        'a[href*="/live/"]',
+      ]);
+      if (match) {
+        return { url: match.url, title: match.title, isMedia: true };
+      }
+      return null;
+    }
+
+    // 2. Facebook
+    if (host.endsWith("facebook.com") || host === "fb.watch") {
+      if (
+        (path.startsWith("/watch") && loc.searchParams.get("v")) ||
+        path.startsWith("/reel/") ||
+        path.includes("/videos/") ||
+        (host === "fb.watch" && path.length > 1)
+      ) {
+        return { url: loc.href, title: cleanDocumentTitle(), isMedia: true };
+      }
+      const match = findNearestLink(videoEl, [
+        'a[href*="/watch/?v="]',
+        'a[href*="/watch?v="]',
+        'a[href*="/reel/"]',
+        'a[href*="/videos/"]',
+        'a[href*="fb.watch/"]',
+      ]);
+      if (match) {
+        return { url: match.url, title: match.title, isMedia: true };
+      }
+      return null;
+    }
+
+    // 3. Other popular video platforms (never fall back to root '/')
+    if (host.endsWith("tiktok.com")) {
+      if (/\/@[^/]+\/video\/\d+/.test(path)) {
+        return { url: loc.href, title: cleanDocumentTitle(), isMedia: true };
+      }
+      const match = findNearestLink(videoEl, ['a[href*="/video/"]']);
+      return match ? { url: match.url, title: match.title, isMedia: true } : null;
+    }
+
+    if (host.endsWith("vimeo.com")) {
+      if (/^\/\d+/.test(path) || /\/videos\/\d+/.test(path)) {
+        return { url: loc.href, title: cleanDocumentTitle(), isMedia: true };
+      }
+      const match = findNearestLink(videoEl, ['a[href^="/"]']);
+      if (match && /^https?:\/\/[^/]*vimeo\.com\/\d+/.test(match.url)) {
+        return { url: match.url, title: match.title, isMedia: true };
+      }
+      return null;
+    }
+
+    if (host.endsWith("bilibili.com")) {
+      if (/\/video\/(BV|av)/i.test(path)) {
+        return { url: loc.href, title: cleanDocumentTitle(), isMedia: true };
+      }
+      const match = findNearestLink(videoEl, ['a[href*="/video/BV"]', 'a[href*="/video/av"]']);
+      return match ? { url: match.url, title: match.title, isMedia: true } : null;
+    }
+
+    if (host.endsWith("twitch.tv")) {
+      if (/\/videos\/\d+/.test(path) || /\/clip\//.test(path)) {
+        return { url: loc.href, title: cleanDocumentTitle(), isMedia: true };
+      }
+      const match = findNearestLink(videoEl, ['a[href*="/videos/"]', 'a[href*="/clip/"]']);
+      return match ? { url: match.url, title: match.title, isMedia: true } : null;
+    }
+
+    if (host.endsWith("instagram.com")) {
+      if (/^\/(reel|reels|p|tv)\//.test(path)) {
+        return { url: loc.href, title: cleanDocumentTitle(), isMedia: true };
+      }
+      const match = findNearestLink(videoEl, [
+        'a[href*="/reel/"]',
+        'a[href*="/reels/"]',
+        'a[href*="/p/"]',
+      ]);
+      return match ? { url: match.url, title: match.title, isMedia: true } : null;
+    }
+
+    if (host.endsWith("x.com") || host.endsWith("twitter.com")) {
+      if (/\/status\/\d+/.test(path)) {
+        return { url: loc.href, title: cleanDocumentTitle(), isMedia: true };
+      }
+      const match = findNearestLink(videoEl, ['a[href*="/status/"]']);
+      return match ? { url: match.url, title: match.title, isMedia: true } : null;
+    }
+
+    // 4. Generic HTML5 pages: direct non-blob http(s) src OR sniffed stream on tab
+    const directUrl = getDirectVideoUrl(videoEl);
+    if (directUrl) {
+      return {
+        url: directUrl,
+        title: cleanDocumentTitle(),
+        isMedia: /\.(m3u8|mpd)(\?|#|$)/i.test(directUrl),
+      };
+    }
+
+    if (hasSniffedStream && !isBareHomepageUrl(loc.href)) {
+      return { url: null, title: cleanDocumentTitle(), isMedia: true, useSniffed: true };
+    }
+
     return null;
   }
 
@@ -153,18 +374,28 @@
     btn.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
-      const directUrl = getDirectVideoUrl(video);
-      const title = (document.title || "video")
-        .replace(/[\\/:*?"<>|]+/g, "_")
-        .slice(0, 80);
 
-      if (chrome.runtime && chrome.runtime.id) {
+      const target = resolveRealVideoTarget(video, cachedTabHasSniffedMedia);
+      if (!target) {
+        badge.className = "badge err";
+        badge.textContent = "!";
+        setTimeout(() => {
+          badge.className = "badge";
+          badge.textContent = "";
+        }, 1800);
+        return;
+      }
+
+      const filename = `${target.title || "video"}.mp4`;
+      if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.id) {
         chrome.runtime.sendMessage(
           {
             type: "download_best_video",
-            directUrl: directUrl || "",
+            resolvedUrl: target.url || "",
+            directUrl: target.useSniffed ? "" : target.url || "",
             pageUrl: window.location.href,
-            filename: `${title}.mp4`,
+            filename,
+            isMedia: Boolean(target.isMedia),
           },
           (resp) => {
             if (chrome.runtime.lastError || (resp && resp.ok === false)) {
@@ -225,6 +456,13 @@
         removeFloatingIcon(video);
         continue;
       }
+
+      const target = resolveRealVideoTarget(video, cachedTabHasSniffedMedia);
+      if (!target) {
+        host.style.display = "none";
+        continue;
+      }
+
       const rect = video.getBoundingClientRect();
       const visible =
         rect.width >= 240 &&
@@ -260,7 +498,24 @@
 
   function schedulePositionUpdate() {
     if (rafId !== null) return;
-    rafId = requestAnimationFrame(updateFloatingPositions);
+    if (typeof requestAnimationFrame === "function") {
+      rafId = requestAnimationFrame(updateFloatingPositions);
+    } else {
+      updateFloatingPositions();
+    }
+  }
+
+  function refreshTabSniffedState() {
+    if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.id) {
+      chrome.runtime.sendMessage({ type: "has_tab_media" }, (resp) => {
+        if (!chrome.runtime.lastError && resp && typeof resp.hasMedia === "boolean") {
+          if (cachedTabHasSniffedMedia !== resp.hasMedia) {
+            cachedTabHasSniffedMedia = resp.hasMedia;
+            schedulePositionUpdate();
+          }
+        }
+      });
+    }
   }
 
   function collectMediaElements() {
@@ -278,10 +533,12 @@
       if (node.currentSrc) candidates.push({ url: node.currentSrc, type: "" });
       if (node.src) candidates.push({ url: node.src, type: "" });
 
-      const sources = node.querySelectorAll("source");
-      for (const srcEl of sources) {
-        if (srcEl.src) {
-          candidates.push({ url: srcEl.src, type: srcEl.type || "" });
+      if (typeof node.querySelectorAll === "function") {
+        const sources = node.querySelectorAll("source");
+        for (const srcEl of sources) {
+          if (srcEl.src) {
+            candidates.push({ url: srcEl.src, type: srcEl.type || "" });
+          }
         }
       }
 
@@ -305,9 +562,10 @@
       }
     }
 
+    refreshTabSniffedState();
     schedulePositionUpdate();
 
-    if (items.length > 0 && chrome.runtime && chrome.runtime.id) {
+    if (items.length > 0 && typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.id) {
       chrome.runtime
         .sendMessage({
           type: "content_media_detected",
@@ -323,6 +581,16 @@
       scanTimer = null;
       collectMediaElements();
     }, 500);
+  }
+
+  // Expose resolver for automated Node.js unit testing
+  if (typeof globalThis !== "undefined") {
+    globalThis.__HDM_TEST_EXPORTS__ = {
+      resolveRealVideoTarget,
+      isBareHomepageUrl,
+      isKnownVideoSite,
+      getDirectVideoUrl,
+    };
   }
 
   collectMediaElements();

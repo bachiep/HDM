@@ -1,7 +1,8 @@
 use crate::engine::{sanitize_filename, validate_url, ControlSignal};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::watch;
@@ -15,11 +16,114 @@ pub struct YtdlpProgressUpdate {
     pub final_filepath: Option<String>,
 }
 
+/// A yt-dlp output file that was verified to exist on disk with a non-zero size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedOutput {
+    pub path: PathBuf,
+    pub size: u64,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum YtdlpOutcome {
-    Completed,
+    Completed(VerifiedOutput),
     Paused,
     Cancelled,
+}
+
+const ZERO_BYTE_ERROR: &str = "yt-dlp did not produce a valid video file (0 bytes)";
+
+/// Hosts where a bare homepage (no video id) is never a downloadable video.
+const VIDEO_SITE_HOSTS: &[&str] = &[
+    "youtube.com",
+    "youtu.be",
+    "facebook.com",
+    "fb.watch",
+    "tiktok.com",
+    "instagram.com",
+    "twitter.com",
+    "x.com",
+    "vimeo.com",
+    "twitch.tv",
+    "bilibili.com",
+    "dailymotion.com",
+    "soundcloud.com",
+];
+
+/// Rejects site homepages (e.g. `https://www.youtube.com/`) that yt-dlp would accept with
+/// exit code 0 while downloading nothing.
+pub fn validate_media_target(url: &url::Url) -> Result<(), String> {
+    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    let is_video_site = VIDEO_SITE_HOSTS
+        .iter()
+        .any(|h| host == *h || host.ends_with(&format!(".{}", h)));
+    if !is_video_site {
+        return Ok(());
+    }
+
+    let path = url.path().trim_matches('/');
+    let has_video_param = url
+        .query_pairs()
+        .any(|(k, v)| matches!(k.as_ref(), "v" | "video_id" | "story_fbid") && !v.is_empty());
+
+    // `youtube.com/watch` without `?v=` and any bare root are not videos.
+    let bare = path.is_empty() || (path == "watch" && !has_video_param);
+    if bare && !has_video_param {
+        return Err(format!(
+            "{} is a site homepage, not a video link. Open the video page and try again.",
+            url.host_str().unwrap_or("This site")
+        ));
+    }
+    Ok(())
+}
+
+/// Confirms `path` exists, is a file, and is non-empty; returns its size.
+pub fn verify_output_file(path: &Path) -> Result<VerifiedOutput, String> {
+    let meta = std::fs::metadata(path).map_err(|_| {
+        format!(
+            "yt-dlp did not produce a valid video file (missing: {})",
+            path.display()
+        )
+    })?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err(ZERO_BYTE_ERROR.to_string());
+    }
+    Ok(VerifiedOutput {
+        path: path.to_path_buf(),
+        size: meta.len(),
+    })
+}
+
+/// Fallback when yt-dlp reports no output path: newest non-empty, non-temp file in `dir`
+/// modified since `since` (minus 2 s of clock slack).
+pub fn find_recent_output(dir: &Path, since: SystemTime) -> Option<PathBuf> {
+    let cutoff = since.checked_sub(Duration::from_secs(2)).unwrap_or(since);
+    let mut best: Option<(SystemTime, PathBuf)> = None;
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() || meta.len() == 0 {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(
+            ext.as_str(),
+            "part" | "ytdl" | "tmp" | "temp" | "json" | "vtt" | "srt" | "description"
+        ) {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else { continue };
+        if modified < cutoff {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(t, _)| modified > *t) {
+            best = Some((modified, path));
+        }
+    }
+    best.map(|(_, p)| p)
 }
 
 fn sanitize_header_value(s: &str) -> String {
@@ -120,6 +224,9 @@ where
     F: FnMut(YtdlpProgressUpdate),
 {
     let validated_url = validate_url(url)?;
+    validate_media_target(&validated_url)?;
+    let started_at = SystemTime::now();
+    let mut reported_path: Option<String> = None;
 
     tokio::fs::create_dir_all(save_dir)
         .await
@@ -229,6 +336,9 @@ where
                 match line_res {
                     Ok(Some(line)) => {
                         if let Some(update) = parse_progress_line(&line) {
+                            if let Some(fp) = &update.final_filepath {
+                                reported_path = Some(fp.clone());
+                            }
                             on_progress(update);
                         }
                     }
@@ -249,7 +359,14 @@ where
     let stderr_tail = stderr_handle.await.unwrap_or_default();
 
     if status.success() {
-        Ok(YtdlpOutcome::Completed)
+        // Exit code 0 is not proof of a download: verify a real, non-empty file exists.
+        let candidate = match reported_path {
+            Some(p) => PathBuf::from(p),
+            None => find_recent_output(save_dir, started_at)
+                .ok_or_else(|| ZERO_BYTE_ERROR.to_string())?,
+        };
+        let verified = verify_output_file(&candidate)?;
+        Ok(YtdlpOutcome::Completed(verified))
     } else {
         let detail = if stderr_tail.trim().is_empty() {
             format!("yt-dlp exited with status {}", status)
@@ -263,6 +380,75 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn u(s: &str) -> url::Url {
+        url::Url::parse(s).unwrap()
+    }
+
+    #[test]
+    fn test_bare_homepage_urls_are_rejected() {
+        for bad in [
+            "https://www.youtube.com/",
+            "https://youtube.com",
+            "https://m.youtube.com/",
+            "https://www.youtube.com/watch",
+            "https://www.facebook.com/",
+            "https://www.tiktok.com/",
+            "https://x.com/",
+            "https://www.youtube.com/?feature=x",
+        ] {
+            assert!(validate_media_target(&u(bad)).is_err(), "{} must be rejected", bad);
+        }
+        for good in [
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://www.youtube.com/shorts/abc123",
+            "https://youtu.be/dQw4w9WgXcQ",
+            "https://www.facebook.com/watch/?v=1234567890",
+            "https://fb.watch/abcDEF/",
+            "https://vimeo.com/76979871",
+            "https://example.com/",
+            "https://cdn.example.com/stream/index.m3u8",
+        ] {
+            assert!(validate_media_target(&u(good)).is_ok(), "{} must be accepted", good);
+        }
+        let msg = validate_media_target(&u("https://www.youtube.com/")).unwrap_err();
+        assert!(msg.contains("homepage"));
+    }
+
+    #[test]
+    fn test_zero_byte_and_missing_output_guard() {
+        let dir = std::env::temp_dir().join(format!("hdm_ytguard_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let empty = dir.join("empty.mp4");
+        std::fs::write(&empty, b"").unwrap();
+        let err = verify_output_file(&empty).unwrap_err();
+        assert!(err.contains("0 bytes"), "got: {}", err);
+
+        let missing = dir.join("nope.mp4");
+        let err = verify_output_file(&missing).unwrap_err();
+        assert!(err.contains("did not produce a valid video file"), "got: {}", err);
+
+        let good = dir.join("ok.mp4");
+        std::fs::write(&good, vec![1u8; 1234]).unwrap();
+        let v = verify_output_file(&good).unwrap();
+        assert_eq!(v.size, 1234);
+        assert_eq!(v.path, good);
+
+        // A directory is not a valid output either.
+        assert!(verify_output_file(&dir).is_err());
+
+        // Fallback discovery ignores empty/temp files and picks the real output.
+        let before = SystemTime::now() - Duration::from_secs(60);
+        std::fs::write(dir.join("x.mp4.part"), vec![1u8; 10]).unwrap();
+        std::fs::write(dir.join("meta.json"), vec![1u8; 10]).unwrap();
+        assert_eq!(find_recent_output(&dir, before), Some(good.clone()));
+        let none_dir = dir.join("emptydir");
+        std::fs::create_dir_all(&none_dir).unwrap();
+        assert_eq!(find_recent_output(&none_dir, before), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn test_format_ytdlp_output_template_escapes_percent() {
