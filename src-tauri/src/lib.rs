@@ -14,7 +14,7 @@ pub mod ytdlp;
 use engine::DownloadEngine;
 use models::{
     AddDownloadRequest, AppSettings, BridgeStatus, DownloadItem, GrabbedResource, GrabberRequest,
-    HashResult, RefreshUrlRequest, ToolCapabilities,
+    HashResult, ProbeUrlResult, RefreshUrlRequest, ToolCapabilities,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -237,6 +237,15 @@ async fn resume_all_downloads(state: State<'_, AppState>) -> Result<usize, Strin
     state.engine.resume_all_downloads().await
 }
 
+#[tauri::command]
+async fn probe_url(
+    state: State<'_, AppState>,
+    url: String,
+    headers: Option<std::collections::HashMap<String, String>>,
+) -> Result<ProbeUrlResult, String> {
+    state.engine.probe_url_info(&url, headers.as_ref()).await
+}
+
 fn show_main_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
@@ -420,7 +429,8 @@ pub fn run() {
             get_tool_capabilities,
             set_explorer_context_menu,
             pause_all_downloads,
-            resume_all_downloads
+            resume_all_downloads,
+            probe_url
         ])
         .run(tauri::generate_context!())
         .expect("error while running HDM application");

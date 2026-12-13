@@ -8,6 +8,7 @@ import type {
   ClipboardUrlEvent,
   DownloadCategory,
   DownloadItem,
+  IncomingBrowserDownload,
   Language,
   StatusFilter,
   ThemeMode,
@@ -29,6 +30,7 @@ import {
   listenBridgeStatus,
   listenClipboardUrlDetected,
   listenDownloadsUpdated,
+  listenIncomingBrowserDownload,
   listenOpenTurboCopyDir,
   listenSchedulerEvent,
   listenTurboCopyUpdated,
@@ -48,6 +50,7 @@ import { Sidebar } from "./components/Sidebar";
 import { Toolbar } from "./components/Toolbar";
 import { DownloadTable } from "./components/DownloadTable";
 import { DownloadProgressModal } from "./components/DownloadProgressModal";
+import { DownloadConfirmModal } from "./components/DownloadConfirmModal";
 import { AddDownloadModal } from "./components/AddDownloadModal";
 import { BatchImportModal } from "./components/BatchImportModal";
 import { SettingsModal } from "./components/SettingsModal";
@@ -106,6 +109,7 @@ export const App: React.FC = () => {
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<DownloadItem | null>(null);
   const [refreshTarget, setRefreshTarget] = useState<DownloadItem | null>(null);
+  const [incomingBrowserDl, setIncomingBrowserDl] = useState<IncomingBrowserDownload | null>(null);
   const [clipboardPrompt, setClipboardPrompt] = useState<ClipboardUrlEvent | null>(null);
   const [turboPrefillDir, setTurboPrefillDir] = useState<string | null>(null);
 
@@ -148,6 +152,7 @@ export const App: React.FC = () => {
     let unlistenClipboard: (() => void) | null = null;
     let unlistenTurboDir: (() => void) | null = null;
     let unlistenScheduler: (() => void) | null = null;
+    let unlistenIncoming: (() => void) | null = null;
 
     (async () => {
       try {
@@ -214,6 +219,11 @@ export const App: React.FC = () => {
               : `Scheduler: ${ev.kind}${ev.action ? ` (${ev.action})` : ""}`;
           pushToast(text, "info");
         });
+        unlistenIncoming = await listenIncomingBrowserDownload((incoming) => {
+          if (active && incoming?.url) {
+            setIncomingBrowserDl(incoming);
+          }
+        });
       } catch (err) {
         console.error("HDM event listener error:", err);
       }
@@ -227,6 +237,7 @@ export const App: React.FC = () => {
       unlistenClipboard?.();
       unlistenTurboDir?.();
       unlistenScheduler?.();
+      unlistenIncoming?.();
     };
   }, [pushToast]);
 
@@ -378,7 +389,9 @@ export const App: React.FC = () => {
     const item = await addDownload(req);
     seenDownloadIdsRef.current.add(item.id);
     setSelectedId(item.id);
-    setProgressModalId(item.id);
+    if (!req.startPaused) {
+      setProgressModalId(item.id);
+    }
     pushToast(t("toastAdded"), "success");
   };
 
@@ -596,6 +609,16 @@ export const App: React.FC = () => {
           </span>
         </button>
       </footer>
+
+      {/* Legendary IDM "Download File Info" Pre-Download Confirmation Dialog */}
+      <DownloadConfirmModal
+        incoming={incomingBrowserDl}
+        defaultSaveDir={settings.defaultSaveDir}
+        defaultConnections={settings.defaultConnections}
+        onClose={() => setIncomingBrowserDl(null)}
+        onConfirm={handleAddDownload}
+        t={t}
+      />
 
       {/* Legendary IDM Download Progress Dialog */}
       <DownloadProgressModal

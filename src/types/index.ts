@@ -66,6 +66,22 @@ export interface AddDownloadRequest {
   expectedHash?: string;
   useYtdlp?: boolean;
   headers?: Record<string, string>;
+  startPaused?: boolean;
+}
+
+export interface ProbeUrlResult {
+  url: string;
+  filename: string;
+  totalSize: number | null;
+  resumable: boolean;
+  category: string;
+}
+
+export interface IncomingBrowserDownload {
+  url: string;
+  filename?: string | null;
+  headers?: Record<string, string> | null;
+  isMedia: boolean;
 }
 
 export type Language = "vi" | "en" | "ja" | "zh" | "ko" | "es" | "fr" | "de";

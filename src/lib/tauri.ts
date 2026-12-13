@@ -11,6 +11,8 @@ import type {
   GrabbedResource,
   GrabberRequest,
   HashResult,
+  IncomingBrowserDownload,
+  ProbeUrlResult,
   RefreshUrlRequest,
   SchedulerEvent,
   ToolCapabilities,
@@ -439,6 +441,33 @@ export async function listenSchedulerEvent(
     });
   }
   return () => {};
+}
+
+export async function listenIncomingBrowserDownload(
+  handler: (incoming: IncomingBrowserDownload) => void
+): Promise<UnlistenFn> {
+  if (isTauriRuntime()) {
+    return listen<IncomingBrowserDownload>("incoming-browser-download", (event) => {
+      handler(event.payload);
+    });
+  }
+  return () => {};
+}
+
+export async function probeUrl(
+  url: string,
+  headers?: Record<string, string>
+): Promise<ProbeUrlResult> {
+  if (isTauriRuntime()) {
+    return invoke<ProbeUrlResult>("probe_url", { url, headers: headers ?? null });
+  }
+  return {
+    url,
+    filename: "download.bin",
+    totalSize: null,
+    resumable: true,
+    category: "Other",
+  };
 }
 
 export async function cancelDownload(id: string, deleteFile: boolean): Promise<void> {

@@ -1,5 +1,5 @@
 use crate::engine::DownloadEngine;
-use crate::models::{AddDownloadRequest, BridgeStatus};
+use crate::models::{AddDownloadRequest, BridgeStatus, IncomingBrowserDownload};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
@@ -288,41 +288,65 @@ impl WsBridge {
                             headers,
                             is_media,
                         }) => {
-                            let req = AddDownloadRequest {
-                                url,
-                                filename,
-                                save_dir: None,
-                                connections: None,
-                                category: None,
-                                expected_hash: None,
-                                use_ytdlp: is_media,
-                                headers,
-                            };
-
-                            let reply = match self.engine.add_download(req).await {
-                                Ok(item) => {
-                                    // Pop HDM window to front so the legendary download progress dialog shows immediately
-                                    if let Some(app) = self.app_handle.read().await.clone() {
+                            if let Some(app) = self.app_handle.read().await.clone() {
+                                // Validate URL before popping the IDM Download File Info dialog
+                                let reply = match crate::engine::validate_url(&url) {
+                                    Ok(parsed) => {
+                                        let incoming = IncomingBrowserDownload {
+                                            url: parsed.to_string(),
+                                            filename: filename.clone(),
+                                            headers: headers.clone(),
+                                            is_media: is_media.unwrap_or(false),
+                                        };
+                                        let _ = app.emit("incoming-browser-download", &incoming);
                                         if let Some(w) = app.get_webview_window("main") {
                                             let _ = w.unminimize();
                                             let _ = w.show();
+                                            let _ = w.set_always_on_top(true);
                                             let _ = w.set_focus();
+                                            let _ = w.set_always_on_top(false);
                                         }
+                                        json!({
+                                            "type": "download_prompted",
+                                            "url": incoming.url,
+                                            "filename": incoming.filename.unwrap_or_default()
+                                        })
                                     }
-                                    json!({
+                                    Err(err) => json!({
+                                        "type": "error",
+                                        "message": err
+                                    }),
+                                };
+                                if write.send(Message::Text(reply.to_string())).await.is_err() {
+                                    break;
+                                }
+                            } else {
+                                // Headless/test fallback: queue directly
+                                let req = AddDownloadRequest {
+                                    url,
+                                    filename,
+                                    save_dir: None,
+                                    connections: None,
+                                    category: None,
+                                    expected_hash: None,
+                                    use_ytdlp: is_media,
+                                    headers,
+                                    start_paused: None,
+                                };
+                                let reply = match self.engine.add_download(req).await {
+                                    Ok(item) => json!({
                                         "type": "download_added",
                                         "id": item.id,
                                         "filename": item.filename
-                                    })
+                                    }),
+                                    Err(err) => json!({
+                                        "type": "error",
+                                        "message": err
+                                    }),
+                                };
+                                if write.send(Message::Text(reply.to_string())).await.is_err() {
+                                    break;
                                 }
-                                Err(err) => json!({
-                                    "type": "error",
-                                    "message": err
-                                }),
-                            };
-
-                            if write.send(Message::Text(reply.to_string())).await.is_err() {
-                                break;
                             }
                         }
                         Ok(IncomingWsMessage::Ping) => {

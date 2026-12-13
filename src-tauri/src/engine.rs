@@ -1,8 +1,8 @@
 use crate::hasher;
 use crate::media_parser::{self, ManifestKind};
 use crate::models::{
-    AddDownloadRequest, AppSettings, ChunkProgress, DownloadItem, HashResult, RefreshUrlRequest,
-    SchedulerConfig,
+    AddDownloadRequest, AppSettings, ChunkProgress, DownloadItem, HashResult, ProbeUrlResult,
+    RefreshUrlRequest, SchedulerConfig,
 };
 use crate::storage;
 use crate::ytdlp::{self, YtdlpOutcome};
@@ -17,17 +17,55 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufWriter};
 use tokio::sync::{watch, Mutex, RwLock};
 use url::Url;
 use uuid::Uuid;
 
 const MIN_CHUNK_SIZE: u64 = 256 * 1024; // 256 KiB minimum per chunk
+const MIN_STEAL_REMAINING: u64 = 512 * 1024; // 512 KiB minimum remaining bytes to split/steal
+const MAX_DYNAMIC_CHUNKS: u8 = 64;
+const CHUNK_WRITE_BUF_BYTES: usize = 256 * 1024; // 256 KiB disk write buffer per worker
 const MAX_CONNECTIONS: u8 = 32;
 const CHUNK_RETRY_LIMIT: u8 = 3;
+
+/// Shared dynamic segmentation state (IDM-style work-stealing) for one active multi-chunk download.
+struct StealBoard {
+    /// chunk_id -> mutable end offset (inclusive)
+    ends: std::sync::Mutex<HashMap<u8, Arc<AtomicU64>>>,
+    next_id: AtomicU8,
+}
+
+impl StealBoard {
+    fn from_chunks(chunks: &[ChunkProgress]) -> Arc<Self> {
+        let mut map = HashMap::new();
+        let mut max_id = 0u8;
+        for c in chunks {
+            map.insert(c.id, Arc::new(AtomicU64::new(c.end)));
+            if c.id >= max_id {
+                max_id = c.id.saturating_add(1);
+            }
+        }
+        Arc::new(Self {
+            ends: std::sync::Mutex::new(map),
+            next_id: AtomicU8::new(max_id),
+        })
+    }
+
+    fn end_handle(&self, chunk_id: u8) -> Option<Arc<AtomicU64>> {
+        self.ends.lock().unwrap().get(&chunk_id).cloned()
+    }
+
+    fn register(&self, chunk_id: u8, end: u64) -> Arc<AtomicU64> {
+        let h = Arc::new(AtomicU64::new(end));
+        self.ends.lock().unwrap().insert(chunk_id, Arc::clone(&h));
+        h
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlSignal {
@@ -822,13 +860,19 @@ impl DownloadEngine {
         let (final_filename, save_path_buf) =
             resolve_unique_save_path(&target_dir, &initial_filename, &existing_paths);
 
+        let initial_status = if req.start_paused.unwrap_or(false) {
+            "paused".to_string()
+        } else {
+            "queued".to_string()
+        };
+
         let item = DownloadItem {
             id: Uuid::new_v4().to_string(),
             url: parsed_url.to_string(),
             filename: final_filename,
             save_path: save_path_buf.to_string_lossy().to_string(),
             category,
-            status: "queued".to_string(),
+            status: initial_status,
             total_size: None,
             downloaded_size: 0,
             speed_bytes_per_sec: 0,
@@ -1941,6 +1985,97 @@ impl DownloadEngine {
         }
     }
 
+    /// Probes URL metadata (filename, total size, resume support, category) for the
+    /// IDM-style "Download File Info" confirmation dialog.
+    pub async fn probe_url_info(
+        &self,
+        url: &str,
+        headers: Option<&HashMap<String, String>>,
+    ) -> Result<ProbeUrlResult, String> {
+        let parsed = validate_url(url)?;
+        let probe = self.probe_url(parsed.as_str(), headers).await?;
+        let filename = probe
+            .filename
+            .map(|s| sanitize_filename(&s))
+            .or_else(|| extract_filename_from_url(&parsed))
+            .unwrap_or_else(|| "download.bin".to_string());
+        let category = categorize_filename(&filename);
+        Ok(ProbeUrlResult {
+            url: parsed.to_string(),
+            filename,
+            total_size: probe.total_size,
+            resumable: probe.resumable,
+            category,
+        })
+    }
+
+    async fn try_steal_chunk(
+        self: &Arc<Self>,
+        download_id: &str,
+        board: &Arc<StealBoard>,
+    ) -> Option<ChunkProgress> {
+        let mut list = self.downloads.write().await;
+        let item = list.iter_mut().find(|d| d.id == download_id)?;
+        if item.chunks.len() >= MAX_DYNAMIC_CHUNKS as usize {
+            return None;
+        }
+
+        // Find active chunk with the largest remaining byte span (>= MIN_STEAL_REMAINING)
+        let mut best_idx: Option<usize> = None;
+        let mut best_rem: u64 = MIN_STEAL_REMAINING.saturating_sub(1);
+
+        for (idx, c) in item.chunks.iter().enumerate() {
+            if c.status != "active" && c.status != "pending" {
+                continue;
+            }
+            let cur_pos = c.start.saturating_add(c.downloaded);
+            if cur_pos >= c.end {
+                continue;
+            }
+            let rem = c.end.saturating_sub(cur_pos) + 1;
+            if rem > best_rem {
+                best_rem = rem;
+                best_idx = Some(idx);
+            }
+        }
+
+        let idx = best_idx?;
+        let new_id = board.next_id.fetch_add(1, Ordering::AcqRel);
+        if new_id >= MAX_DYNAMIC_CHUNKS {
+            return None;
+        }
+
+        let victim = &mut item.chunks[idx];
+        let cur_pos = victim.start.saturating_add(victim.downloaded);
+        let old_end = victim.end;
+        let rem = old_end.saturating_sub(cur_pos) + 1;
+        if rem < MIN_STEAL_REMAINING {
+            return None;
+        }
+
+        let split_mid = cur_pos + (rem / 2) - 1;
+        if split_mid < cur_pos || split_mid >= old_end {
+            return None;
+        }
+
+        // Atomically shrink victim's end offset first so its worker stops cleanly at split_mid
+        if let Some(end_atom) = board.end_handle(victim.id) {
+            end_atom.store(split_mid, Ordering::Release);
+        }
+        victim.end = split_mid;
+
+        let stolen = ChunkProgress {
+            id: new_id,
+            start: split_mid + 1,
+            end: old_end,
+            downloaded: 0,
+            status: "active".to_string(),
+        };
+        board.register(new_id, old_end);
+        item.chunks.push(stolen.clone());
+        Some(stolen)
+    }
+
     async fn run_multi_chunk_download(
         self: &Arc<Self>,
         id: &str,
@@ -1950,6 +2085,7 @@ impl DownloadEngine {
         chunks: Vec<ChunkProgress>,
         control_rx: watch::Receiver<ControlSignal>,
     ) -> Result<ControlSignal, String> {
+        let board = StealBoard::from_chunks(&chunks);
         let mut handles = Vec::new();
 
         for chunk in chunks {
@@ -1962,6 +2098,7 @@ impl DownloadEngine {
             }
 
             let engine = Arc::clone(self);
+            let board_c = Arc::clone(&board);
             let id_owned = id.to_string();
             let url_owned = url.to_string();
             let hdrs_owned = headers.cloned();
@@ -1969,16 +2106,26 @@ impl DownloadEngine {
             let rx = control_rx.clone();
 
             handles.push(tokio::spawn(async move {
-                engine
-                    .download_single_chunk(
-                        &id_owned,
-                        &url_owned,
-                        hdrs_owned.as_ref(),
-                        &path_owned,
-                        chunk,
-                        rx,
-                    )
-                    .await
+                let mut current = Some(chunk);
+                while let Some(c) = current {
+                    engine
+                        .download_single_chunk(
+                            &id_owned,
+                            &url_owned,
+                            hdrs_owned.as_ref(),
+                            &path_owned,
+                            c,
+                            Arc::clone(&board_c),
+                            rx.clone(),
+                        )
+                        .await?;
+                    if *rx.borrow() != ControlSignal::Run {
+                        break;
+                    }
+                    // Dynamic Work-Stealing: help split the slowest active chunk!
+                    current = engine.try_steal_chunk(&id_owned, &board_c).await;
+                }
+                Ok::<(), String>(())
             }));
         }
 
@@ -2018,18 +2165,23 @@ impl DownloadEngine {
         headers: Option<&HashMap<String, String>>,
         save_path: &Path,
         mut chunk: ChunkProgress,
+        board: Arc<StealBoard>,
         mut control_rx: watch::Receiver<ControlSignal>,
     ) -> Result<(), String> {
         let chunk_id = chunk.id;
-        let expected_len = chunk.end.saturating_sub(chunk.start) + 1;
+        let end_atom = board
+            .end_handle(chunk_id)
+            .unwrap_or_else(|| board.register(chunk_id, chunk.end));
 
         for attempt in 0..=CHUNK_RETRY_LIMIT {
             if *control_rx.borrow() != ControlSignal::Run {
                 return Ok(());
             }
 
+            let live_end = end_atom.load(Ordering::Acquire);
+            let expected_len = live_end.saturating_sub(chunk.start) + 1;
             let current_pos = chunk.start + chunk.downloaded;
-            if current_pos > chunk.end {
+            if current_pos > live_end {
                 self.update_chunk_state(download_id, chunk_id, chunk.downloaded, "done")
                     .await;
                 return Ok(());
@@ -2039,7 +2191,7 @@ impl DownloadEngine {
                 .await;
 
             let mut hdr_map = build_header_map(headers);
-            let range_val = format!("bytes={}-{}", current_pos, chunk.end);
+            let range_val = format!("bytes={}-{}", current_pos, live_end);
             hdr_map.insert(
                 RANGE,
                 HeaderValue::from_str(&range_val)
@@ -2079,15 +2231,18 @@ impl DownloadEngine {
                 }
             };
 
-            let mut file = tokio::fs::OpenOptions::new()
+            let mut raw_file = tokio::fs::OpenOptions::new()
                 .write(true)
                 .open(save_path)
                 .await
                 .map_err(|e| format!("Chunk {} failed to open file: {}", chunk_id, e))?;
 
-            file.seek(SeekFrom::Start(current_pos))
+            raw_file
+                .seek(SeekFrom::Start(current_pos))
                 .await
                 .map_err(|e| format!("Chunk {} seek error: {}", chunk_id, e))?;
+
+            let mut file = BufWriter::with_capacity(CHUNK_WRITE_BUF_BYTES, raw_file);
 
             let mut stream = resp.bytes_stream();
             let mut stream_err: Option<String> = None;
@@ -2112,7 +2267,9 @@ impl DownloadEngine {
                     next_bytes = stream.next() => {
                         match next_bytes {
                             Some(Ok(bytes)) => {
-                                let remaining = expected_len.saturating_sub(chunk.downloaded) as usize;
+                                let cur_end = end_atom.load(Ordering::Acquire);
+                                let cur_expected = cur_end.saturating_sub(chunk.start) + 1;
+                                let remaining = cur_expected.saturating_sub(chunk.downloaded) as usize;
                                 let to_write = bytes.len().min(remaining);
                                 if to_write > 0 {
                                     self.rate_limiter.acquire(to_write).await;
@@ -2122,7 +2279,7 @@ impl DownloadEngine {
                                     chunk.downloaded += to_write as u64;
                                     self.add_chunk_progress(download_id, chunk_id, chunk.downloaded, to_write as u64).await;
                                 }
-                                if chunk.downloaded >= expected_len {
+                                if chunk.downloaded >= cur_expected {
                                     break;
                                 }
                             }
@@ -2140,7 +2297,8 @@ impl DownloadEngine {
                 .await
                 .map_err(|e| format!("Chunk {} flush error: {}", chunk_id, e))?;
 
-            if chunk.downloaded >= expected_len {
+            let final_expected = end_atom.load(Ordering::Acquire).saturating_sub(chunk.start) + 1;
+            if chunk.downloaded >= final_expected {
                 self.update_chunk_state(download_id, chunk_id, chunk.downloaded, "done")
                     .await;
                 return Ok(());
@@ -2515,6 +2673,7 @@ mod tests {
                 expected_hash: None,
                 use_ytdlp: Some(false),
                 headers: None,
+                start_paused: None,
             })
             .await
             .unwrap();
@@ -2565,6 +2724,7 @@ mod tests {
                 expected_hash: None,
                 use_ytdlp: Some(false),
                 headers: None,
+                start_paused: None,
             })
             .await
             .unwrap();
@@ -2678,6 +2838,7 @@ mod tests {
                 expected_hash: Some(expected_sha.clone()),
                 use_ytdlp: Some(false),
                 headers: None,
+                start_paused: None,
             })
             .await
             .unwrap();
@@ -2819,6 +2980,7 @@ mod tests {
                     expected_hash: None,
                     use_ytdlp: Some(false),
                     headers: None,
+                    start_paused: None,
                 })
                 .await
                 .unwrap();
@@ -2953,6 +3115,7 @@ mod tests {
             expected_hash: Some(expected_sha.clone()),
             use_ytdlp: Some(false),
             headers: None,
+            start_paused: None,
         };
 
         let added = engine.add_download(req).await.unwrap();
@@ -3103,6 +3266,7 @@ mod tests {
             expected_hash: Some(expected_sha.clone()),
             use_ytdlp: Some(false),
             headers: None,
+            start_paused: None,
         };
 
         let added = engine.add_download(req).await.unwrap();
@@ -3233,6 +3397,7 @@ mod tests {
             expected_hash: None,
             use_ytdlp: Some(false),
             headers: None,
+            start_paused: None,
         };
 
         let added = engine.add_download(req).await.unwrap();
@@ -3322,6 +3487,7 @@ mod tests {
             expected_hash: None,
             use_ytdlp: Some(false),
             headers: None,
+            start_paused: None,
         };
         let req2 = req1.clone();
 
@@ -3392,6 +3558,7 @@ mod tests {
             expected_hash: None,
             use_ytdlp: Some(false),
             headers: None,
+            start_paused: None,
         };
 
         // Call pause immediately without waiting after add_download
@@ -3409,6 +3576,163 @@ mod tests {
         assert_eq!(current.status, "paused");
 
         let _ = engine.cancel_download(&added.id, true).await;
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_e2e_dynamic_work_stealing_and_download_later() {
+        use sha2::{Digest, Sha256};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 2 MiB deterministic payload
+        let payload: Vec<u8> = (0..(2 * 1024 * 1024))
+            .map(|i| ((i * 31 + 17) % 251) as u8)
+            .collect();
+        let expected_sha256 = hex::encode(Sha256::digest(&payload));
+        let payload_arc = Arc::new(payload);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let p_srv = Arc::clone(&payload_arc);
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let data = Arc::clone(&p_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let is_head = first.starts_with("HEAD ");
+                    let range_line = req
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("range: bytes="));
+
+                    if is_head {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nContent-Disposition: attachment; filename=\"steal_test.iso\"\r\nConnection: close\r\n\r\n",
+                            data.len()
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+
+                    if let Some(rl) = range_line {
+                        let spec = rl.split('=').nth(1).unwrap_or("0-").trim();
+                        let mut parts = spec.split('-');
+                        let start: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                        let end: usize = parts
+                            .next()
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(data.len() - 1)
+                            .min(data.len() - 1);
+                        let slice = &data[start..=end];
+                        let header = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                            slice.len(),
+                            start,
+                            end,
+                            data.len()
+                        );
+                        let _ = socket.write_all(header.as_bytes()).await;
+
+                        // Artificially throttle ONLY the second half so chunk 0 finishes early and steals!
+                        if start >= data.len() / 2 && start < (data.len() * 3) / 4 {
+                            for block in slice.chunks(32 * 1024) {
+                                if socket.write_all(block).await.is_err() {
+                                    return;
+                                }
+                                tokio::time::sleep(Duration::from_millis(8)).await;
+                            }
+                        } else {
+                            let _ = socket.write_all(slice).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let temp_dir = std::env::temp_dir().join(format!("hdm_steal_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let engine = DownloadEngine::new();
+        let url = format!("http://{}/steal_test.iso", addr);
+
+        // 1. Verify probe_url_info (for IDM Download File Info dialog)
+        let probe = engine.probe_url_info(&url, None).await.unwrap();
+        assert_eq!(probe.total_size, Some(2 * 1024 * 1024));
+        assert!(probe.resumable);
+        assert_eq!(probe.filename, "steal_test.iso");
+
+        // 2. Verify "Download Later" (start_paused = Some(true))
+        let later = engine
+            .add_download(AddDownloadRequest {
+                url: url.clone(),
+                filename: Some("later.iso".to_string()),
+                save_dir: Some(temp_dir.to_string_lossy().to_string()),
+                connections: Some(2),
+                category: Some("Archives".to_string()),
+                expected_hash: None,
+                use_ytdlp: Some(false),
+                headers: None,
+                start_paused: Some(true),
+            })
+            .await
+            .unwrap();
+        assert_eq!(later.status, "paused");
+        let _ = engine.cancel_download(&later.id, true).await;
+
+        // 3. Verify Dynamic Work-Stealing splits the slow chunk (> 2 chunks) and produces exact SHA-256
+        let added = engine
+            .add_download(AddDownloadRequest {
+                url,
+                filename: Some("steal_test.iso".to_string()),
+                save_dir: Some(temp_dir.to_string_lossy().to_string()),
+                connections: Some(2),
+                category: Some("Archives".to_string()),
+                expected_hash: Some(expected_sha256.clone()),
+                use_ytdlp: Some(false),
+                headers: None,
+                start_paused: Some(false),
+            })
+            .await
+            .unwrap();
+
+        let mut finished = None;
+        for _ in 0..80 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if let Some(d) = engine
+                .get_downloads()
+                .await
+                .into_iter()
+                .find(|x| x.id == added.id)
+            {
+                if d.status == "completed" || d.status == "error" {
+                    finished = Some(d);
+                    break;
+                }
+            }
+        }
+
+        let item = finished.expect("download should complete");
+        assert_eq!(item.status, "completed", "error: {:?}", item.error);
+        assert!(
+            item.chunks.len() > 2,
+            "expected dynamic work-stealing to split slow chunk, got {} chunks",
+            item.chunks.len()
+        );
+        let hash_res = engine.verify_file_hash(&item.id).await.unwrap();
+        assert_eq!(hash_res.sha256, expected_sha256);
+        assert_eq!(hash_res.matched, Some(true));
+
+        let _ = engine.cancel_download(&item.id, true).await;
         let _ = std::fs::remove_dir_all(&temp_dir);
         server_task.abort();
     }

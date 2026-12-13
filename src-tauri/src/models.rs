@@ -55,6 +55,27 @@ pub struct AddDownloadRequest {
     pub expected_hash: Option<String>,
     pub use_ytdlp: Option<bool>,
     pub headers: Option<HashMap<String, String>>,
+    #[serde(default)]
+    pub start_paused: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeUrlResult {
+    pub url: String,
+    pub filename: String,
+    pub total_size: Option<u64>,
+    pub resumable: bool,
+    pub category: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IncomingBrowserDownload {
+    pub url: String,
+    pub filename: Option<String>,
+    pub headers: Option<HashMap<String, String>>,
+    pub is_media: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
