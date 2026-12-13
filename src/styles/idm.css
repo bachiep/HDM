@@ -850,3 +850,59 @@
   border-top: 1px solid var(--idm-border);
 }
 
+/* ── Compact Tabbed IDM Settings Dialog (Zero Clipping) ────────────────── */
+.idm-settings-dialog {
+  width: 540px !important;
+  max-width: 94vw !important;
+  max-height: 86vh !important;
+  display: flex !important;
+  flex-direction: column !important;
+  overflow: hidden !important;
+  border-radius: 8px !important;
+}
+
+.idm-settings-tabs {
+  display: flex;
+  gap: 2px;
+  padding: 0 16px;
+  background: var(--idm-toolbar-bg);
+  border-bottom: 1px solid var(--idm-border);
+  flex-shrink: 0;
+}
+
+.idm-tab-btn {
+  padding: 8px 12px;
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--idm-text-muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.idm-tab-btn:hover {
+  color: var(--idm-text);
+}
+
+.idm-tab-btn.active {
+  color: var(--idm-accent);
+  border-bottom-color: var(--idm-accent);
+  font-weight: 600;
+}
+
+.idm-settings-form {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.idm-settings-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 14px 16px !important;
+}
+
+

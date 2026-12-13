@@ -425,20 +425,12 @@ function sendDownloadToHdm({
     return { ok: false, error: "Authentication failed" };
   }
 
-  // Try connecting immediately and queue briefly if connecting
-  if (connectionState === "connecting" || connectionState === "authenticating") {
-    pendingQueue.push(payload);
-    if (!silent) {
-      notify("notifSentTitle", "notifSentBody", [finalFilename]);
-    }
-    return { ok: true, queued: true };
+  // Queue payload and connect immediately (handles MV3 service worker wake-from-idle cleanly)
+  pendingQueue.push(payload);
+  if (connectionState !== "connecting" && connectionState !== "authenticating") {
+    connectWebSocket();
   }
-
-  connectWebSocket();
-  if (!silent) {
-    notify("notifDisconnectedTitle", "notifDisconnectedBody");
-  }
-  return { ok: false, error: "HDM desktop app is not connected" };
+  return { ok: true, queued: true };
 }
 
 function sendAllTabMedia(tabId, referrer = "", pageTitle = "") {
@@ -670,19 +662,42 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   }
 });
 
-// Intercept browser downloads
-chrome.downloads.onCreated.addListener((downloadItem) => {
-  if (!config.autoIntercept) return;
-  if (connectionState !== "connected") return;
+const interceptedDownloadIds = new Set();
+
+function tryInterceptBrowserDownload(downloadItem, resolvedFilename) {
+  if (!config.autoIntercept) return false;
+  if (interceptedDownloadIds.has(downloadItem.id)) return true;
 
   const targetUrl = downloadItem.finalUrl || downloadItem.url;
-  if (!isValidHttpUrl(targetUrl)) return;
+  if (!isValidHttpUrl(targetUrl)) return false;
 
-  const filename = downloadItem.filename
-    ? downloadItem.filename.split(/[\\/]/).pop()
-    : extractFilenameFromUrl(targetUrl);
+  const filename = (
+    resolvedFilename ||
+    (downloadItem.filename ? downloadItem.filename.split(/[\\/]/).pop() : "") ||
+    extractFilenameFromUrl(targetUrl)
+  ).trim();
 
-  if (!matchesInterceptExtension(targetUrl, filename)) return;
+  const mime = String(downloadItem.mime || "").toLowerCase();
+  const isBinaryMime =
+    mime.startsWith("application/octet-stream") ||
+    mime.startsWith("application/zip") ||
+    mime.startsWith("application/x-zip") ||
+    mime.startsWith("application/x-rar") ||
+    mime.startsWith("application/x-7z") ||
+    mime.startsWith("application/x-msdownload") ||
+    mime.startsWith("application/pdf") ||
+    mime.startsWith("video/") ||
+    mime.startsWith("audio/");
+
+  if (!matchesInterceptExtension(targetUrl, filename) && !isBinaryMime) {
+    return false;
+  }
+
+  interceptedDownloadIds.add(downloadItem.id);
+  if (interceptedDownloadIds.size > 200) {
+    const first = interceptedDownloadIds.values().next().value;
+    if (first !== undefined) interceptedDownloadIds.delete(first);
+  }
 
   const headers = getCachedHeadersForUrl(targetUrl, downloadItem.referrer);
   const res = sendDownloadToHdm({
@@ -690,14 +705,32 @@ chrome.downloads.onCreated.addListener((downloadItem) => {
     filename,
     headers,
     isMedia: false,
+    silent: true,
   });
 
   if (res.ok) {
     chrome.downloads.cancel(downloadItem.id, () => {
       chrome.downloads.erase({ id: downloadItem.id }, () => {});
     });
+    return true;
   }
+  return false;
+}
+
+// Intercept browser downloads both onCreated (fast URL match) and onDeterminingFilename
+// (after Chrome/Edge resolves Content-Disposition filename & MIME type, like GitHub/GDrive/CDNs)
+chrome.downloads.onCreated.addListener((downloadItem) => {
+  tryInterceptBrowserDownload(downloadItem, "");
 });
+
+if (chrome.downloads && chrome.downloads.onDeterminingFilename) {
+  chrome.downloads.onDeterminingFilename.addListener((downloadItem, suggest) => {
+    const intercepted = tryInterceptBrowserDownload(downloadItem, downloadItem.filename || "");
+    if (!intercepted && typeof suggest === "function") {
+      suggest();
+    }
+  });
+}
 
 // Context menu handler
 chrome.contextMenus.onClicked.addListener((info, tab) => {
@@ -915,10 +948,27 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 });
 
 // Lifecycle bootstrap
+async function reinjectContentScriptIntoOpenTabs() {
+  if (!chrome.scripting || !chrome.tabs) return;
+  try {
+    const tabs = await chrome.tabs.query({ url: ["http://*/*", "https://*/*"] });
+    for (const tab of tabs) {
+      if (typeof tab.id === "number") {
+        chrome.scripting
+          .executeScript({ target: { tabId: tab.id }, files: ["content.js"] })
+          .catch(() => {});
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
 chrome.runtime.onInstalled.addListener(async () => {
   await loadConfig();
   setupContextMenus();
   connectWebSocket();
+  reinjectContentScriptIntoOpenTabs();
 });
 
 chrome.runtime.onStartup.addListener(async () => {
@@ -927,7 +977,7 @@ chrome.runtime.onStartup.addListener(async () => {
   connectWebSocket();
 });
 
-// Clicking toolbar icon acts silently like IDM (no popup): toggle auto-intercept or reconnect
+// Clicking toolbar icon never accidentally disables interception; reconnects if offline
 if (chrome.action && chrome.action.onClicked) {
   chrome.action.onClicked.addListener(() => {
     if (connectionState !== "connected") {
@@ -935,16 +985,9 @@ if (chrome.action && chrome.action.onClicked) {
       autoPairAttempted = false;
       reconnectAttempts = 0;
       connectWebSocket();
-      return;
+    } else {
+      sendPing();
     }
-    config.autoIntercept = !config.autoIntercept;
-    chrome.storage.local.set(config).catch(() => {});
-    chrome.action
-      .setBadgeText({ text: config.autoIntercept ? "" : "OFF" })
-      .catch(() => {});
-    chrome.action
-      .setBadgeBackgroundColor({ color: "#64748b" })
-      .catch(() => {});
   });
 }
 
