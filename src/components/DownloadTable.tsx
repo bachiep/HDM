@@ -96,13 +96,10 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
   t,
 }) => {
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
-  const [showDetailsForId, setShowDetailsForId] = useState<string | null>(null);
   const selectedItem = items.find((i) => i.id === selectedId) ?? null;
   const showStrip =
     selectedItem !== null &&
-    (selectedItem.status === "downloading" ||
-      selectedItem.status === "verifying" ||
-      showDetailsForId === selectedItem.id);
+    (selectedItem.status === "downloading" || selectedItem.status === "verifying");
 
   const statusText = (item: DownloadItem): string => {
     const pct = getItemProgressPercent(item);
@@ -410,7 +407,7 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
           <button
             type="button"
             onClick={() => {
-              setShowDetailsForId((prev) => (prev === ctxMenu.item.id ? null : ctxMenu.item.id));
+              onOpenProgress(ctxMenu.item.id);
               setCtxMenu(null);
             }}
           >

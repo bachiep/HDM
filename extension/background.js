@@ -386,6 +386,32 @@ function getCachedHeadersForUrl(url, fallbackReferrer) {
   return out;
 }
 
+function sendViaNativeHost(payload) {
+  return new Promise((resolve) => {
+    if (!chrome.runtime || typeof chrome.runtime.sendNativeMessage !== "function") {
+      resolve({ ok: false, error: "nativeMessaging unavailable" });
+      return;
+    }
+    try {
+      chrome.runtime.sendNativeMessage("com.bachiep.hdm", payload, (resp) => {
+        if (chrome.runtime.lastError || !resp || !resp.ok) {
+          resolve({
+            ok: false,
+            error: chrome.runtime.lastError?.message || resp?.error || "Native host failed",
+          });
+        } else {
+          // Reconnect WS shortly since HDM desktop is now running
+          reconnectAttempts = 0;
+          setTimeout(() => connectWebSocket(), 500);
+          resolve({ ok: true, via: "native" });
+        }
+      });
+    } catch (err) {
+      resolve({ ok: false, error: String(err?.message || err) });
+    }
+  });
+}
+
 function sendDownloadToHdm({
   url,
   filename = "",
@@ -418,19 +444,17 @@ function sendDownloadToHdm({
     }
   }
 
-  if (connectionState === "auth_failed") {
-    if (!silent) {
-      notify("notifAuthFailedTitle", "notifAuthFailedBody");
+  // HDM is offline or WS is asleep: wake HDM via Chrome/Edge Native Messaging host (like IDMMsgHost)
+  sendViaNativeHost(payload).then((nativeRes) => {
+    if (nativeRes.ok) {
+      if (!silent) {
+        notify("notifSentTitle", "notifSentBody", [finalFilename]);
+      }
+    } else if (!silent) {
+      notify("notifDisconnectedTitle", "notifDisconnectedBody");
     }
-    return { ok: false, error: "Authentication failed" };
-  }
-
-  // Queue payload and connect immediately (handles MV3 service worker wake-from-idle cleanly)
-  pendingQueue.push(payload);
-  if (connectionState !== "connecting" && connectionState !== "authenticating") {
-    connectWebSocket();
-  }
-  return { ok: true, queued: true };
+  });
+  return { ok: true, via: "native_pending" };
 }
 
 function sendAllTabMedia(tabId, referrer = "", pageTitle = "") {
@@ -700,20 +724,35 @@ function tryInterceptBrowserDownload(downloadItem, resolvedFilename) {
   }
 
   const headers = getCachedHeadersForUrl(targetUrl, downloadItem.referrer);
-  const res = sendDownloadToHdm({
+  const payload = {
+    type: "add_download",
     url: targetUrl,
     filename,
     headers,
     isMedia: false,
-    silent: true,
-  });
+  };
 
-  if (res.ok) {
-    chrome.downloads.cancel(downloadItem.id, () => {
-      chrome.downloads.erase({ id: downloadItem.id }, () => {});
-    });
-    return true;
+  // Path 1: WS is already connected -> send immediately and take over download cleanly
+  if (ws && ws.readyState === WebSocket.OPEN && connectionState === "connected") {
+    try {
+      ws.send(JSON.stringify(payload));
+      chrome.downloads.cancel(downloadItem.id, () => {
+        chrome.downloads.erase({ id: downloadItem.id }, () => {});
+      });
+      return true;
+    } catch {
+      return false;
+    }
   }
+
+  // Path 2: HDM is closed -> auto-launch HDM via Native Messaging; ONLY cancel Edge download if HDM accepted it!
+  sendViaNativeHost(payload).then((nativeRes) => {
+    if (nativeRes.ok) {
+      chrome.downloads.cancel(downloadItem.id, () => {
+        chrome.downloads.erase({ id: downloadItem.id }, () => {});
+      });
+    }
+  });
   return false;
 }
 

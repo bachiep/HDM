@@ -4,6 +4,7 @@ pub mod grabber;
 pub mod hasher;
 pub mod media_parser;
 pub mod models;
+pub mod native_host;
 pub mod shell_ext;
 pub mod storage;
 pub mod turbocopy;

@@ -376,7 +376,9 @@ export const App: React.FC = () => {
 
   const handleAddDownload = async (req: AddDownloadRequest) => {
     const item = await addDownload(req);
+    seenDownloadIdsRef.current.add(item.id);
     setSelectedId(item.id);
+    setProgressModalId(item.id);
     pushToast(t("toastAdded"), "success");
   };
 

@@ -189,6 +189,10 @@ impl WsBridge {
                     }
                     if is_extension_origin(origin_str) {
                         ext_flag.store(true, Ordering::Relaxed);
+                        let orig_owned = origin_str.to_string();
+                        std::thread::spawn(move || {
+                            let _ = crate::native_host::register_for_origin(&orig_owned);
+                        });
                     }
                 }
                 Ok(response)
