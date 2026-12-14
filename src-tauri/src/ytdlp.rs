@@ -285,6 +285,15 @@ pub fn resolve_safe_format_selector(
             }
         }
     }
+    if has_ffmpeg && !audio_only {
+        if let Some(fmt) = requested_fmt.map(str::trim).filter(|s| !s.is_empty()) {
+            if fmt == "b[ext=mp4]/b" {
+                return Ok(Some(
+                    "b[ext=mp4]/bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b".to_string(),
+                ));
+            }
+        }
+    }
     Ok(requested_fmt
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1533,14 +1542,25 @@ where
 
     let stderr_handle = tokio::spawn(async move {
         let mut reader = BufReader::new(stderr).lines();
+        let mut error_lines = Vec::new();
         let mut last_lines = Vec::new();
         while let Ok(Some(line)) = reader.next_line().await {
+            if line.trim_start().starts_with("ERROR:") {
+                if error_lines.len() >= 4 {
+                    error_lines.remove(0);
+                }
+                error_lines.push(line.clone());
+            }
             if last_lines.len() >= 10 {
                 last_lines.remove(0);
             }
             last_lines.push(line);
         }
-        last_lines.join("\n")
+        if !error_lines.is_empty() {
+            error_lines.join("\n")
+        } else {
+            last_lines.join("\n")
+        }
     });
 
     let mut stdout_lines = BufReader::new(stdout).lines();
