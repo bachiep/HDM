@@ -49,6 +49,18 @@ interface StandaloneConfirmWindowProps {
   promptId: string;
 }
 
+function formatVideoDuration(secs: number | null | undefined): string | null {
+  if (!secs || !Number.isFinite(secs) || secs <= 0) return null;
+  const total = Math.floor(secs);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) {
+    return `${h}:${m.toString().padStart(2, "0")}:${s.toString().padStart(2, "0")}`;
+  }
+  return `${m}:${s.toString().padStart(2, "0")}`;
+}
+
 export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = ({
   promptId,
 }) => {
@@ -397,6 +409,22 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
             {/* XGetter-Class Smart Media Options (ONLY shown for media platform URLs) */}
             {isMediaUrl && (
               <>
+                {mediaProbe &&
+                  (mediaProbe.uploader || formatVideoDuration(mediaProbe.durationSecs)) && (
+                    <div className="idm-media-meta-strip tnum">
+                      {mediaProbe.uploader && (
+                        <span className="idm-media-uploader">{mediaProbe.uploader}</span>
+                      )}
+                      {mediaProbe.uploader &&
+                        formatVideoDuration(mediaProbe.durationSecs) && (
+                          <span>·</span>
+                        )}
+                      {formatVideoDuration(mediaProbe.durationSecs) && (
+                        <span>{formatVideoDuration(mediaProbe.durationSecs)}</span>
+                      )}
+                    </div>
+                  )}
+
                 <div className="idm-confirm-row-2">
                   <div className="idm-confirm-row">
                     <label className="idm-confirm-label" htmlFor="sc-quality">

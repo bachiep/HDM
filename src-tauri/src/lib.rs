@@ -263,6 +263,17 @@ async fn convert_local_media(
 }
 
 #[tauri::command]
+async fn test_cookie_source(cookie_source: String) -> Result<String, String> {
+    ytdlp::test_cookie_source(&cookie_source).await
+}
+
+#[tauri::command]
+async fn get_available_encoders(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    let ffmpeg_path = state.engine.get_settings().await.ffmpeg_path;
+    media_tools::get_available_encoders(&ffmpeg_path).await
+}
+
+#[tauri::command]
 async fn check_media_tools(state: State<'_, AppState>) -> Result<MediaToolsStatus, String> {
     let configured_ffmpeg = state.engine.get_settings().await.ffmpeg_path;
     tokio::task::spawn_blocking(move || {
@@ -720,7 +731,9 @@ pub fn run() {
             install_ffmpeg_local,
             download_subtitle_only,
             convert_subtitle_file,
-            convert_local_media
+            convert_local_media,
+            test_cookie_source,
+            get_available_encoders
         ])
         .run(tauri::generate_context!())
         .expect("error while running HDM application");

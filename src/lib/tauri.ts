@@ -713,6 +713,21 @@ export async function convertLocalMedia(req: {
   return req.inputPath.replace(/\.[^.]+$/, `_converted.${req.outputFormat}`);
 }
 
+export async function testCookieSource(cookieSource: string): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>("test_cookie_source", { cookieSource });
+  }
+  await new Promise((r) => window.setTimeout(r, 400));
+  return `Cookies valid (${cookieSource})`;
+}
+
+export async function getAvailableEncoders(): Promise<string[]> {
+  if (isTauriRuntime()) {
+    return invoke<string[]>("get_available_encoders");
+  }
+  return ["libx264"];
+}
+
 export async function checkMediaTools(): Promise<MediaToolsStatus> {
   if (isTauriRuntime()) {
     return invoke<MediaToolsStatus>("check_media_tools");

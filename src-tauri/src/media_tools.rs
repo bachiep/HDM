@@ -321,6 +321,106 @@ pub async fn download_subtitle_only(
     Ok(created)
 }
 
+/// Builds FFmpeg CLI arguments, using `-c copy` for fast lossless stream-copy trim
+/// when input/output extensions match and no audio bitrate re-encode is requested.
+pub fn build_ffmpeg_args(
+    in_path: &Path,
+    out_path: &Path,
+    out_fmt: &str,
+    bitrate: Option<&str>,
+    trim_start: Option<&str>,
+    trim_end: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec!["-y".to_string()];
+    if let Some(s) = trim_start {
+        args.push("-ss".to_string());
+        args.push(s.to_string());
+    }
+    if let Some(e) = trim_end {
+        args.push("-to".to_string());
+        args.push(e.to_string());
+    }
+    args.push("-i".to_string());
+    args.push(in_path.to_string_lossy().to_string());
+
+    let in_ext = in_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let same_ext = !in_ext.is_empty() && in_ext == out_fmt;
+    let is_trim = trim_start.is_some() || trim_end.is_some();
+    let is_audio_only = matches!(out_fmt, "mp3" | "m4a" | "wav" | "flac" | "ogg");
+
+    if same_ext && is_trim && bitrate.is_none() && out_fmt != "gif" {
+        args.push("-c".to_string());
+        args.push("copy".to_string());
+    } else if is_audio_only {
+        args.push("-vn".to_string());
+        if let Some(br) = bitrate {
+            args.push("-b:a".to_string());
+            args.push(br.to_string());
+        }
+    } else if out_fmt == "gif" {
+        args.push("-vf".to_string());
+        args.push("fps=15,scale=640:-1:flags=lanczos".to_string());
+    } else if let Some(br) = bitrate {
+        args.push("-b:a".to_string());
+        args.push(br.to_string());
+    }
+
+    args.push(out_path.to_string_lossy().to_string());
+    args
+}
+
+pub fn parse_available_encoders(stdout: &str) -> Vec<String> {
+    const TARGET_ENCODERS: &[&str] = &[
+        "h264_nvenc",
+        "hevc_nvenc",
+        "h264_qsv",
+        "hevc_qsv",
+        "h264_amf",
+        "hevc_amf",
+        "libx264",
+        "libx265",
+    ];
+    let mut found = Vec::new();
+    for &enc in TARGET_ENCODERS {
+        if stdout
+            .lines()
+            .any(|l| l.split_whitespace().nth(1) == Some(enc))
+        {
+            found.push(enc.to_string());
+        }
+    }
+    found
+}
+
+pub async fn get_available_encoders(configured_ffmpeg: &str) -> Result<Vec<String>, String> {
+    let Some(ffmpeg_exe) = resolve_ffmpeg_path(configured_ffmpeg) else {
+        return Ok(Vec::new());
+    };
+    let mut cmd = Command::new(ffmpeg_exe);
+    cmd.arg("-hide_banner")
+        .arg("-encoders")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = tokio::time::timeout(Duration::from_secs(10), cmd.output())
+        .await
+        .map_err(|_| "FFmpeg encoder query timed out".to_string())?
+        .map_err(|e| format!("Failed spawning ffmpeg: {}", e))?;
+    if !out.status.success() {
+        return Ok(Vec::new());
+    }
+    Ok(parse_available_encoders(&String::from_utf8_lossy(&out.stdout)))
+}
+
 /// Converts or trims a local media file using FFmpeg.
 pub async fn convert_local_media(
     input_path: String,
@@ -364,30 +464,17 @@ pub async fn convert_local_media(
         .transpose()?;
 
     let out_path = unique_sibling_path(&in_path, Some("_converted"), &fmt);
-    let is_audio_only = matches!(fmt.as_str(), "mp3" | "m4a" | "wav" | "flac" | "ogg");
+    let args = build_ffmpeg_args(
+        &in_path,
+        &out_path,
+        &fmt,
+        bitrate.as_deref(),
+        start.as_deref(),
+        end.as_deref(),
+    );
 
     let mut cmd = Command::new(&ffmpeg_exe);
-    cmd.arg("-y");
-    if let Some(ref s) = start {
-        cmd.arg("-ss").arg(s);
-    }
-    if let Some(ref e) = end {
-        cmd.arg("-to").arg(e);
-    }
-    cmd.arg("-i").arg(&in_path);
-
-    if is_audio_only {
-        cmd.arg("-vn");
-        if let Some(ref br) = bitrate {
-            cmd.arg("-b:a").arg(br);
-        }
-    } else if fmt == "gif" {
-        cmd.arg("-vf").arg("fps=15,scale=640:-1:flags=lanczos");
-    } else if let Some(ref br) = bitrate {
-        cmd.arg("-b:a").arg(br);
-    }
-
-    cmd.arg(&out_path);
+    cmd.args(&args);
     cmd.stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -452,6 +539,33 @@ mod tests {
         assert_eq!(validate_subtitle_target_format("srt", false).unwrap(), "srt");
         assert!(validate_subtitle_target_format("txt", false).is_err());
         assert_eq!(validate_subtitle_target_format("txt", true).unwrap(), "txt");
+    }
+
+    #[test]
+    fn test_build_ffmpeg_args_fast_stream_copy_trim_vs_reencode() {
+        let in_mp4 = Path::new("C:\\Videos\\clip.mp4");
+        let out_mp4 = Path::new("C:\\Videos\\clip_converted.mp4");
+        let copy_args = build_ffmpeg_args(in_mp4, out_mp4, "mp4", None, Some("00:10"), Some("00:30"));
+        assert!(copy_args.windows(2).any(|w| w == ["-c", "copy"]));
+        assert!(copy_args.windows(2).any(|w| w == ["-ss", "00:10"]));
+        assert!(copy_args.windows(2).any(|w| w == ["-to", "00:30"]));
+
+        // Changing format to mkv or adding bitrate disables -c copy
+        let out_mkv = Path::new("C:\\Videos\\clip_converted.mkv");
+        let reencode_args = build_ffmpeg_args(in_mp4, out_mkv, "mkv", None, Some("00:10"), None);
+        assert!(!reencode_args.contains(&"copy".to_string()));
+
+        let out_mp3 = Path::new("C:\\Videos\\clip_converted.mp3");
+        let audio_args = build_ffmpeg_args(in_mp4, out_mp3, "mp3", Some("320k"), None, None);
+        assert!(audio_args.contains(&"-vn".to_string()));
+        assert!(audio_args.windows(2).any(|w| w == ["-b:a", "320k"]));
+    }
+
+    #[test]
+    fn test_parse_available_encoders() {
+        let sample = " V..... libx264              libx264 H.264\n V..... h264_nvenc           NVIDIA NVENC H.264\n A..... aac                  AAC\n";
+        let encs = parse_available_encoders(sample);
+        assert_eq!(encs, vec!["h264_nvenc", "libx264"]);
     }
 
     #[tokio::test]

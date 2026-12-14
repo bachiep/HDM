@@ -1078,6 +1078,24 @@
 }
 
 /* ── v2.1.0 Smart Media Picker inside StandaloneConfirmWindow ──────────── */
+.idm-media-meta-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--idm-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.idm-media-uploader {
+  font-weight: 600;
+  color: var(--idm-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .idm-media-inline-row {
   display: flex;
   align-items: center;

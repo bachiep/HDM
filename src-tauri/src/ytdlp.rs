@@ -156,11 +156,135 @@ pub fn validate_cookie_source(raw: &str) -> Result<Option<CookieArg>, String> {
     ) {
         return Ok(Some(CookieArg::Browser(lower)));
     }
-    let p = PathBuf::from(trimmed);
+    let path_str = trimmed
+        .strip_prefix("file:")
+        .or_else(|| trimmed.strip_prefix("FILE:"))
+        .unwrap_or(trimmed)
+        .trim();
+    if path_str.is_empty() || path_str.starts_with('-') {
+        return Err("Invalid cookie file path".to_string());
+    }
+    let p = PathBuf::from(path_str);
     if p.is_file() {
         return Ok(Some(CookieArg::File(p)));
     }
     Err(format!("Unsupported or missing cookie source '{}'", trimmed))
+}
+
+/// Validates a Netscape `cookies.txt` file and returns the number of cookie entries.
+pub fn validate_netscape_cookies_file(path: &Path) -> Result<usize, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|_| format!("Cookies file not found: {}", path.display()))?;
+    if !meta.is_file() || meta.len() > 5 * 1024 * 1024 {
+        return Err("Cookies file is invalid or exceeds 5 MiB".to_string());
+    }
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| format!("Failed reading cookies file: {}", e))?;
+    let mut count = 0usize;
+    for line in content.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = l.split('\t').collect();
+        if cols.len() >= 7 && !cols[0].is_empty() && !cols[5].is_empty() {
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return Err(
+            "File has no valid Netscape cookie rows (export using 'Get cookies.txt LOCALLY')"
+                .to_string(),
+        );
+    }
+    Ok(count)
+}
+
+/// Tests a cookie source (`edge|chrome|firefox|brave|opera` or `file:<path>`).
+pub async fn test_cookie_source(cookie_source: &str) -> Result<String, String> {
+    match validate_cookie_source(cookie_source)? {
+        None => Ok("No cookie source configured".to_string()),
+        Some(CookieArg::File(path)) => {
+            let count = validate_netscape_cookies_file(&path)?;
+            Ok(format!("Valid cookies.txt ({} cookie entries)", count))
+        }
+        Some(CookieArg::Browser(browser)) => {
+            let mut cmd = Command::new("yt-dlp");
+            cmd.arg("--cookies-from-browser")
+                .arg(&browser)
+                .arg("--simulate")
+                .arg("--no-warnings")
+                .arg("--no-playlist")
+                .arg("--socket-timeout")
+                .arg("8")
+                .arg("--")
+                .arg("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+            cmd.stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            #[cfg(target_os = "windows")]
+            {
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            let out = tokio::time::timeout(Duration::from_secs(12), cmd.output())
+                .await
+                .map_err(|_| "Cookie test timed out".to_string())?
+                .map_err(|e| format!("Failed to run yt-dlp: {}", e))?;
+            if out.status.success() {
+                Ok(format!("Browser cookies '{}' verified OK", browser))
+            } else {
+                let err = String::from_utf8_lossy(&out.stderr);
+                let err_lc = err.to_ascii_lowercase();
+                if err_lc.contains("dpapi")
+                    || err_lc.contains("decrypt")
+                    || err_lc.contains("app-bound")
+                    || err_lc.contains("could not copy")
+                {
+                    Err(format!(
+                        "Chromium App-Bound Encryption blocked '{}' cookies. Export cookies.txt and select 'cookies.txt file...'",
+                        browser
+                    ))
+                } else {
+                    Err(format!("Cookie test failed: {}", err.trim()))
+                }
+            }
+        }
+    }
+}
+
+/// Guards against `yt-dlp` downloading unmerged split streams (`.f616.mp4` + `.f251.webm`)
+/// or failing mid-way when FFmpeg is not installed.
+pub fn resolve_safe_format_selector(
+    requested_fmt: Option<&str>,
+    audio_only: bool,
+    audio_format: Option<&str>,
+    has_ffmpeg: bool,
+) -> Result<Option<String>, String> {
+    if !has_ffmpeg {
+        if audio_only {
+            let af = audio_format
+                .map(str::trim)
+                .unwrap_or("m4a")
+                .to_ascii_lowercase();
+            if af != "m4a" {
+                return Err(
+                    "FFmpeg is required for this format — click 'Install FFmpeg' in Settings -> System"
+                        .to_string(),
+                );
+            }
+        }
+        if let Some(fmt) = requested_fmt.map(str::trim).filter(|s| !s.is_empty()) {
+            if fmt.contains('+') {
+                // Fall back to single-file progressive MP4 so unmerged split files are never left behind.
+                return Ok(Some("b[ext=mp4]/b".to_string()));
+            }
+        }
+    }
+    Ok(requested_fmt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from))
 }
 
 /// Validates trim timestamp (`SS`, `MM:SS`, `HH:MM:SS`, optional `.ms`). Rejects any CLI-injection characters.
@@ -1147,6 +1271,14 @@ where
         cmd.arg("--ffmpeg-location").arg(loc);
     }
 
+    let has_ffmpeg = options.ffmpeg_location.is_some();
+    let safe_fmt = resolve_safe_format_selector(
+        options.media_format_id.as_deref(),
+        options.audio_only,
+        options.audio_format.as_deref(),
+        has_ffmpeg,
+    )?;
+
     if options.audio_only {
         let fmt = options
             .audio_format
@@ -1155,10 +1287,12 @@ where
             .filter(|f| matches!(f.to_ascii_lowercase().as_str(), "mp3" | "m4a" | "flac" | "opus" | "wav"))
             .unwrap_or("m4a");
         cmd.arg("-x").arg("--audio-format").arg(fmt.to_ascii_lowercase());
-    } else if let Some(ref fmt_id) = options.media_format_id {
+    } else if let Some(ref fmt_id) = safe_fmt {
         if let Ok(valid_fmt) = validate_media_format_id(fmt_id) {
             cmd.arg("-f").arg(valid_fmt);
-            cmd.arg("--merge-output-format").arg("mp4");
+            if has_ffmpeg {
+                cmd.arg("--merge-output-format").arg("mp4");
+            }
         }
     }
 
@@ -1332,6 +1466,54 @@ mod tests {
 
     fn u(s: &str) -> url::Url {
         url::Url::parse(s).unwrap()
+    }
+
+    #[test]
+    fn test_resolve_safe_format_selector_prevents_unmerged_splits() {
+        // Without FFmpeg, '+' mux format cleanly falls back to single progressive MP4
+        assert_eq!(
+            resolve_safe_format_selector(Some("bv*[height<=2160]+ba/b[height<=2160]"), false, None, false)
+                .unwrap()
+                .as_deref(),
+            Some("b[ext=mp4]/b")
+        );
+        // Without FFmpeg, MP3 conversion returns actionable error
+        assert!(resolve_safe_format_selector(None, true, Some("mp3"), false).is_err());
+        // Without FFmpeg, M4A audio-only is allowed
+        assert!(resolve_safe_format_selector(None, true, Some("m4a"), false).is_ok());
+        // With FFmpeg, '+' mux format and MP3 conversion are preserved
+        assert_eq!(
+            resolve_safe_format_selector(Some("bv*+ba"), false, None, true)
+                .unwrap()
+                .as_deref(),
+            Some("bv*+ba")
+        );
+        assert!(resolve_safe_format_selector(None, true, Some("mp3"), true).is_ok());
+    }
+
+    #[test]
+    fn test_netscape_cookies_file_and_file_prefix() {
+        let dir = std::env::temp_dir().join(format!("hdm_cookie_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfile = dir.join("cookies.txt");
+        std::fs::write(
+            &cfile,
+            "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t1800000000\tSID\tabc123\n.youtube.com\tTRUE\t/\tTRUE\t1800000000\tHSID\txyz789\n",
+        )
+        .unwrap();
+
+        let prefixed = format!("file:{}", cfile.to_string_lossy());
+        assert_eq!(
+            validate_cookie_source(&prefixed).unwrap(),
+            Some(CookieArg::File(cfile.clone()))
+        );
+        assert_eq!(validate_netscape_cookies_file(&cfile).unwrap(), 2);
+
+        let empty_cfile = dir.join("empty_cookies.txt");
+        std::fs::write(&empty_cfile, "# Netscape HTTP Cookie File\n").unwrap();
+        assert!(validate_netscape_cookies_file(&empty_cfile).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

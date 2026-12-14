@@ -23,7 +23,9 @@ import {
   getToolCapabilities,
   installFfmpegLocal,
   pickDirectory,
+  pickFile,
   setExplorerContextMenu,
+  testCookieSource,
 } from "../lib/tauri";
 
 interface SettingsModalProps {
@@ -53,11 +55,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [mediaTools, setMediaTools] = useState<MediaToolsStatus | null>(null);
   const [installingFfmpeg, setInstallingFfmpeg] = useState(false);
   const [updatingExplorer, setUpdatingExplorer] = useState(false);
+  const [testingCookie, setTestingCookie] = useState(false);
+  const [cookieTestResult, setCookieTestResult] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
 
   useEffect(() => {
     if (open) {
       setDraft(settings);
       setTab("engine");
+      setCookieTestResult(null);
+      setTestingCookie(false);
       void getToolCapabilities()
         .then(setCapabilities)
         .catch(() => {});
@@ -124,6 +133,32 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       onNotify?.(err instanceof Error ? err.message : String(err), "error");
     } finally {
       setInstallingFfmpeg(false);
+    }
+  };
+
+  const handlePickCookiesFile = async () => {
+    const picked = await pickFile([{ name: "Cookies", extensions: ["txt"] }]);
+    if (picked) {
+      setDraft((p) => ({ ...p, cookieSource: `file:${picked}` }));
+      setCookieTestResult(null);
+    }
+  };
+
+  const handleTestCookie = async () => {
+    const src = (draft.cookieSource ?? "").trim();
+    if (!src) return;
+    setTestingCookie(true);
+    setCookieTestResult(null);
+    try {
+      const msg = await testCookieSource(src);
+      setCookieTestResult({ ok: true, message: msg });
+    } catch (err) {
+      setCookieTestResult({
+        ok: false,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setTestingCookie(false);
     }
   };
 
@@ -296,21 +331,76 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <label className="form-label" htmlFor="set-cookies">
                     Browser Cookies (YouTube / Instagram / Facebook / TikTok)
                   </label>
-                  <select
-                    id="set-cookies"
-                    className="form-select"
-                    value={draft.cookieSource ?? ""}
-                    onChange={(e) =>
-                      setDraft((p) => ({ ...p, cookieSource: e.target.value }))
-                    }
-                  >
-                    <option value="">None</option>
-                    <option value="edge">Microsoft Edge</option>
-                    <option value="chrome">Google Chrome</option>
-                    <option value="firefox">Mozilla Firefox</option>
-                    <option value="brave">Brave</option>
-                    <option value="opera">Opera</option>
-                  </select>
+                  <div className="input-with-btn">
+                    <select
+                      id="set-cookies"
+                      className="form-select"
+                      value={
+                        (draft.cookieSource ?? "").startsWith("file:")
+                          ? "__file__"
+                          : draft.cookieSource ?? ""
+                      }
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setCookieTestResult(null);
+                        if (val === "__file__") {
+                          void handlePickCookiesFile();
+                        } else {
+                          setDraft((p) => ({ ...p, cookieSource: val }));
+                        }
+                      }}
+                    >
+                      <option value="">None</option>
+                      <option value="edge">Microsoft Edge</option>
+                      <option value="chrome">Google Chrome</option>
+                      <option value="firefox">Mozilla Firefox</option>
+                      <option value="brave">Brave</option>
+                      <option value="opera">Opera</option>
+                      <option value="__file__">cookies.txt file…</option>
+                    </select>
+                    {(draft.cookieSource ?? "").startsWith("file:") && (
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => void handlePickCookiesFile()}
+                        title="Choose cookies.txt"
+                      >
+                        <FolderOpen size={14} />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={testingCookie || !(draft.cookieSource ?? "").trim()}
+                      onClick={() => void handleTestCookie()}
+                    >
+                      {testingCookie ? (
+                        <Loader2 size={13} className="spin" />
+                      ) : (
+                        <span>Test</span>
+                      )}
+                    </button>
+                  </div>
+                  {(draft.cookieSource ?? "").startsWith("file:") && (
+                    <span className="kv-mono" style={{ fontSize: 11, opacity: 0.78 }}>
+                      {(draft.cookieSource ?? "").slice(5)}
+                    </span>
+                  )}
+                  {cookieTestResult && (
+                    <div
+                      className={
+                        cookieTestResult.ok ? "media-tool-success" : "dl-error-banner"
+                      }
+                      style={{ marginTop: 4 }}
+                    >
+                      {cookieTestResult.ok ? (
+                        <CheckCircle2 size={13} />
+                      ) : (
+                        <XCircle size={13} />
+                      )}
+                      <span>{cookieTestResult.message}</span>
+                    </div>
+                  )}
                 </div>
 
                 <div className="toggle-card">
