@@ -434,23 +434,7 @@ pub fn categorize_filename(filename: &str) -> String {
 }
 
 pub fn is_media_url(raw_url: &str) -> bool {
-    let lower = raw_url.to_ascii_lowercase();
-    if lower.contains(".m3u8") || lower.contains(".mpd") {
-        return true;
-    }
-    if let Ok(u) = Url::parse(raw_url) {
-        if let Some(host) = u.host_str() {
-            let h = host.to_ascii_lowercase();
-            return h.ends_with("youtube.com")
-                || h == "youtu.be"
-                || h.ends_with("vimeo.com")
-                || h.ends_with("twitch.tv")
-                || h.ends_with("tiktok.com")
-                || h.ends_with("dailymotion.com")
-                || h.ends_with("soundcloud.com");
-        }
-    }
-    false
+    ytdlp::is_ytdlp_url(raw_url)
 }
 
 /// Splits `total_size` bytes into up to `connections` contiguous inclusive byte ranges `[start, end]`.
@@ -899,6 +883,19 @@ impl DownloadEngine {
             // Fail fast instead of creating a download that yt-dlp would "finish" with 0 bytes.
             ytdlp::validate_media_target(&parsed_url)?;
         }
+        if let Some(ref ts) = req.trim_start {
+            if !ts.trim().is_empty() {
+                ytdlp::validate_trim_timestamp(ts)?;
+            }
+        }
+        if let Some(ref te) = req.trim_end {
+            if !te.trim().is_empty() {
+                ytdlp::validate_trim_timestamp(te)?;
+            }
+        }
+        if let Some(ref cs) = req.cookie_source {
+            ytdlp::validate_cookie_source(cs)?;
+        }
         let connections = req
             .connections
             .unwrap_or(settings.default_connections)
@@ -996,6 +993,13 @@ impl DownloadEngine {
             segmented: false,
             speed_limit_kbps: None,
             direct_url: None,
+            media_format_id: req.media_format_id,
+            audio_only: req.audio_only,
+            audio_format: req.audio_format,
+            subtitle_lang: req.subtitle_lang,
+            trim_start: req.trim_start,
+            trim_end: req.trim_end,
+            cookie_source: req.cookie_source,
         };
 
         {
@@ -1353,18 +1357,39 @@ impl DownloadEngine {
         id: &str,
         control_rx: watch::Receiver<ControlSignal>,
     ) -> Result<ControlSignal, String> {
-        let (url, save_path, headers, speed_limit_kbps) = {
+        let (url, save_path, headers, speed_limit_kbps, ytdlp_opts) = {
             let list = self.downloads.read().await;
             let item = list
                 .iter()
                 .find(|d| d.id == id)
                 .ok_or_else(|| "Download not found".to_string())?;
-            let global = self.settings.read().await.speed_limit_kbps;
+            let cfg = self.settings.read().await;
+            let cookie = item
+                .cookie_source
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .or_else(|| {
+                    let s = cfg.cookie_source.trim();
+                    if s.is_empty() { None } else { Some(s.to_string()) }
+                });
+            let opts = ytdlp::YtdlpOptions {
+                media_format_id: item.media_format_id.clone(),
+                audio_only: item.audio_only.unwrap_or(false),
+                audio_format: item.audio_format.clone(),
+                subtitle_lang: item.subtitle_lang.clone(),
+                trim_start: item.trim_start.clone(),
+                trim_end: item.trim_end.clone(),
+                cookie_source: cookie,
+                ffmpeg_location: ytdlp::resolve_ffmpeg_path(&cfg.ffmpeg_path),
+            };
             (
                 item.url.clone(),
                 PathBuf::from(&item.save_path),
                 item.headers.clone(),
-                effective_limit_kbps(global, item.speed_limit_kbps),
+                effective_limit_kbps(cfg.speed_limit_kbps, item.speed_limit_kbps),
+                opts,
             )
         };
 
@@ -1383,10 +1408,22 @@ impl DownloadEngine {
             }
         }
 
-        // Try resolving direct HTTP(S) media stream first so YouTube/video downloads use
-        // HDM's 8-connection HTTP Range engine (with live chunks, work-stealing, and pause/resume).
-        if media_parser::manifest_kind_from_url(&url).is_none() {
-            if let Ok(Some(stream)) = ytdlp::resolve_direct_stream(&url, headers.as_ref()).await {
+        // Only route through 8-connection HTTP Range engine when user didn't request
+        // muxed high-res / audio conversion / subtitles / trimming.
+        let wants_direct = !ytdlp_opts.audio_only
+            && ytdlp_opts.subtitle_lang.as_deref().is_none_or(|s| s.trim().is_empty())
+            && ytdlp_opts.trim_start.as_deref().is_none_or(|s| s.trim().is_empty())
+            && ytdlp_opts.trim_end.as_deref().is_none_or(|s| s.trim().is_empty())
+            && ytdlp_opts
+                .media_format_id
+                .as_deref()
+                .is_none_or(|f| f.trim().is_empty() || f == "b[ext=mp4]/b" || f == "best");
+
+        if wants_direct && media_parser::manifest_kind_from_url(&url).is_none() {
+            if let Ok(Some(stream)) =
+                ytdlp::resolve_direct_stream(&url, headers.as_ref(), ytdlp_opts.cookie_source.as_deref())
+                    .await
+            {
                 let target_conns = self
                     .settings
                     .read()
@@ -1448,6 +1485,7 @@ impl DownloadEngine {
             desired_name.as_deref(),
             headers.as_ref(),
             speed_limit_kbps,
+            &ytdlp_opts,
             control_rx,
             move |upd| {
                 if let Ok(mut list) = downloads_ref.try_write() {
@@ -2882,6 +2920,7 @@ mod tests {
                 use_ytdlp: Some(false),
                 headers: None,
                 start_paused: None,
+            ..Default::default()
             })
             .await
             .unwrap();
@@ -2933,6 +2972,7 @@ mod tests {
                 use_ytdlp: Some(false),
                 headers: None,
                 start_paused: None,
+            ..Default::default()
             })
             .await
             .unwrap();
@@ -3047,6 +3087,7 @@ mod tests {
                 use_ytdlp: Some(false),
                 headers: None,
                 start_paused: None,
+            ..Default::default()
             })
             .await
             .unwrap();
@@ -3189,6 +3230,7 @@ mod tests {
                     use_ytdlp: Some(false),
                     headers: None,
                     start_paused: None,
+            ..Default::default()
                 })
                 .await
                 .unwrap();
@@ -3324,6 +3366,7 @@ mod tests {
             use_ytdlp: Some(false),
             headers: None,
             start_paused: None,
+            ..Default::default()
         };
 
         let added = engine.add_download(req).await.unwrap();
@@ -3475,6 +3518,7 @@ mod tests {
             use_ytdlp: Some(false),
             headers: None,
             start_paused: None,
+            ..Default::default()
         };
 
         let added = engine.add_download(req).await.unwrap();
@@ -3606,6 +3650,7 @@ mod tests {
             use_ytdlp: Some(false),
             headers: None,
             start_paused: None,
+            ..Default::default()
         };
 
         let added = engine.add_download(req).await.unwrap();
@@ -3696,6 +3741,7 @@ mod tests {
             use_ytdlp: Some(false),
             headers: None,
             start_paused: None,
+            ..Default::default()
         };
         let req2 = req1.clone();
 
@@ -3767,6 +3813,7 @@ mod tests {
             use_ytdlp: Some(false),
             headers: None,
             start_paused: None,
+            ..Default::default()
         };
 
         // Call pause immediately without waiting after add_download
@@ -3891,6 +3938,7 @@ mod tests {
                 use_ytdlp: Some(false),
                 headers: None,
                 start_paused: Some(true),
+            ..Default::default()
             })
             .await
             .unwrap();
@@ -3909,6 +3957,7 @@ mod tests {
                 use_ytdlp: Some(false),
                 headers: None,
                 start_paused: Some(false),
+            ..Default::default()
             })
             .await
             .unwrap();

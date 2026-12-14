@@ -15,6 +15,10 @@
     "message": "Tải Media bằng HDM (yt-dlp)",
     "description": "Menu chuột phải tải media"
   },
+  "contextDownloadVideoOrPlaylist": {
+    "message": "Tải video / playlist bằng HDM",
+    "description": "Menu chuột phải tải liên kết video hoặc playlist"
+  },
   "contextSendAllMediaWithHdm": {
     "message": "Gửi tất cả Media trên trang sang HDM",
     "description": "Menu chuột phải gửi toàn bộ media phát hiện được"

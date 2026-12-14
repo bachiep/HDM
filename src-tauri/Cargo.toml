@@ -1,6 +1,6 @@
 [package]
 name = "hdm"
-version = "2.0.1"
+version = "2.1.0"
 description = "HDM — Hyper Download Manager: High-speed multi-connection async download manager in Rust"
 authors = ["bachiep"]
 edition = "2021"
@@ -31,6 +31,7 @@ chrono = { version = "0.4", features = ["serde"] }
 tokio-tungstenite = "0.24"
 dirs = "5"
 url = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [profile.release]
 panic = "abort"

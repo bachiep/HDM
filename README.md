@@ -3,22 +3,23 @@
 </p>
 
 <p align="center">
-  <strong>Hyper Download Manager (HDM) v2.0.0</strong> — A modern, open-source, high-speed multi-connection download manager and adaptive small-file transfer accelerator built with <strong>Rust</strong>, <strong>Tauri v2</strong>, and <strong>React + TypeScript</strong>.
+  <strong>Hyper Download Manager (HDM) v2.1.0</strong> — A modern, open-source, high-speed multi-connection download manager and adaptive small-file transfer accelerator built with <strong>Rust</strong>, <strong>Tauri v2</strong>, and <strong>React + TypeScript</strong>.
 </p>
 
 ---
 
-## Highlights (v2.0.0)
+## Highlights (v2.1.0)
 
-- **True Standalone IDM Multi-Window Architecture**: Browser captures launch `--background` silently (keeping the main window hidden) and pop up compact standalone native OS windows for **Download File Info (`540×330`)** and **Download Progress (`560×420`, 3-tab status / per-download speed limiter / options)** with live OS titlebar percentage updates.
-- **Async Multi-Connection HTTP/1.1 & HTTP/2 Engine**: Splits files into up to 32 concurrent byte-range chunks with pre-allocation, disjoint offset writes, strict `206 Partial Content` range checks, 1.5s sliding-window live speed & ETA, dynamic work-stealing, per-download + global speed limits, true Pause & Resume, **Refresh Expired Link**, and atomic JSON state persistence.
-- **Zero-Byte Output Guard & Real Video URL Resolution**: `content.js` resolves real `/watch?v=...`, `/shorts/...`, `/reel/...` links from feed cards on YouTube/Facebook/TikTok/etc. (never bare homepages), while `ytdlp.rs` and `engine.rs` reject bare homepages and verify a non-empty file exists on disk before marking any download completed.
-- **Native Pure-Rust HLS & MPEG-DASH Downloader (`media_parser.rs`) + `yt-dlp`**: Parses HLS (`.m3u8` master/media playlists + `#EXT-X-MAP`) and DASH (`.mpd` `BaseURL`, `SegmentList`, `SegmentTemplate`) natively with 6 concurrent segment workers when `yt-dlp` is absent or bypassed, plus full `yt-dlp` support for YouTube, Vimeo, Twitch, TikTok, and encrypted streams.
+- **True Standalone IDM Multi-Window Architecture**: Browser captures launch `--background` silently (keeping the main window hidden) and pop up compact standalone native OS windows for **Download File Info (`540×330`)** and **Download Progress (`560×460` / `560×285` compact, 3-tab status / per-download speed limiter / options)** with live OS titlebar percentage updates.
+- **XGetter-Class Media Engine (70+ Sites, 4K/8K, Audio, Subtitles, Trim, Playlists & 1-Click FFmpeg)**: Normal files keep the classic minimal IDM prompt, while video platform URLs (YouTube, TikTok, Douyin, Instagram, Facebook, X/Twitter, Bilibili, Vimeo, Twitch, VK, Ok.ru, etc.) automatically unlock a **Quality** selector (`Best MP4 8-Conn`, `8K/4K/2K/1080p`, `Audio M4A/MP3`), **Subtitles** (`SRT`), **Video Trimming** (`start–end`), **Playlist Batch Queueing**, **Browser Cookie Auth** (`Edge`, `Chrome`, `Firefox`, `Brave`, `Opera`), and **1-Click Local FFmpeg Install** into `%LOCALAPPDATA%\HDM\bin\`.
+- **Async Multi-Connection HTTP/1.1 & HTTP/2 Engine**: Splits files (including resolved progressive MP4 streams) into up to 32 concurrent byte-range chunks with pre-allocation, disjoint offset writes, strict `206 Partial Content` range checks, 1.5s sliding-window live speed & ETA, dynamic work-stealing, per-download + global speed limits, true Pause & Resume, **Refresh Expired Link**, and atomic JSON state persistence.
+- **Zero-Byte Output Guard & Real Video URL Resolution**: `content.js` resolves real `/watch?v=...`, `/shorts/...`, `/reel/...`, `/video/...`, `/status/...` links from feed cards (never bare homepages), while `ytdlp.rs` and `engine.rs` reject bare homepages and verify a non-empty file exists on disk before marking any download completed.
+- **Native Pure-Rust HLS & MPEG-DASH Downloader (`media_parser.rs`) + `yt-dlp`**: Parses HLS (`.m3u8` master/media playlists + `#EXT-X-MAP`) and DASH (`.mpd` `BaseURL`, `SegmentList`, `SegmentTemplate`) natively with 6 concurrent segment workers when `yt-dlp` is absent or bypassed.
 - **Site Grabber (`grabber.rs`)**: Same-host HTML crawler (depth `1–2`, capped at 2 MiB/page and 500 resources) with category/extension filters and 1-click batch queueing.
 - **Download Scheduler + System Tray + Windows Clipboard Watcher**: Local `HH:MM` active-window scheduler with post-completion actions (`notify`, `none`, `sleep`, `shutdown`), single-instance system tray (`Show HDM`, `Pause All`, `Resume All`, `Quit`, minimize-to-tray), and live clipboard URL detection banner.
 - **HDM TurboCopy (AIMD Adaptive Multi-Thread Small-File Transfer)**: Decoupled multi-reader RAM-buffered pipeline (`auto` with Win32 `GetDriveTypeW` + `GetVolumeInformationW` FAT32/exFAT/NTFS detection and AIMD writer tuning `2..=12`, `ssd`, `removable`, and `burst_tar` POSIX USTAR 0%-store sequential archiver) + Windows Explorer HKCU context menu (`Transfer with HDM TurboCopy`).
 - **Built-in Cryptographic Integrity Verification**: Single-pass streaming SHA-256 & MD5 hashing with instant match/mismatch badges against expected checksums.
-- **Chrome & Edge Manifest V3 Extension (v2.0.0)**: Native Messaging auto-launch (`--background`), automatic download interception, context menus, per-tab HLS/DASH/video/audio media sniffer, **Send All Page Media**, and 25s heartbeat ping latency over an authenticated localhost-only WebSocket bridge.
+- **Chrome & Edge Manifest V3 Extension (v2.1.0)**: Zero-error Native Messaging ping check when HDM is closed, `--background` auto-launch, automatic download interception, context menus (`Download video / playlist with HDM`), per-tab HLS/DASH/video/audio media sniffer, and **Send All Page Media**.
 - **Apple HIG Liquid Glass UI + 8 Languages**: Dark & Light themes, 60-tick throughput sparkline, per-chunk visual progress bars, tabular numerals (`tnum`), and live-switchable **English (`en`)**, **Vietnamese (`vi`)**, **Japanese (`ja`)**, **Simplified Chinese (`zh`)**, **Korean (`ko`)**, **Spanish (`es`)**, **French (`fr`)**, and **German (`de`)**.
 
 ---
@@ -47,7 +48,7 @@
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────┐
-│                    HDM Desktop App v1.1.0 (Tauri v2)                    │
+│                    HDM Desktop App v2.1.0 (Tauri v2)                    │
 ├───────────────────────────────────┬─────────────────────────────────────┤
 │   Frontend (React + TypeScript)   │      Backend (Rust + Tokio)         │
 │  • Liquid Glass UI & Dark/Light   │  • engine.rs: HTTP Range + Scheduler│
@@ -58,12 +59,12 @@
 │  • 8-Language i18n                │  • hasher.rs: Streaming SHA256/MD5  │
 │                                   │  • turbocopy.rs: AIMD + USTAR tar   │
 │           Tauri v2 IPC            │  • storage.rs: Atomic JSON state    │
-│    (21 commands + 6 events) ◄────►│  • ws_bridge.rs: 127.0.0.1 WS       │
+│    (31 commands + 7 events) ◄────►│  • ws_bridge.rs: 127.0.0.1 WS       │
 └───────────────────────────────────┴──────────────────▲──────────────────┘
                                                        │ ws://127.0.0.1:45890
                                                        │ Origin Check + 64-hex Auth
                                     ┌──────────────────┴──────────────────┐
-                                    │ Chrome / Edge MV3 Extension v1.1.0  │
+                                    │ Chrome / Edge MV3 Extension v2.1.0  │
                                     │ • Auto-intercept downloads          │
                                     │ • Context menus + Send All Media    │
                                     │ • HLS/DASH/Video/Audio sniffer      │
@@ -128,7 +129,7 @@ npm run tauri build
 
 Artifacts produced:
 - Standalone executable: `src-tauri/target/release/hdm.exe`
-- Windows NSIS installer: `src-tauri/target/release/bundle/nsis/HDM_2.0.0_x64-setup.exe`
+- Windows NSIS installer: `src-tauri/target/release/bundle/nsis/HDM_2.1.0_x64-setup.exe`
 
 ---
 

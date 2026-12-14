@@ -1,10 +1,27 @@
 import React, { useEffect, useState } from "react";
-import { CheckCircle2, FolderOpen, Settings, X, XCircle } from "lucide-react";
-import type { AppSettings, Language, SchedulerConfig, ThemeMode, ToolCapabilities } from "../types";
+import {
+  CheckCircle2,
+  FolderOpen,
+  Loader2,
+  Settings,
+  Wrench,
+  X,
+  XCircle,
+} from "lucide-react";
+import type {
+  AppSettings,
+  Language,
+  MediaToolsStatus,
+  SchedulerConfig,
+  ThemeMode,
+  ToolCapabilities,
+} from "../types";
 import type { TranslationKey } from "../i18n";
 import { LANGUAGES } from "../i18n";
 import {
+  checkMediaTools,
   getToolCapabilities,
+  installFfmpegLocal,
   pickDirectory,
   setExplorerContextMenu,
 } from "../lib/tauri";
@@ -33,6 +50,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [tab, setTab] = useState<SettingsTab>("engine");
   const [saving, setSaving] = useState(false);
   const [capabilities, setCapabilities] = useState<ToolCapabilities | null>(null);
+  const [mediaTools, setMediaTools] = useState<MediaToolsStatus | null>(null);
+  const [installingFfmpeg, setInstallingFfmpeg] = useState(false);
   const [updatingExplorer, setUpdatingExplorer] = useState(false);
 
   useEffect(() => {
@@ -41,6 +60,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setTab("engine");
       void getToolCapabilities()
         .then(setCapabilities)
+        .catch(() => {});
+      void checkMediaTools()
+        .then(setMediaTools)
         .catch(() => {});
     }
   }, [open, settings]);
@@ -76,6 +98,32 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       onNotify?.(err instanceof Error ? err.message : String(err), "error");
     } finally {
       setUpdatingExplorer(false);
+    }
+  };
+
+  const handleInstallFfmpeg = async () => {
+    setInstallingFfmpeg(true);
+    try {
+      const path = await installFfmpegLocal();
+      setMediaTools((prev) =>
+        prev
+          ? { ...prev, ffmpegAvailable: true, ffmpegPath: path }
+          : {
+              ytdlpAvailable: Boolean(capabilities?.ytdlpAvailable),
+              ytdlpVersion: null,
+              ffmpegAvailable: true,
+              ffmpegPath: path,
+            }
+      );
+      setCapabilities((prev) =>
+        prev ? { ...prev, ffmpegAvailable: true } : prev
+      );
+      setDraft((prev) => ({ ...prev, ffmpegPath: path }));
+      onNotify?.(`FFmpeg installed: ${path}`, "success");
+    } catch (err) {
+      onNotify?.(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setInstallingFfmpeg(false);
     }
   };
 
@@ -242,6 +290,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       }))
                     }
                   />
+                </div>
+
+                <div className="form-field">
+                  <label className="form-label" htmlFor="set-cookies">
+                    Browser Cookies (YouTube / Instagram / Facebook / TikTok)
+                  </label>
+                  <select
+                    id="set-cookies"
+                    className="form-select"
+                    value={draft.cookieSource ?? ""}
+                    onChange={(e) =>
+                      setDraft((p) => ({ ...p, cookieSource: e.target.value }))
+                    }
+                  >
+                    <option value="">None</option>
+                    <option value="edge">Microsoft Edge</option>
+                    <option value="chrome">Google Chrome</option>
+                    <option value="firefox">Mozilla Firefox</option>
+                    <option value="brave">Brave</option>
+                    <option value="opera">Opera</option>
+                  </select>
                 </div>
 
                 <div className="toggle-card">
@@ -480,28 +549,53 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <div className="toolbar-group">
                       <span
                         className={`mini-pill ${
-                          capabilities?.ytdlpAvailable ? "verified-ok" : "verified-fail"
+                          (mediaTools?.ytdlpAvailable ?? capabilities?.ytdlpAvailable)
+                            ? "verified-ok"
+                            : "verified-fail"
                         }`}
                       >
-                        {capabilities?.ytdlpAvailable ? (
+                        {(mediaTools?.ytdlpAvailable ?? capabilities?.ytdlpAvailable) ? (
                           <CheckCircle2 size={11} />
                         ) : (
                           <XCircle size={11} />
                         )}
-                        <span>yt-dlp</span>
+                        <span>
+                          yt-dlp
+                          {mediaTools?.ytdlpVersion ? ` ${mediaTools.ytdlpVersion}` : ""}
+                        </span>
                       </span>
                       <span
                         className={`mini-pill ${
-                          capabilities?.ffmpegAvailable ? "verified-ok" : "verified-fail"
+                          (mediaTools?.ffmpegAvailable ?? capabilities?.ffmpegAvailable)
+                            ? "verified-ok"
+                            : "verified-fail"
                         }`}
                       >
-                        {capabilities?.ffmpegAvailable ? (
+                        {(mediaTools?.ffmpegAvailable ?? capabilities?.ffmpegAvailable) ? (
                           <CheckCircle2 size={11} />
                         ) : (
                           <XCircle size={11} />
                         )}
-                        <span>ffmpeg</span>
+                        <span>FFmpeg</span>
                       </span>
+                      {!(mediaTools?.ffmpegAvailable ?? capabilities?.ffmpegAvailable) && (
+                        <button
+                          type="button"
+                          className="idm-mini-btn primary"
+                          disabled={installingFfmpeg}
+                          onClick={() => void handleInstallFfmpeg()}
+                        >
+                          {installingFfmpeg ? (
+                            <>
+                              <Loader2 size={12} className="spin" /> Installing…
+                            </>
+                          ) : (
+                            <>
+                              <Wrench size={12} /> Install FFmpeg
+                            </>
+                          )}
+                        </button>
+                      )}
                     </div>
                   </div>
                 </div>

@@ -17,7 +17,7 @@
       : "";
 
   const KNOWN_VIDEO_SITE_REGEX =
-    /(^|\.)(youtube\.com|youtu\.be|facebook\.com|fb\.watch|tiktok\.com|vimeo\.com|bilibili\.com|twitch\.tv|instagram\.com|x\.com|twitter\.com)$/i;
+    /(^|\.)(youtube\.com|youtu\.be|facebook\.com|fb\.watch|tiktok\.com|douyin\.com|iesdouyin\.com|vimeo\.com|bilibili\.com|b23\.tv|twitch\.tv|instagram\.com|x\.com|twitter\.com|dailymotion\.com|dai\.ly|reddit\.com|v\.redd\.it|soundcloud\.com|vk\.com|ok\.ru|wetv\.vip|v\.qq\.com|pinterest\.com|threads\.net|xiaohongshu\.com|xhslink\.com)$/i;
 
   function isHttpUrl(raw) {
     if (!raw || typeof raw !== "string") return false;
@@ -79,7 +79,12 @@
       const u = new URL(rawUrl);
       const path = u.pathname || "/";
       if (isKnownVideoSite(u.hostname)) {
-        return (path === "/" || path === "") && !u.searchParams.get("v");
+        const hasVideoParam = Boolean(
+          u.searchParams.get("v") ||
+            u.searchParams.get("list") ||
+            u.searchParams.get("modal_id")
+        );
+        return (path === "/" || path === "") && !hasVideoParam;
       }
       return false;
     } catch {
@@ -150,12 +155,13 @@
     const host = loc.hostname.toLowerCase();
     const path = loc.pathname || "/";
 
-    // 1. YouTube
+    // 1. YouTube (/watch, /shorts, /live, /playlist?list=...)
     if (host.endsWith("youtube.com") || host === "youtu.be") {
       if (
         (path === "/watch" && loc.searchParams.get("v")) ||
         path.startsWith("/shorts/") ||
         path.startsWith("/live/") ||
+        (path === "/playlist" && loc.searchParams.get("list")) ||
         (host === "youtu.be" && path.length > 1)
       ) {
         return { url: loc.href, title: cleanDocumentTitle(), isMedia: true };
@@ -164,6 +170,7 @@
         'a[href*="/watch?v="]',
         'a[href*="/shorts/"]',
         'a[href*="/live/"]',
+        'a[href*="/playlist?list="]',
       ]);
       if (match) {
         return { url: match.url, title: match.title, isMedia: true };
@@ -196,10 +203,22 @@
 
     // 3. Other popular video platforms (never fall back to root '/')
     if (host.endsWith("tiktok.com")) {
-      if (/\/@[^/]+\/video\/\d+/.test(path)) {
+      if (/\/@[^/]+\/video\/\d+/.test(path) || /^\/t\/[A-Za-z0-9]+/.test(path)) {
         return { url: loc.href, title: cleanDocumentTitle(), isMedia: true };
       }
       const match = findNearestLink(videoEl, ['a[href*="/video/"]']);
+      return match ? { url: match.url, title: match.title, isMedia: true } : null;
+    }
+
+    if (host.endsWith("douyin.com") || host.endsWith("iesdouyin.com")) {
+      const modalId = loc.searchParams.get("modal_id");
+      if (/\/(video|note)\/\d+/.test(path) || modalId) {
+        const target = modalId
+          ? `https://www.douyin.com/video/${encodeURIComponent(modalId)}`
+          : loc.href;
+        return { url: target, title: cleanDocumentTitle(), isMedia: true };
+      }
+      const match = findNearestLink(videoEl, ['a[href*="/video/"]', 'a[href*="/note/"]']);
       return match ? { url: match.url, title: match.title, isMedia: true } : null;
     }
 
@@ -214,8 +233,8 @@
       return null;
     }
 
-    if (host.endsWith("bilibili.com")) {
-      if (/\/video\/(BV|av)/i.test(path)) {
+    if (host.endsWith("bilibili.com") || host === "b23.tv") {
+      if (/\/video\/(BV|av)/i.test(path) || /\/bangumi\/play\//.test(path) || (host === "b23.tv" && path.length > 1)) {
         return { url: loc.href, title: cleanDocumentTitle(), isMedia: true };
       }
       const match = findNearestLink(videoEl, ['a[href*="/video/BV"]', 'a[href*="/video/av"]']);
@@ -231,13 +250,14 @@
     }
 
     if (host.endsWith("instagram.com")) {
-      if (/^\/(reel|reels|p|tv)\//.test(path)) {
+      if (/^\/(reel|reels|p|tv|stories)\//.test(path)) {
         return { url: loc.href, title: cleanDocumentTitle(), isMedia: true };
       }
       const match = findNearestLink(videoEl, [
         'a[href*="/reel/"]',
         'a[href*="/reels/"]',
         'a[href*="/p/"]',
+        'a[href*="/stories/"]',
       ]);
       return match ? { url: match.url, title: match.title, isMedia: true } : null;
     }
@@ -247,6 +267,46 @@
         return { url: loc.href, title: cleanDocumentTitle(), isMedia: true };
       }
       const match = findNearestLink(videoEl, ['a[href*="/status/"]']);
+      return match ? { url: match.url, title: match.title, isMedia: true } : null;
+    }
+
+    if (host.endsWith("dailymotion.com") || host === "dai.ly") {
+      if (/\/video\/[A-Za-z0-9]+/.test(path) || (host === "dai.ly" && path.length > 1)) {
+        return { url: loc.href, title: cleanDocumentTitle(), isMedia: true };
+      }
+      const match = findNearestLink(videoEl, ['a[href*="/video/"]']);
+      return match ? { url: match.url, title: match.title, isMedia: true } : null;
+    }
+
+    if (host.endsWith("vk.com") || host.endsWith("ok.ru")) {
+      if (/\/(video|clip|videoembed)/.test(path)) {
+        return { url: loc.href, title: cleanDocumentTitle(), isMedia: true };
+      }
+      const match = findNearestLink(videoEl, ['a[href*="/video"]', 'a[href*="/clip"]']);
+      return match ? { url: match.url, title: match.title, isMedia: true } : null;
+    }
+
+    if (host.endsWith("reddit.com") || host === "v.redd.it") {
+      if (/\/comments\//.test(path) || host === "v.redd.it") {
+        return { url: loc.href, title: cleanDocumentTitle(), isMedia: true };
+      }
+      const match = findNearestLink(videoEl, ['a[href*="/comments/"]']);
+      return match ? { url: match.url, title: match.title, isMedia: true } : null;
+    }
+
+    if (host.endsWith("xiaohongshu.com") || host === "xhslink.com") {
+      if (/\/(explore|discovery\/item)\//.test(path) || (host === "xhslink.com" && path.length > 1)) {
+        return { url: loc.href, title: cleanDocumentTitle(), isMedia: true };
+      }
+      const match = findNearestLink(videoEl, ['a[href*="/explore/"]', 'a[href*="/discovery/item/"]']);
+      return match ? { url: match.url, title: match.title, isMedia: true } : null;
+    }
+
+    if (host.endsWith("threads.net")) {
+      if (/\/post\//.test(path)) {
+        return { url: loc.href, title: cleanDocumentTitle(), isMedia: true };
+      }
+      const match = findNearestLink(videoEl, ['a[href*="/post/"]']);
       return match ? { url: match.url, title: match.title, isMedia: true } : null;
     }
 

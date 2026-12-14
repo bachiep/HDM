@@ -15,6 +15,10 @@
     "message": "Download Media with HDM (yt-dlp)",
     "description": "Context menu title for media"
   },
+  "contextDownloadVideoOrPlaylist": {
+    "message": "Download video / playlist with HDM",
+    "description": "Context menu title for video or playlist links"
+  },
   "contextSendAllMediaWithHdm": {
     "message": "Send All Page Media to HDM",
     "description": "Context menu title to send all detected streams on the active tab"

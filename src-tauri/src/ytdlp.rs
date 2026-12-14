@@ -1,5 +1,7 @@
-use crate::engine::{sanitize_filename, validate_url, ControlSignal};
-use std::collections::HashMap;
+use crate::engine::{safe_redirect_policy, sanitize_filename, validate_url, ControlSignal};
+use crate::models::{MediaFormatOption, MediaProbeResult, MediaSubtitleOption, PlaylistEntry};
+use futures_util::StreamExt;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, SystemTime};
@@ -30,7 +32,27 @@ pub enum YtdlpOutcome {
     Cancelled,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct YtdlpOptions {
+    pub media_format_id: Option<String>,
+    pub audio_only: bool,
+    pub audio_format: Option<String>,
+    pub subtitle_lang: Option<String>,
+    pub trim_start: Option<String>,
+    pub trim_end: Option<String>,
+    pub cookie_source: Option<String>,
+    pub ffmpeg_location: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CookieArg {
+    Browser(String),
+    File(PathBuf),
+}
+
 const ZERO_BYTE_ERROR: &str = "yt-dlp did not produce a valid video file (0 bytes)";
+const FFMPEG_ZIP_URL: &str = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
+const MAX_PLAYLIST_ENTRIES: usize = 200;
 
 /// Hosts where a bare homepage (no video id) is never a downloadable video.
 const VIDEO_SITE_HOSTS: &[&str] = &[
@@ -39,6 +61,7 @@ const VIDEO_SITE_HOSTS: &[&str] = &[
     "facebook.com",
     "fb.watch",
     "tiktok.com",
+    "douyin.com",
     "instagram.com",
     "twitter.com",
     "x.com",
@@ -47,7 +70,46 @@ const VIDEO_SITE_HOSTS: &[&str] = &[
     "bilibili.com",
     "dailymotion.com",
     "soundcloud.com",
+    "vk.com",
+    "ok.ru",
+    "wetv.vip",
+    "v.qq.com",
+    "pinterest.com",
+    "threads.net",
+    "xiaohongshu.com",
 ];
+
+/// Returns true for XGetter-supported video/media platforms and HLS/DASH manifests.
+pub fn is_ytdlp_url(raw_url: &str) -> bool {
+    let lower = raw_url.to_ascii_lowercase();
+    if lower.contains(".m3u8") || lower.contains(".mpd") {
+        return true;
+    }
+    if let Ok(u) = url::Url::parse(raw_url) {
+        if let Some(host) = u.host_str() {
+            let h = host.to_ascii_lowercase();
+            return VIDEO_SITE_HOSTS
+                .iter()
+                .any(|p| h == *p || h.ends_with(&format!(".{}", p)))
+                || h.ends_with("reddit.com")
+                || h == "redd.it"
+                || h.ends_with("b23.tv")
+                || h.ends_with("rumble.com")
+                || h.ends_with("kick.com")
+                || h.ends_with("loom.com")
+                || h.ends_with("streamable.com")
+                || h.ends_with("ted.com")
+                || h.ends_with("bandcamp.com")
+                || h.ends_with("mixcloud.com")
+                || h.ends_with("nicovideo.jp")
+                || h.ends_with("crunchyroll.com")
+                || h.ends_with("iqiyi.com")
+                || h.ends_with("youku.com")
+                || h.ends_with("weibo.com");
+        }
+    }
+    false
+}
 
 /// Rejects site homepages (e.g. `https://www.youtube.com/`) that yt-dlp would accept with
 /// exit code 0 while downloading nothing.
@@ -61,9 +123,10 @@ pub fn validate_media_target(url: &url::Url) -> Result<(), String> {
     }
 
     let path = url.path().trim_matches('/');
-    let has_video_param = url
-        .query_pairs()
-        .any(|(k, v)| matches!(k.as_ref(), "v" | "video_id" | "story_fbid") && !v.is_empty());
+    let has_video_param = url.query_pairs().any(|(k, v)| {
+        matches!(k.as_ref(), "v" | "list" | "video_id" | "story_fbid" | "modal_id")
+            && !v.is_empty()
+    });
 
     // `youtube.com/watch` without `?v=` and any bare root are not videos.
     let bare = path.is_empty() || (path == "watch" && !has_video_param);
@@ -74,6 +137,269 @@ pub fn validate_media_target(url: &url::Url) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Validates browser cookie source against strict allowlist (`edge|chrome|firefox|brave|opera|vivaldi|chromium`)
+/// or an existing cookie file path.
+pub fn validate_cookie_source(raw: &str) -> Result<Option<CookieArg>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return Ok(None);
+    }
+    if trimmed.starts_with('-') || trimmed.chars().any(|c| c.is_control()) {
+        return Err("Invalid cookie source".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "edge" | "chrome" | "firefox" | "brave" | "opera" | "vivaldi" | "chromium"
+    ) {
+        return Ok(Some(CookieArg::Browser(lower)));
+    }
+    let p = PathBuf::from(trimmed);
+    if p.is_file() {
+        return Ok(Some(CookieArg::File(p)));
+    }
+    Err(format!("Unsupported or missing cookie source '{}'", trimmed))
+}
+
+/// Validates trim timestamp (`SS`, `MM:SS`, `HH:MM:SS`, optional `.ms`). Rejects any CLI-injection characters.
+pub fn validate_trim_timestamp(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 16 {
+        return Err("Trim timestamp must be 1-16 characters (e.g. 00:15 or 01:02:03)".to_string());
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_digit() || c == ':' || c == '.')
+    {
+        return Err("Trim timestamp may only contain digits, ':', and '.'".to_string());
+    }
+    let (main_part, frac_part) = match trimmed.split_once('.') {
+        Some((m, f)) => {
+            if f.is_empty() || f.len() > 3 || !f.chars().all(|c| c.is_ascii_digit()) {
+                return Err("Invalid millisecond suffix in trim timestamp".to_string());
+            }
+            (m, Some(f))
+        }
+        None => (trimmed, None),
+    };
+    let parts: Vec<&str> = main_part.split(':').collect();
+    if parts.is_empty() || parts.len() > 3 || parts.iter().any(|p| p.is_empty() || p.len() > 3) {
+        return Err("Invalid trim timestamp format (use SS, MM:SS, or HH:MM:SS)".to_string());
+    }
+    for (idx, p) in parts.iter().enumerate() {
+        let val: u32 = p
+            .parse()
+            .map_err(|_| "Invalid number in trim timestamp".to_string())?;
+        if idx > 0 && val >= 60 {
+            return Err("Minutes/seconds in trim timestamp must be < 60".to_string());
+        }
+    }
+    Ok(match frac_part {
+        Some(f) => format!("{}.{}", main_part, f),
+        None => main_part.to_string(),
+    })
+}
+
+pub fn validate_media_format_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 || trimmed.starts_with('-') {
+        return Err("Invalid format id".to_string());
+    }
+    if !trimmed.chars().all(|c| {
+        c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '[' | ']' | '=' | '/' | '.' | ',' | '-')
+    }) {
+        return Err("Format id contains disallowed characters".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn validate_subtitle_lang(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 16 || trimmed.starts_with('-') {
+        return Err("Invalid subtitle language".to_string());
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err("Subtitle language contains disallowed characters".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn hdm_bin_dir() -> PathBuf {
+    dirs::data_local_dir()
+        .or_else(dirs::config_dir)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("HDM")
+        .join("bin")
+}
+
+/// Locates `ffmpeg` in configured path, `%LOCALAPPDATA%\HDM\bin\ffmpeg.exe`, or `PATH`.
+pub fn resolve_ffmpeg_path(configured: &str) -> Option<PathBuf> {
+    let exe_name = if cfg!(target_os = "windows") {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
+
+    let cfg = configured.trim();
+    if !cfg.is_empty() {
+        let p = PathBuf::from(cfg);
+        if p.is_file() {
+            return Some(p);
+        }
+        let child = p.join(exe_name);
+        if child.is_file() {
+            return Some(child);
+        }
+    }
+
+    let local_bin = hdm_bin_dir().join(exe_name);
+    if local_bin.is_file() {
+        return Some(local_bin);
+    }
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(exe_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    None
+}
+
+pub fn get_ytdlp_version() -> Option<String> {
+    let mut cmd = std::process::Command::new("yt-dlp");
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if ver.is_empty() {
+        None
+    } else {
+        Some(ver)
+    }
+}
+
+/// Downloads official Windows FFmpeg static build over HTTPS and extracts `ffmpeg.exe` + `ffprobe.exe`
+/// into `%LOCALAPPDATA%\HDM\bin\`, verifying `ffmpeg.exe -version` exits 0.
+pub async fn install_ffmpeg_local() -> Result<String, String> {
+    let bin_dir = hdm_bin_dir();
+    tokio::fs::create_dir_all(&bin_dir)
+        .await
+        .map_err(|e| format!("Failed creating HDM bin dir {:?}: {}", bin_dir, e))?;
+
+    let client = reqwest::Client::builder()
+        .user_agent("HDM/2.1 (FFmpeg Installer)")
+        .connect_timeout(Duration::from_secs(20))
+        .redirect(safe_redirect_policy())
+        .build()
+        .map_err(|e| format!("Failed initializing HTTP client: {}", e))?;
+
+    let resp = client
+        .get(FFMPEG_ZIP_URL)
+        .send()
+        .await
+        .map_err(|e| format!("Failed downloading FFmpeg: {}", e))?;
+    if !resp.status().is_success() {
+        return Err(format!("FFmpeg server returned HTTP {}", resp.status()));
+    }
+
+    let zip_path = bin_dir.join(format!("ffmpeg_tmp_{}.zip", uuid::Uuid::new_v4().simple()));
+    {
+        let mut out = tokio::fs::File::create(&zip_path)
+            .await
+            .map_err(|e| format!("Failed creating temp zip: {}", e))?;
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk.map_err(|e| format!("Download stream error: {}", e))?;
+            tokio::io::AsyncWriteExt::write_all(&mut out, &bytes)
+                .await
+                .map_err(|e| format!("Write error: {}", e))?;
+        }
+        tokio::io::AsyncWriteExt::flush(&mut out)
+            .await
+            .map_err(|e| format!("Flush error: {}", e))?;
+    }
+
+    let bin_dir_clone = bin_dir.clone();
+    let zip_path_clone = zip_path.clone();
+    let extracted_ffmpeg = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+        let f = std::fs::File::open(&zip_path_clone)
+            .map_err(|e| format!("Failed opening FFmpeg archive: {}", e))?;
+        let mut archive = zip::ZipArchive::new(f)
+            .map_err(|e| format!("Invalid FFmpeg zip archive: {}", e))?;
+
+        let mut found_ffmpeg: Option<PathBuf> = None;
+        for i in 0..archive.len() {
+            let mut entry = archive
+                .by_index(i)
+                .map_err(|e| format!("Zip entry error: {}", e))?;
+            if entry.is_dir() {
+                continue;
+            }
+            let file_name = Path::new(entry.name())
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if file_name == "ffmpeg.exe" || file_name == "ffprobe.exe" {
+                let target = bin_dir_clone.join(&file_name);
+                let mut out = std::fs::File::create(&target)
+                    .map_err(|e| format!("Failed writing {:?}: {}", target, e))?;
+                std::io::copy(&mut entry, &mut out)
+                    .map_err(|e| format!("Failed extracting {}: {}", file_name, e))?;
+                if file_name == "ffmpeg.exe" {
+                    found_ffmpeg = Some(target);
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&zip_path_clone);
+
+        let ffmpeg_exe = found_ffmpeg
+            .ok_or_else(|| "FFmpeg archive did not contain ffmpeg.exe".to_string())?;
+
+        // Verify installed binary executes cleanly
+        let mut verify_cmd = std::process::Command::new(&ffmpeg_exe);
+        verify_cmd
+            .arg("-version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            verify_cmd.creation_flags(0x0800_0000);
+        }
+        let status = verify_cmd
+            .status()
+            .map_err(|e| format!("Failed running installed ffmpeg.exe: {}", e))?;
+        if !status.success() {
+            return Err("Installed ffmpeg.exe failed verification".to_string());
+        }
+
+        Ok(ffmpeg_exe)
+    })
+    .await
+    .map_err(|e| format!("FFmpeg extraction panicked: {}", e))??;
+
+    Ok(extracted_ffmpeg.to_string_lossy().to_string())
 }
 
 /// Confirms `path` exists, is a file, and is non-empty; returns its size.
@@ -134,7 +460,10 @@ fn sanitize_header_value(s: &str) -> String {
 
 fn parse_opt_u64(raw: &str) -> Option<u64> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("NA") || trimmed.eq_ignore_ascii_case("None") {
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("NA")
+        || trimmed.eq_ignore_ascii_case("None")
+    {
         return None;
     }
     trimmed
@@ -180,8 +509,11 @@ pub fn parse_progress_line(line: &str) -> Option<YtdlpProgressUpdate> {
 
 /// Returns true when `name --version` (or `-version` for ffmpeg) runs successfully.
 pub fn is_tool_available(name: &str) -> bool {
+    if name == "ffmpeg" {
+        return resolve_ffmpeg_path("").is_some();
+    }
     let mut cmd = std::process::Command::new(name);
-    cmd.arg(if name == "ffmpeg" { "-version" } else { "--version" })
+    cmd.arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -277,10 +609,26 @@ pub fn parse_dump_single_json(raw: &str) -> Result<Option<ResolvedStream>, Strin
     }))
 }
 
+fn apply_cookie_arg(cmd: &mut Command, cookie_source: Option<&str>) {
+    if let Some(raw) = cookie_source {
+        if let Ok(Some(cookie)) = validate_cookie_source(raw) {
+            match cookie {
+                CookieArg::Browser(b) => {
+                    cmd.arg("--cookies-from-browser").arg(b);
+                }
+                CookieArg::File(p) => {
+                    cmd.arg("--cookies").arg(p);
+                }
+            }
+        }
+    }
+}
+
 /// Resolves a video site URL (e.g., YouTube) to a direct HTTP(S) media stream via `yt-dlp --dump-single-json`.
 pub async fn resolve_direct_stream(
     url: &str,
     headers: Option<&HashMap<String, String>>,
+    cookie_source: Option<&str>,
 ) -> Result<Option<ResolvedStream>, String> {
     let validated_url = validate_url(url)?;
     validate_media_target(&validated_url)?;
@@ -291,6 +639,8 @@ pub async fn resolve_direct_stream(
         .arg("--no-playlist")
         .arg("-f")
         .arg("b[ext=mp4]/b");
+
+    apply_cookie_arg(&mut cmd, cookie_source);
 
     if let Some(hdrs) = headers {
         for (k, v) in hdrs {
@@ -327,6 +677,364 @@ pub async fn resolve_direct_stream(
     parse_dump_single_json(&stdout)
 }
 
+/// Parses `yt-dlp --dump-single-json` into clean deduplicated quality options & subtitles.
+pub fn parse_media_probe_json(raw: &str, ffmpeg_available: bool) -> Result<MediaProbeResult, String> {
+    let val: serde_json::Value = serde_json::from_str(raw.trim())
+        .map_err(|e| format!("Invalid yt-dlp probe JSON: {}", e))?;
+
+    let title = val
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Media Video")
+        .to_string();
+
+    let uploader = val
+        .get("uploader")
+        .or_else(|| val.get("channel"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    let duration_secs = val
+        .get("duration")
+        .and_then(|v| v.as_f64())
+        .filter(|d| d.is_finite() && *d >= 0.0)
+        .map(|d| d.round() as u64);
+
+    let thumbnail = val
+        .get("thumbnail")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+        .map(String::from);
+
+    let is_playlist = val.get("_type").and_then(|v| v.as_str()) == Some("playlist")
+        || val.get("entries").is_some();
+    let playlist_count = val
+        .get("playlist_count")
+        .and_then(|v| v.as_u64())
+        .or_else(|| val.get("entries").and_then(|e| e.as_array()).map(|a| a.len() as u64));
+
+    let mut formats_out: Vec<MediaFormatOption> = Vec::new();
+    let mut best_prog_size: Option<u64> = None;
+    let mut best_prog_res = String::from("Best");
+    let mut has_prog = false;
+
+    // Collect best size/codec info per height bucket from `formats`
+    let mut height_best: HashMap<u64, (u64, bool, bool)> = HashMap::new(); // height -> (size, has_audio, is_direct)
+    let mut best_audio_size: Option<u64> = None;
+
+    if let Some(arr) = val.get("formats").and_then(|v| v.as_array()) {
+        for f in arr {
+            let vcodec = f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none");
+            let acodec = f.get("acodec").and_then(|v| v.as_str()).unwrap_or("none");
+            let ext = f.get("ext").and_then(|v| v.as_str()).unwrap_or("");
+            let proto = f.get("protocol").and_then(|v| v.as_str()).unwrap_or("");
+            let f_url = f.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            let is_direct = (f_url.starts_with("http://") || f_url.starts_with("https://"))
+                && !proto.contains("m3u8")
+                && !proto.contains("dash");
+            let sz = f
+                .get("filesize")
+                .and_then(|v| v.as_u64())
+                .or_else(|| f.get("filesize_approx").and_then(|v| v.as_u64()))
+                .unwrap_or(0);
+
+            if vcodec == "none" && acodec != "none" {
+                if sz > 0 && best_audio_size.is_none_or(|b| sz > b) {
+                    best_audio_size = Some(sz);
+                }
+                continue;
+            }
+
+            if vcodec != "none" {
+                let h = f.get("height").and_then(|v| v.as_u64()).unwrap_or(0);
+                let has_audio = acodec != "none";
+                if has_audio && is_direct && (ext == "mp4" || !has_prog) {
+                    has_prog = true;
+                    if sz > 0 {
+                        best_prog_size = Some(sz);
+                    }
+                    if h > 0 {
+                        best_prog_res = format!("{}p", h);
+                    }
+                }
+                if h >= 240 {
+                    let entry = height_best.entry(h).or_insert((0, false, false));
+                    if sz > entry.0 {
+                        entry.0 = sz;
+                    }
+                    entry.1 |= has_audio;
+                    entry.2 |= is_direct && has_audio;
+                }
+            }
+        }
+    }
+
+    formats_out.push(MediaFormatOption {
+        format_id: "b[ext=mp4]/b".to_string(),
+        label: if has_prog {
+            format!("Best MP4 ({}) — 8-Conn Direct", best_prog_res)
+        } else {
+            "Best MP4 — Auto".to_string()
+        },
+        resolution: best_prog_res,
+        ext: "mp4".to_string(),
+        filesize: best_prog_size,
+        audio_only: false,
+        needs_ffmpeg: false,
+        has_direct_url: true,
+    });
+
+    for (bucket_h, label_prefix) in [
+        (4320u64, "8K 4320p"),
+        (2160u64, "4K 2160p"),
+        (1440u64, "2K 1440p"),
+        (1080u64, "1080p HD"),
+        (720u64, "720p HD"),
+        (480u64, "480p"),
+        (360u64, "360p"),
+    ] {
+        // Match exact height or closest within bucket
+        if let Some((h, (sz, has_audio, is_direct))) = height_best
+            .iter()
+            .filter(|(&h, _)| h >= bucket_h.saturating_sub(40) && h <= bucket_h + 80)
+            .max_by_key(|(&h, _)| h)
+        {
+            let needs_ff = !*has_audio || *h >= 1080;
+            formats_out.push(MediaFormatOption {
+                format_id: format!("bv*[height<={}]+ba/b[height<={}]", h, h),
+                label: label_prefix.to_string(),
+                resolution: format!("{}p", h),
+                ext: "mp4".to_string(),
+                filesize: if *sz > 0 { Some(*sz) } else { None },
+                audio_only: false,
+                needs_ffmpeg: needs_ff,
+                has_direct_url: *is_direct && !needs_ff,
+            });
+        }
+    }
+
+    formats_out.push(MediaFormatOption {
+        format_id: "ba[ext=m4a]/ba".to_string(),
+        label: "Audio Only (M4A)".to_string(),
+        resolution: "Audio".to_string(),
+        ext: "m4a".to_string(),
+        filesize: best_audio_size,
+        audio_only: true,
+        needs_ffmpeg: false,
+        has_direct_url: false,
+    });
+    formats_out.push(MediaFormatOption {
+        format_id: "ba/b".to_string(),
+        label: "Audio Only (MP3)".to_string(),
+        resolution: "Audio".to_string(),
+        ext: "mp3".to_string(),
+        filesize: best_audio_size,
+        audio_only: true,
+        needs_ffmpeg: true,
+        has_direct_url: false,
+    });
+
+    // Subtitles (manual first, then auto-captions, prioritizing common languages)
+    let mut subtitles_out: Vec<MediaSubtitleOption> = Vec::new();
+    let mut seen_langs: HashSet<String> = HashSet::new();
+    let priority_langs = ["vi", "en", "ja", "zh", "zh-Hans", "ko", "es", "fr", "de"];
+
+    for (field, auto_gen) in [("subtitles", false), ("automatic_captions", true)] {
+        if let Some(obj) = val.get(field).and_then(|v| v.as_object()) {
+            for &pl in &priority_langs {
+                if obj.contains_key(pl) && seen_langs.insert(pl.to_string()) {
+                    subtitles_out.push(MediaSubtitleOption {
+                        lang: pl.to_string(),
+                        label: if auto_gen {
+                            format!("{} (Auto)", pl)
+                        } else {
+                            pl.to_string()
+                        },
+                        auto_generated: auto_gen,
+                    });
+                }
+            }
+            for k in obj.keys() {
+                if subtitles_out.len() >= 25 {
+                    break;
+                }
+                if validate_subtitle_lang(k).is_ok() && seen_langs.insert(k.clone()) {
+                    subtitles_out.push(MediaSubtitleOption {
+                        lang: k.clone(),
+                        label: if auto_gen {
+                            format!("{} (Auto)", k)
+                        } else {
+                            k.clone()
+                        },
+                        auto_generated: auto_gen,
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(MediaProbeResult {
+        title,
+        uploader,
+        duration_secs,
+        thumbnail,
+        is_playlist,
+        playlist_count,
+        formats: formats_out,
+        subtitles: subtitles_out,
+        ffmpeg_available,
+    })
+}
+
+pub async fn probe_media_info(
+    url: &str,
+    cookie_source: Option<&str>,
+    configured_ffmpeg: &str,
+) -> Result<MediaProbeResult, String> {
+    let validated_url = validate_url(url)?;
+    validate_media_target(&validated_url)?;
+
+    let mut cmd = Command::new("yt-dlp");
+    cmd.arg("--dump-single-json")
+        .arg("--no-warnings")
+        .arg("--no-playlist");
+    apply_cookie_arg(&mut cmd, cookie_source);
+    cmd.arg("--").arg(validated_url.as_str());
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let output = tokio::time::timeout(Duration::from_secs(25), cmd.output())
+        .await
+        .map_err(|_| "Media probe timed out".to_string())?
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                "yt-dlp executable not found in PATH".to_string()
+            } else {
+                format!("Failed to spawn yt-dlp: {}", e)
+            }
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("Media probe failed: {}", stderr.trim()));
+    }
+
+    let ffmpeg_avail = resolve_ffmpeg_path(configured_ffmpeg).is_some();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_media_probe_json(&stdout, ffmpeg_avail)
+}
+
+pub fn parse_playlist_json(raw: &str) -> Result<Vec<PlaylistEntry>, String> {
+    let val: serde_json::Value = serde_json::from_str(raw.trim())
+        .map_err(|e| format!("Invalid playlist JSON: {}", e))?;
+
+    let mut entries_out = Vec::new();
+    let Some(arr) = val.get("entries").and_then(|v| v.as_array()) else {
+        return Ok(entries_out);
+    };
+
+    for (idx, item) in arr.iter().enumerate() {
+        if entries_out.len() >= MAX_PLAYLIST_ENTRIES {
+            break;
+        }
+        let raw_url = item
+            .get("webpage_url")
+            .or_else(|| item.get("url"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        let resolved_url = if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
+            raw_url.to_string()
+        } else if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+            if !id.trim().is_empty() {
+                format!("https://www.youtube.com/watch?v={}", id.trim())
+            } else {
+                continue;
+            }
+        } else {
+            continue;
+        };
+
+        if validate_url(&resolved_url).is_err() {
+            continue;
+        }
+
+        let title = item
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Untitled Video")
+            .to_string();
+
+        let duration_secs = item
+            .get("duration")
+            .and_then(|v| v.as_f64())
+            .filter(|d| d.is_finite() && *d >= 0.0)
+            .map(|d| d.round() as u64);
+
+        entries_out.push(PlaylistEntry {
+            index: idx + 1,
+            title,
+            url: resolved_url,
+            duration_secs,
+        });
+    }
+
+    Ok(entries_out)
+}
+
+pub async fn probe_playlist(
+    url: &str,
+    cookie_source: Option<&str>,
+) -> Result<Vec<PlaylistEntry>, String> {
+    let validated_url = validate_url(url)?;
+    validate_media_target(&validated_url)?;
+
+    let mut cmd = Command::new("yt-dlp");
+    cmd.arg("--flat-playlist")
+        .arg("--dump-single-json")
+        .arg("--no-warnings")
+        .arg("--playlist-end")
+        .arg(MAX_PLAYLIST_ENTRIES.to_string());
+    apply_cookie_arg(&mut cmd, cookie_source);
+    cmd.arg("--").arg(validated_url.as_str());
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let output = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+        .await
+        .map_err(|_| "Playlist probe timed out".to_string())?
+        .map_err(|e| format!("Failed to spawn yt-dlp: {}", e))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("Playlist probe failed: {}", stderr.trim()));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_playlist_json(&stdout)
+}
+
 pub fn format_ytdlp_output_template(save_dir: &Path, desired_filename: Option<&str>) -> String {
     match desired_filename
         .map(str::trim)
@@ -351,6 +1059,7 @@ pub async fn run_ytdlp_download<F>(
     desired_filename: Option<&str>,
     headers: Option<&HashMap<String, String>>,
     speed_limit_kbps: u64,
+    options: &YtdlpOptions,
     mut control_rx: watch::Receiver<ControlSignal>,
     mut on_progress: F,
 ) -> Result<YtdlpOutcome, String>
@@ -371,6 +1080,7 @@ where
     let mut cmd = Command::new("yt-dlp");
     cmd.arg("--newline")
         .arg("--no-colors")
+        .arg("--no-playlist")
         .arg("--concurrent-fragments")
         .arg("8")
         .arg("--continue")
@@ -381,6 +1091,58 @@ where
         .arg("after_move:HDM_FILE|%(filepath)s")
         .arg("-o")
         .arg(&output_template);
+
+    if let Some(ref ff) = options.ffmpeg_location {
+        let loc = ff.parent().unwrap_or(ff);
+        cmd.arg("--ffmpeg-location").arg(loc);
+    }
+
+    if options.audio_only {
+        let fmt = options
+            .audio_format
+            .as_deref()
+            .map(str::trim)
+            .filter(|f| matches!(f.to_ascii_lowercase().as_str(), "mp3" | "m4a" | "flac" | "opus" | "wav"))
+            .unwrap_or("m4a");
+        cmd.arg("-x").arg("--audio-format").arg(fmt.to_ascii_lowercase());
+    } else if let Some(ref fmt_id) = options.media_format_id {
+        if let Ok(valid_fmt) = validate_media_format_id(fmt_id) {
+            cmd.arg("-f").arg(valid_fmt);
+            cmd.arg("--merge-output-format").arg("mp4");
+        }
+    }
+
+    if let Some(ref lang) = options.subtitle_lang {
+        if let Ok(valid_lang) = validate_subtitle_lang(lang) {
+            cmd.arg("--write-subs")
+                .arg("--write-auto-subs")
+                .arg("--sub-langs")
+                .arg(valid_lang)
+                .arg("--convert-subs")
+                .arg("srt");
+        }
+    }
+
+    if options.trim_start.is_some() || options.trim_end.is_some() {
+        let start = options
+            .trim_start
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(validate_trim_timestamp)
+            .transpose()?
+            .unwrap_or_else(|| "0".to_string());
+        let end = options
+            .trim_end
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(validate_trim_timestamp)
+            .transpose()?
+            .unwrap_or_else(|| "inf".to_string());
+        cmd.arg("--download-sections")
+            .arg(format!("*{}-{}", start, end));
+    }
+
+    apply_cookie_arg(&mut cmd, options.cookie_source.as_deref());
 
     if speed_limit_kbps > 0 {
         cmd.arg("--limit-rate").arg(format!("{}K", speed_limit_kbps));
@@ -520,6 +1282,105 @@ mod tests {
 
     fn u(s: &str) -> url::Url {
         url::Url::parse(s).unwrap()
+    }
+
+    #[test]
+    fn test_expanded_is_ytdlp_url_platforms() {
+        for site in [
+            "https://www.youtube.com/watch?v=abc",
+            "https://www.tiktok.com/@user/video/123",
+            "https://www.douyin.com/video/7123456",
+            "https://www.instagram.com/reel/Cxyz123/",
+            "https://www.facebook.com/watch/?v=123",
+            "https://x.com/user/status/12345",
+            "https://www.bilibili.com/video/BV1xx411c7mD",
+            "https://vk.com/video-12345_67890",
+            "https://ok.ru/video/123456",
+            "https://wetv.vip/en/play/abc",
+            "https://www.xiaohongshu.com/explore/123",
+            "https://cdn.example.com/hls/master.m3u8",
+        ] {
+            assert!(is_ytdlp_url(site), "Expected yt-dlp match for {}", site);
+        }
+        assert!(!is_ytdlp_url("https://example.com/archive.zip"));
+    }
+
+    #[test]
+    fn test_validate_trim_timestamp_rejects_injection() {
+        assert_eq!(validate_trim_timestamp("00:15").unwrap(), "00:15");
+        assert_eq!(validate_trim_timestamp("01:02:03").unwrap(), "01:02:03");
+        assert_eq!(validate_trim_timestamp("45.5").unwrap(), "45.5");
+
+        assert!(validate_trim_timestamp("").is_err());
+        assert!(validate_trim_timestamp("00:15; calc.exe").is_err());
+        assert!(validate_trim_timestamp("--exec=calc").is_err());
+        assert!(validate_trim_timestamp("00:65").is_err());
+        assert!(validate_trim_timestamp("*0-10").is_err());
+    }
+
+    #[test]
+    fn test_validate_cookie_source_allowlist() {
+        assert_eq!(validate_cookie_source("").unwrap(), None);
+        assert_eq!(validate_cookie_source("none").unwrap(), None);
+        assert_eq!(
+            validate_cookie_source("Edge").unwrap(),
+            Some(CookieArg::Browser("edge".to_string()))
+        );
+        assert_eq!(
+            validate_cookie_source("chrome").unwrap(),
+            Some(CookieArg::Browser("chrome".to_string()))
+        );
+        assert!(validate_cookie_source("--exec=evil").is_err());
+        assert!(validate_cookie_source("netscape_evil_browser").is_err());
+    }
+
+    #[test]
+    fn test_parse_media_probe_json_formats_and_subtitles() {
+        let json = r#"{
+            "title": "4K Demo Video",
+            "uploader": "TechChannel",
+            "duration": 125.4,
+            "thumbnail": "https://i.ytimg.com/vi/abc/maxresdefault.jpg",
+            "formats": [
+                {"format_id":"18","height":360,"ext":"mp4","vcodec":"avc1","acodec":"mp4a","protocol":"https","url":"https://rr1.googlevideo.com/v18","filesize":10000000},
+                {"format_id":"22","height":720,"ext":"mp4","vcodec":"avc1","acodec":"mp4a","protocol":"https","url":"https://rr1.googlevideo.com/v22","filesize":30000000},
+                {"format_id":"137","height":1080,"ext":"mp4","vcodec":"avc1","acodec":"none","protocol":"https","url":"https://rr1.googlevideo.com/v137","filesize":80000000},
+                {"format_id":"313","height":2160,"ext":"webm","vcodec":"vp9","acodec":"none","protocol":"https","url":"https://rr1.googlevideo.com/v313","filesize":250000000},
+                {"format_id":"140","ext":"m4a","vcodec":"none","acodec":"mp4a","protocol":"https","url":"https://rr1.googlevideo.com/a140","filesize":4000000}
+            ],
+            "subtitles": {"vi": [{"ext":"vtt"}], "en": [{"ext":"vtt"}]},
+            "automatic_captions": {"ja": [{"ext":"vtt"}]}
+        }"#;
+
+        let res = parse_media_probe_json(json, false).unwrap();
+        assert_eq!(res.title, "4K Demo Video");
+        assert_eq!(res.duration_secs, Some(125));
+        assert!(!res.ffmpeg_available);
+        assert!(res.formats.iter().any(|f| f.has_direct_url && !f.needs_ffmpeg));
+        assert!(res.formats.iter().any(|f| f.label.contains("4K 2160p") && f.needs_ffmpeg));
+        assert!(res.formats.iter().any(|f| f.label.contains("1080p HD") && f.needs_ffmpeg));
+        assert!(res.formats.iter().any(|f| f.audio_only && f.ext == "m4a" && !f.needs_ffmpeg));
+        assert!(res.formats.iter().any(|f| f.audio_only && f.ext == "mp3" && f.needs_ffmpeg));
+        assert_eq!(res.subtitles[0].lang, "vi");
+        assert_eq!(res.subtitles[1].lang, "en");
+        assert!(res.subtitles.iter().any(|s| s.lang == "ja" && s.auto_generated));
+    }
+
+    #[test]
+    fn test_parse_playlist_json() {
+        let json = r#"{
+            "_type": "playlist",
+            "title": "My Playlist",
+            "entries": [
+                {"id": "abc123", "title": "First", "duration": 60.0},
+                {"id": "def456", "title": "Second", "webpage_url": "https://www.youtube.com/watch?v=def456", "duration": 120}
+            ]
+        }"#;
+        let entries = parse_playlist_json(json).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].index, 1);
+        assert_eq!(entries[0].url, "https://www.youtube.com/watch?v=abc123");
+        assert_eq!(entries[1].url, "https://www.youtube.com/watch?v=def456");
     }
 
     #[test]

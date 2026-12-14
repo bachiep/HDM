@@ -15,7 +15,8 @@ pub mod ytdlp;
 use engine::DownloadEngine;
 use models::{
     AddDownloadRequest, AppSettings, BridgeStatus, DownloadItem, GrabbedResource, GrabberRequest,
-    HashResult, IncomingBrowserDownload, ProbeUrlResult, RefreshUrlRequest, ToolCapabilities,
+    HashResult, IncomingBrowserDownload, MediaProbeResult, MediaToolsStatus, PlaylistEntry,
+    ProbeUrlResult, RefreshUrlRequest, ToolCapabilities,
 };
 use prompts::{is_safe_token, PromptStore};
 use std::path::Path;
@@ -158,6 +159,70 @@ async fn set_download_speed_limit(
         .engine
         .set_download_speed_limit(&id, speed_limit_kbps)
         .await
+}
+
+#[tauri::command]
+async fn probe_media_info(
+    state: State<'_, AppState>,
+    url: String,
+    cookie_source: Option<String>,
+) -> Result<MediaProbeResult, String> {
+    let settings = state.engine.get_settings().await;
+    let effective_cookie = cookie_source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            let s = settings.cookie_source.trim();
+            if s.is_empty() { None } else { Some(s.to_string()) }
+        });
+    ytdlp::probe_media_info(&url, effective_cookie.as_deref(), &settings.ffmpeg_path).await
+}
+
+#[tauri::command]
+async fn probe_playlist(
+    state: State<'_, AppState>,
+    url: String,
+    cookie_source: Option<String>,
+) -> Result<Vec<PlaylistEntry>, String> {
+    let settings = state.engine.get_settings().await;
+    let effective_cookie = cookie_source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            let s = settings.cookie_source.trim();
+            if s.is_empty() { None } else { Some(s.to_string()) }
+        });
+    ytdlp::probe_playlist(&url, effective_cookie.as_deref()).await
+}
+
+#[tauri::command]
+async fn check_media_tools(state: State<'_, AppState>) -> Result<MediaToolsStatus, String> {
+    let configured_ffmpeg = state.engine.get_settings().await.ffmpeg_path;
+    tokio::task::spawn_blocking(move || {
+        let ytdlp_ver = ytdlp::get_ytdlp_version();
+        let ffmpeg = ytdlp::resolve_ffmpeg_path(&configured_ffmpeg);
+        MediaToolsStatus {
+            ytdlp_available: ytdlp_ver.is_some(),
+            ytdlp_version: ytdlp_ver,
+            ffmpeg_available: ffmpeg.is_some(),
+            ffmpeg_path: ffmpeg.map(|p| p.to_string_lossy().to_string()),
+        }
+    })
+    .await
+    .map_err(|e| format!("Media tool check failed: {}", e))
+}
+
+#[tauri::command]
+async fn install_ffmpeg_local(state: State<'_, AppState>) -> Result<String, String> {
+    let installed_path = ytdlp::install_ffmpeg_local().await?;
+    let mut settings = state.engine.get_settings().await;
+    settings.ffmpeg_path = installed_path.clone();
+    let _ = state.engine.update_settings(settings).await;
+    Ok(installed_path)
 }
 
 #[tauri::command]
@@ -585,7 +650,11 @@ pub fn run() {
             remove_pending_prompt,
             open_confirm_window,
             open_progress_window,
-            set_download_speed_limit
+            set_download_speed_limit,
+            probe_media_info,
+            probe_playlist,
+            check_media_tools,
+            install_ffmpeg_local
         ])
         .run(tauri::generate_context!())
         .expect("error while running HDM application");

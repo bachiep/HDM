@@ -48,9 +48,23 @@ pub struct DownloadItem {
     /// Resolved direct media stream URL (e.g. googlevideo.com) while `url` keeps the page URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direct_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_format_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle_lang: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim_start: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim_end: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cookie_source: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AddDownloadRequest {
     pub url: String,
@@ -63,6 +77,20 @@ pub struct AddDownloadRequest {
     pub headers: Option<HashMap<String, String>>,
     #[serde(default)]
     pub start_paused: Option<bool>,
+    #[serde(default)]
+    pub media_format_id: Option<String>,
+    #[serde(default)]
+    pub audio_only: Option<bool>,
+    #[serde(default)]
+    pub audio_format: Option<String>,
+    #[serde(default)]
+    pub subtitle_lang: Option<String>,
+    #[serde(default)]
+    pub trim_start: Option<String>,
+    #[serde(default)]
+    pub trim_end: Option<String>,
+    #[serde(default)]
+    pub cookie_source: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -142,6 +170,10 @@ pub struct AppSettings {
     pub scheduler: SchedulerConfig,
     #[serde(default = "default_false")]
     pub minimize_to_tray: bool,
+    #[serde(default)]
+    pub cookie_source: String,
+    #[serde(default)]
+    pub ffmpeg_path: String,
 }
 
 impl Default for AppSettings {
@@ -165,6 +197,8 @@ impl Default for AppSettings {
             ws_token: generate_ws_token(),
             scheduler: SchedulerConfig::default(),
             minimize_to_tray: false,
+            cookie_source: String::new(),
+            ffmpeg_path: String::new(),
         }
     }
 }
@@ -242,4 +276,57 @@ pub struct RefreshUrlRequest {
 pub struct ClipboardUrlEvent {
     pub url: String,
     pub filename: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaFormatOption {
+    pub format_id: String,
+    pub label: String,
+    pub resolution: String,
+    pub ext: String,
+    pub filesize: Option<u64>,
+    pub audio_only: bool,
+    pub needs_ffmpeg: bool,
+    pub has_direct_url: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaSubtitleOption {
+    pub lang: String,
+    pub label: String,
+    pub auto_generated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaProbeResult {
+    pub title: String,
+    pub uploader: Option<String>,
+    pub duration_secs: Option<u64>,
+    pub thumbnail: Option<String>,
+    pub is_playlist: bool,
+    pub playlist_count: Option<u64>,
+    pub formats: Vec<MediaFormatOption>,
+    pub subtitles: Vec<MediaSubtitleOption>,
+    pub ffmpeg_available: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaylistEntry {
+    pub index: usize,
+    pub title: String,
+    pub url: String,
+    pub duration_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaToolsStatus {
+    pub ytdlp_available: bool,
+    pub ytdlp_version: Option<String>,
+    pub ffmpeg_available: bool,
+    pub ffmpeg_path: Option<String>,
 }

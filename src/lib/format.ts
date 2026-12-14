@@ -111,3 +111,55 @@ export function extractFilenameFromUrl(url: string): string {
     return "download.bin";
   }
 }
+
+const MEDIA_PLATFORM_HOSTS = [
+  "youtube.com",
+  "youtu.be",
+  "music.youtube.com",
+  "tiktok.com",
+  "douyin.com",
+  "iesdouyin.com",
+  "instagram.com",
+  "facebook.com",
+  "fb.watch",
+  "x.com",
+  "twitter.com",
+  "bilibili.com",
+  "b23.tv",
+  "vimeo.com",
+  "twitch.tv",
+  "dailymotion.com",
+  "reddit.com",
+  "soundcloud.com",
+  "vk.com",
+  "ok.ru",
+  "wetv.vip",
+  "v.qq.com",
+  "pinterest.com",
+  "threads.net",
+  "xiaohongshu.com",
+  "xhslink.com",
+];
+
+export function isMediaPlatformUrl(rawUrl: string): boolean {
+  try {
+    const host = new URL(rawUrl.trim()).hostname.toLowerCase().replace(/^www\./, "");
+    return MEDIA_PLATFORM_HOSTS.some(
+      (domain) => host === domain || host.endsWith(`.${domain}`)
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function isLikelyPlaylistUrl(rawUrl: string): boolean {
+  try {
+    const u = new URL(rawUrl.trim());
+    return (
+      u.searchParams.has("list") ||
+      u.pathname.toLowerCase().includes("/playlist")
+    );
+  } catch {
+    return false;
+  }
+}

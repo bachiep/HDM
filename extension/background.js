@@ -581,6 +581,13 @@ function setupContextMenus() {
       contexts: ["video", "audio", "page"],
     });
     chrome.contextMenus.create({
+      id: "hdm-download-video-playlist",
+      title:
+        chrome.i18n.getMessage("contextDownloadVideoOrPlaylist") ||
+        "Download video / playlist with HDM",
+      contexts: ["link", "video"],
+    });
+    chrome.contextMenus.create({
       id: "hdm-send-all-media",
       title:
         chrome.i18n.getMessage("contextSendAllMediaWithHdm") ||
@@ -850,6 +857,16 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
       headers,
       isMedia: true,
     });
+  } else if (info.menuItemId === "hdm-download-video-playlist") {
+    const targetUrl = info.linkUrl || info.srcUrl || info.pageUrl || tab?.url;
+    if (!targetUrl || !isValidHttpUrl(targetUrl)) return;
+    const headers = getCachedHeadersForUrl(targetUrl, referrer);
+    sendDownloadToHdm({
+      url: targetUrl,
+      filename: extractFilenameFromUrl(targetUrl),
+      headers,
+      isMedia: true,
+    });
   } else if (info.menuItemId === "hdm-send-all-media") {
     if (typeof tab?.id === "number") {
       sendAllTabMedia(tab.id, referrer || tab?.url || "", tab?.title || "");
@@ -987,12 +1004,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const u = new URL(raw);
         const h = u.hostname.toLowerCase();
         const isVideoSite =
-          /(^|\.)(youtube\.com|youtu\.be|facebook\.com|fb\.watch|tiktok\.com|vimeo\.com|bilibili\.com|twitch\.tv|instagram\.com|x\.com|twitter\.com)$/i.test(
+          /(^|\.)(youtube\.com|youtu\.be|facebook\.com|fb\.watch|tiktok\.com|douyin\.com|iesdouyin\.com|vimeo\.com|bilibili\.com|b23\.tv|twitch\.tv|instagram\.com|x\.com|twitter\.com|dailymotion\.com|dai\.ly|reddit\.com|v\.redd\.it|soundcloud\.com|vk\.com|ok\.ru|wetv\.vip|v\.qq\.com|pinterest\.com|threads\.net|xiaohongshu\.com|xhslink\.com)$/i.test(
             h
           );
         if (!isVideoSite) return false;
         const p = u.pathname || "/";
-        return (p === "/" || p === "") && !u.searchParams.get("v");
+        const hasVideoParam = Boolean(
+          u.searchParams.get("v") ||
+            u.searchParams.get("list") ||
+            u.searchParams.get("modal_id")
+        );
+        return (p === "/" || p === "") && !hasVideoParam;
       } catch {
         return true;
       }

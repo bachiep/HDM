@@ -335,6 +335,7 @@ impl WsBridge {
                                     use_ytdlp: is_media,
                                     headers,
                                     start_paused: None,
+                                    ..Default::default()
                                 };
                                 let reply = match self.engine.add_download(req).await {
                                     Ok(item) => json!({
