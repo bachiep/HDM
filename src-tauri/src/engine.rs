@@ -1941,21 +1941,24 @@ impl DownloadEngine {
             }
         }
 
-        // Only route through 8-connection HTTP Range engine when user didn't request
-        // muxed high-res / audio conversion / subtitles / trimming.
-        let wants_direct = !ytdlp_opts.audio_only
+        // Route video downloads (both progressive AND 1080p/2K/4K/8K adaptive video+audio)
+        // through HDM's 8-connection HTTP Range engine by default (1:1 like IDM!).
+        let wants_multi_conn = !ytdlp_opts.audio_only
             && ytdlp_opts.subtitle_lang.as_deref().is_none_or(|s| s.trim().is_empty())
             && ytdlp_opts.trim_start.as_deref().is_none_or(|s| s.trim().is_empty())
             && ytdlp_opts.trim_end.as_deref().is_none_or(|s| s.trim().is_empty())
-            && ytdlp_opts
-                .media_format_id
-                .as_deref()
-                .is_none_or(|f| f.trim().is_empty() || f == "b[ext=mp4]/b" || f == "best");
+            && !ytdlp_opts.sponsorblock;
 
-        if wants_direct && media_parser::manifest_kind_from_url(&url).is_none() {
-            if let Ok(Some(stream)) =
-                ytdlp::resolve_direct_stream(&url, headers.as_ref(), ytdlp_opts.cookie_source.as_deref())
-                    .await
+        if wants_multi_conn && media_parser::manifest_kind_from_url(&url).is_none() {
+            let has_ffmpeg = ytdlp_opts.ffmpeg_location.is_some();
+            if let Ok(Some(resolved)) = ytdlp::resolve_adaptive_streams(
+                &url,
+                ytdlp_opts.media_format_id.as_deref(),
+                has_ffmpeg,
+                headers.as_ref(),
+                ytdlp_opts.cookie_source.as_deref(),
+            )
+            .await
             {
                 let target_conns = self
                     .settings
@@ -1963,11 +1966,6 @@ impl DownloadEngine {
                     .await
                     .default_connections
                     .clamp(1, MAX_CONNECTIONS);
-                let mut merged_headers = headers.unwrap_or_default();
-                for (k, v) in stream.headers {
-                    merged_headers.insert(k, v);
-                }
-
                 let existing_paths: Vec<String> = self
                     .downloads
                     .read()
@@ -1976,28 +1974,174 @@ impl DownloadEngine {
                     .filter(|d| d.id != id)
                     .map(|d| d.save_path.clone())
                     .collect();
-                let desired_filename = sanitize_filename(&format!("{}.{}", stream.title, stream.ext));
-                let (final_name, final_path) =
-                    resolve_unique_save_path(&save_dir, &desired_filename, &existing_paths);
 
-                {
-                    let mut list = self.downloads.write().await;
-                    if let Some(item) = list.iter_mut().find(|d| d.id == id) {
-                        item.filename = final_name;
-                        item.save_path = final_path.to_string_lossy().to_string();
-                        item.connections = target_conns;
-                        item.is_media = false;
-                        item.direct_url = Some(stream.url.clone());
-                        item.headers = if merged_headers.is_empty() {
-                            None
-                        } else {
-                            Some(merged_headers)
-                        };
+                if resolved.audio.is_none() {
+                    // Single progressive direct HTTPS stream -> 8-connection HTTP Range directly!
+                    let stream = resolved.video;
+                    let mut merged_headers = headers.clone().unwrap_or_default();
+                    for (k, v) in stream.headers {
+                        merged_headers.insert(k, v);
                     }
+                    let desired_filename =
+                        sanitize_filename(&format!("{}.{}", resolved.title, stream.ext));
+                    let (final_name, final_path) =
+                        resolve_unique_save_path(&save_dir, &desired_filename, &existing_paths);
+
+                    {
+                        let mut list = self.downloads.write().await;
+                        if let Some(item) = list.iter_mut().find(|d| d.id == id) {
+                            item.filename = final_name;
+                            item.save_path = final_path.to_string_lossy().to_string();
+                            item.connections = target_conns;
+                            item.is_media = false;
+                            item.direct_url = Some(stream.url.clone());
+                            item.headers = if merged_headers.is_empty() {
+                                None
+                            } else {
+                                Some(merged_headers)
+                            };
+                        }
+                    }
+                    self.persist_downloads().await;
+                    self.emit_downloads().await;
+                    return self.run_http_download(id, control_rx).await;
+                } else if let (Some(audio_stream), Some(ffmpeg_exe)) =
+                    (resolved.audio, ytdlp_opts.ffmpeg_location.clone())
+                {
+                    // Adaptive 1080p/2K/4K/8K (Video + Audio):
+                    // 1) Download Video stream via 8-connection HTTP Range engine
+                    // 2) Download Audio stream via 8-connection HTTP Range engine
+                    // 3) Fast mux Video + Audio -> final .mp4 via FFmpeg & clean up temp files!
+                    let video_stream = resolved.video;
+                    let desired_filename = sanitize_filename(&format!("{}.mp4", resolved.title));
+                    let (final_name, final_path) =
+                        resolve_unique_save_path(&save_dir, &desired_filename, &existing_paths);
+                    let video_tmp = save_dir.join(format!(".hdm_{}_v.{}", id, video_stream.ext));
+                    let audio_tmp = save_dir.join(format!(".hdm_{}_a.{}", id, audio_stream.ext));
+
+                    let mut v_headers = headers.clone().unwrap_or_default();
+                    for (k, v) in video_stream.headers {
+                        v_headers.insert(k, v);
+                    }
+                    {
+                        let mut list = self.downloads.write().await;
+                        if let Some(item) = list.iter_mut().find(|d| d.id == id) {
+                            item.filename = final_name.clone();
+                            item.save_path = video_tmp.to_string_lossy().to_string();
+                            item.connections = target_conns;
+                            item.direct_url = Some(video_stream.url.clone());
+                            item.headers = if v_headers.is_empty() {
+                                None
+                            } else {
+                                Some(v_headers)
+                            };
+                        }
+                    }
+                    self.persist_downloads().await;
+                    self.emit_downloads().await;
+
+                    let v_res = self.run_http_download(id, control_rx.clone()).await?;
+                    if v_res != ControlSignal::Run {
+                        return Ok(v_res);
+                    }
+
+                    // Download audio track via multi-connection HTTP Range
+                    let mut a_headers = headers.clone().unwrap_or_default();
+                    for (k, v) in audio_stream.headers {
+                        a_headers.insert(k, v);
+                    }
+                    {
+                        let mut list = self.downloads.write().await;
+                        if let Some(item) = list.iter_mut().find(|d| d.id == id) {
+                            item.save_path = audio_tmp.to_string_lossy().to_string();
+                            item.direct_url = Some(audio_stream.url.clone());
+                            item.chunks.clear();
+                            item.downloaded_size = 0;
+                            item.total_size = audio_stream.filesize;
+                            item.headers = if a_headers.is_empty() {
+                                None
+                            } else {
+                                Some(a_headers)
+                            };
+                        }
+                    }
+                    self.emit_downloads().await;
+
+                    let a_res = self.run_http_download(id, control_rx.clone()).await?;
+                    if a_res != ControlSignal::Run {
+                        let _ = tokio::fs::remove_file(&video_tmp).await;
+                        let _ = tokio::fs::remove_file(&audio_tmp).await;
+                        return Ok(a_res);
+                    }
+
+                    // Fast mux Video + Audio -> final .mp4
+                    let mut ff = tokio::process::Command::new(&ffmpeg_exe);
+                    ff.arg("-y")
+                        .arg("-i")
+                        .arg(&video_tmp)
+                        .arg("-i")
+                        .arg(&audio_tmp)
+                        .arg("-map")
+                        .arg("0:v:0")
+                        .arg("-map")
+                        .arg("1:a:0")
+                        .arg("-c:v")
+                        .arg("copy")
+                        .arg("-c:a")
+                        .arg("aac")
+                        .arg("-movflags")
+                        .arg("+faststart")
+                        .arg("-shortest")
+                        .arg(&final_path)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::piped())
+                        .kill_on_drop(true);
+                    #[cfg(target_os = "windows")]
+                    {
+                        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                        ff.creation_flags(CREATE_NO_WINDOW);
+                    }
+
+                    let ff_out = ff
+                        .output()
+                        .await
+                        .map_err(|e| format!("Failed spawning ffmpeg mux: {}", e))?;
+                    let _ = tokio::fs::remove_file(&video_tmp).await;
+                    let _ = tokio::fs::remove_file(&audio_tmp).await;
+
+                    if !ff_out.status.success() {
+                        let _ = tokio::fs::remove_file(&final_path).await;
+                        return Err(format!(
+                            "FFmpeg mux failed: {}",
+                            String::from_utf8_lossy(&ff_out.stderr).trim()
+                        ));
+                    }
+
+                    let final_len = tokio::fs::metadata(&final_path)
+                        .await
+                        .map(|m| m.len())
+                        .unwrap_or(0);
+                    if final_len == 0 {
+                        return Err("Muxed output file is empty (0 bytes)".to_string());
+                    }
+
+                    {
+                        let mut list = self.downloads.write().await;
+                        if let Some(item) = list.iter_mut().find(|d| d.id == id) {
+                            item.filename = final_name;
+                            item.save_path = final_path.to_string_lossy().to_string();
+                            item.total_size = Some(final_len);
+                            item.downloaded_size = final_len;
+                            item.resumable = true;
+                            item.is_media = false;
+                            item.direct_url = None;
+                        }
+                    }
+                    self.persist_downloads().await;
+                    self.emit_downloads().await;
+                    return Ok(ControlSignal::Run);
                 }
-                self.persist_downloads().await;
-                self.emit_downloads().await;
-                return self.run_http_download(id, control_rx).await;
             }
         }
 

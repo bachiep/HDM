@@ -876,6 +876,200 @@ pub fn parse_dump_single_json(raw: &str) -> Result<Option<ResolvedStream>, Strin
     }))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedAdaptiveStreams {
+    pub title: String,
+    pub video: ResolvedStream,
+    pub audio: Option<ResolvedStream>,
+}
+
+fn extract_stream_entry(
+    val: &serde_json::Value,
+    fallback_title: &str,
+) -> Option<ResolvedStream> {
+    let stream_url = val.get("url").and_then(|v| v.as_str()).map(str::trim)?;
+    if stream_url.is_empty() {
+        return None;
+    }
+    let parsed = validate_url(stream_url).ok()?;
+    let path_lc = parsed.path().to_ascii_lowercase();
+    let proto_lc = val
+        .get("protocol")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if path_lc.ends_with(".m3u8")
+        || path_lc.ends_with(".mpd")
+        || proto_lc.contains("m3u8")
+        || proto_lc.contains("dash")
+        || proto_lc == "ism"
+    {
+        return None;
+    }
+    let ext = val
+        .get("ext")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 10 && s.chars().all(|c| c.is_ascii_alphanumeric()))
+        .unwrap_or("mp4")
+        .to_string();
+    let filesize = val
+        .get("filesize")
+        .and_then(|v| v.as_u64())
+        .or_else(|| val.get("filesize_approx").and_then(|v| v.as_u64()))
+        .filter(|&sz| sz > 0);
+    let mut headers = HashMap::new();
+    if let Some(obj) = val.get("http_headers").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            if let Some(vs) = v.as_str() {
+                let ck = sanitize_header_value(k);
+                let cv = sanitize_header_value(vs);
+                if !ck.trim().is_empty() {
+                    headers.insert(ck.trim().to_string(), cv.trim().to_string());
+                }
+            }
+        }
+    }
+    Some(ResolvedStream {
+        url: parsed.to_string(),
+        title: fallback_title.to_string(),
+        ext,
+        filesize,
+        headers,
+    })
+}
+
+/// Converts a requested format selector into an HTTPS-direct-first selector so `yt-dlp`
+/// prefers Range-capable direct HTTPS CDN URLs (enabling 8-connection downloads) over `m3u8_native`.
+pub fn build_https_adaptive_selector(requested_fmt: Option<&str>, has_ffmpeg: bool) -> String {
+    let raw = requested_fmt.map(str::trim).unwrap_or("");
+    if !has_ffmpeg {
+        return "b[protocol=https][ext=mp4]/b[protocol=https]/b[ext=mp4]/b".to_string();
+    }
+    // Extract height cap like `height<=1080` if user chose a specific quality preset.
+    if let Some(idx) = raw.find("height<=") {
+        let rest = &raw[idx + "height<=".len()..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(h) = digits.parse::<u32>() {
+            return format!(
+                "bv*[protocol=https][height<={}]+ba[protocol=https]/b[protocol=https][height<={}]/b[ext=mp4]/b",
+                h, h
+            );
+        }
+    }
+    if raw.is_empty() || raw == "b[ext=mp4]/b" || raw == "best" {
+        return "bv*[protocol=https][height<=1080]+ba[protocol=https]/b[protocol=https][ext=mp4]/b[protocol=https]".to_string();
+    }
+    format!(
+        "bv*[protocol=https]+ba[protocol=https]/b[protocol=https]/{}",
+        raw
+    )
+}
+
+/// Parses `yt-dlp --dump-single-json` output into either a single direct progressive HTTPS stream
+/// or a pair of direct HTTPS adaptive `(video, audio)` streams ready for 8-connection HTTP Range download.
+pub fn parse_adaptive_streams_json(raw: &str) -> Result<Option<ResolvedAdaptiveStreams>, String> {
+    let val: serde_json::Value = serde_json::from_str(raw.trim())
+        .map_err(|e| format!("Invalid yt-dlp JSON output: {}", e))?;
+
+    let title = val
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("video")
+        .to_string();
+
+    if let Some(arr) = val.get("requested_formats").and_then(|v| v.as_array()) {
+        if arr.len() >= 2 {
+            if let (Some(v), Some(a)) = (
+                extract_stream_entry(&arr[0], &title),
+                extract_stream_entry(&arr[1], &title),
+            ) {
+                return Ok(Some(ResolvedAdaptiveStreams {
+                    title,
+                    video: v,
+                    audio: Some(a),
+                }));
+            }
+        } else if arr.len() == 1 {
+            if let Some(v) = extract_stream_entry(&arr[0], &title) {
+                return Ok(Some(ResolvedAdaptiveStreams {
+                    title,
+                    video: v,
+                    audio: None,
+                }));
+            }
+        }
+    }
+
+    if let Some(single) = extract_stream_entry(&val, &title) {
+        return Ok(Some(ResolvedAdaptiveStreams {
+            title,
+            video: single,
+            audio: None,
+        }));
+    }
+
+    Ok(None)
+}
+
+/// Resolves direct Range-capable HTTPS video (and optional audio) streams for multi-connection download.
+pub async fn resolve_adaptive_streams(
+    url: &str,
+    requested_fmt: Option<&str>,
+    has_ffmpeg: bool,
+    headers: Option<&HashMap<String, String>>,
+    cookie_source: Option<&str>,
+) -> Result<Option<ResolvedAdaptiveStreams>, String> {
+    let validated_url = validate_url(url)?;
+    validate_media_target(&validated_url)?;
+
+    let selector = build_https_adaptive_selector(requested_fmt, has_ffmpeg);
+    let mut cmd = Command::new(resolve_ytdlp_path());
+    cmd.arg("--dump-single-json")
+        .arg("--no-warnings")
+        .arg("--no-playlist")
+        .arg("-f")
+        .arg(&selector);
+    apply_common_ytdlp_flags(&mut cmd);
+    apply_cookie_arg(&mut cmd, cookie_source);
+
+    if let Some(hdrs) = headers {
+        for (k, v) in hdrs {
+            let ck = sanitize_header_value(k);
+            let cv = sanitize_header_value(v);
+            if !ck.trim().is_empty() {
+                cmd.arg("--add-header")
+                    .arg(format!("{}: {}", ck.trim(), cv.trim()));
+            }
+        }
+    }
+
+    cmd.arg("--").arg(validated_url.as_str());
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let output = tokio::time::timeout(Duration::from_secs(20), cmd.output())
+        .await
+        .map_err(|_| "Adaptive stream resolution timed out".to_string())?
+        .map_err(|e| format!("Failed to spawn yt-dlp: {}", e))?;
+
+    if !output.status.success() {
+        return Ok(None);
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_adaptive_streams_json(&stdout)
+}
+
 pub fn apply_cookie_arg(cmd: &mut Command, cookie_source: Option<&str>) {
     if let Some(raw) = cookie_source {
         if let Ok(Some(cookie)) = validate_cookie_source(raw) {
