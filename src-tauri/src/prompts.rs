@@ -33,6 +33,19 @@ impl PromptStore {
         self.inner.write().await.remove(id).is_some()
     }
 
+    pub async fn find_by_url(&self, url: &str) -> Option<String> {
+        self.inner
+            .read()
+            .await
+            .iter()
+            .find(|(_, p)| p.url == url)
+            .map(|(id, _)| id.clone())
+    }
+
+    pub async fn any_id(&self) -> Option<String> {
+        self.inner.read().await.keys().next().cloned()
+    }
+
     pub async fn len(&self) -> usize {
         self.inner.read().await.len()
     }
@@ -84,6 +97,11 @@ mod tests {
         assert!(store.get(&id1).await.is_none());
         assert_eq!(store.len().await, 1);
         assert!(store.get(&id2).await.is_some());
+        assert_eq!(
+            store.find_by_url("https://example.com/b.zip").await.as_deref(),
+            Some(id2.as_str())
+        );
+        assert_eq!(store.find_by_url("https://example.com/a.zip").await, None);
     }
 
     #[test]

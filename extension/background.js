@@ -249,12 +249,19 @@ function flushPendingQueue() {
   if (!ws || ws.readyState !== WebSocket.OPEN || connectionState !== "connected") {
     return;
   }
+  const now = Date.now();
   while (pendingQueue.length > 0) {
     const item = pendingQueue.shift();
+    if (!item || typeof item !== "object") continue;
+    const queuedAt = typeof item._queuedAt === "number" ? item._queuedAt : now;
+    if (now - queuedAt > 30000) {
+      continue;
+    }
+    const { _queuedAt, ...wirePayload } = item;
     try {
-      ws.send(JSON.stringify(item));
+      ws.send(JSON.stringify(wirePayload));
     } catch {
-      pendingQueue.unshift(item);
+      pendingQueue.unshift({ ...wirePayload, _queuedAt: queuedAt });
       break;
     }
   }
@@ -769,10 +776,23 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 });
 
 const interceptedDownloadIds = new Set();
+const recentInterceptedUrls = new Map();
 
 function tryInterceptBrowserDownload(downloadItem, resolvedFilename) {
   if (!config.autoIntercept) return false;
+  if (!downloadItem || typeof downloadItem !== "object") return false;
   if (interceptedDownloadIds.has(downloadItem.id)) return true;
+
+  // Never intercept historical completed/interrupted downloads replayed by Chromium on startup
+  if (downloadItem.state && downloadItem.state !== "in_progress") {
+    return false;
+  }
+  if (downloadItem.startTime) {
+    const startMs = Date.parse(downloadItem.startTime);
+    if (Number.isFinite(startMs) && Date.now() - startMs > 15000) {
+      return false;
+    }
+  }
 
   const targetUrl = downloadItem.finalUrl || downloadItem.url;
   if (!isValidHttpUrl(targetUrl)) return false;
@@ -808,6 +828,19 @@ function tryInterceptBrowserDownload(downloadItem, resolvedFilename) {
     !isGDrive
   ) {
     return false;
+  }
+
+  // Deduplicate rapid redirect / double-event triggers for the same URL within 3 seconds
+  const now = Date.now();
+  const prevUrlTs = recentInterceptedUrls.get(targetUrl);
+  if (typeof prevUrlTs === "number" && now - prevUrlTs < 3000) {
+    return false;
+  }
+  recentInterceptedUrls.set(targetUrl, now);
+  if (recentInterceptedUrls.size > 100) {
+    for (const [k, ts] of recentInterceptedUrls.entries()) {
+      if (now - ts >= 3000) recentInterceptedUrls.delete(k);
+    }
   }
 
   interceptedDownloadIds.add(downloadItem.id);

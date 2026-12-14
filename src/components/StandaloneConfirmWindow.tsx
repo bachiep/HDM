@@ -540,7 +540,7 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
                   </label>
 
                   <label className="idm-opt-inline">
-                    <span>Limit (KB/s)</span>
+                    <span>Limit</span>
                     <input
                       type="number"
                       min={0}
@@ -552,6 +552,7 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
                       }
                       title="0 = Unlimited"
                     />
+                    <span className="idm-opt-unit">KB/s</span>
                   </label>
                 </div>
               </div>

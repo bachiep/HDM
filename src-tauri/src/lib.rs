@@ -40,13 +40,44 @@ pub struct AppState {
     pub pending_prompts: Arc<PromptStore>,
 }
 
+const MAX_OPEN_CONFIRM_WINDOWS: usize = 5;
+
 /// Opens a standalone, compact "Download File Info" OS window for a browser capture.
+/// Deduplicates by URL and caps concurrent confirm windows at 5.
 /// Never shows or focuses the main window. Returns the prompt id.
 pub async fn spawn_confirm_window(
     app: &AppHandle,
     payload: IncomingBrowserDownload,
 ) -> Result<String, String> {
     let state = app.state::<AppState>();
+
+    // 1. Deduplicate: if an open confirm window already exists for this exact URL, focus it.
+    if let Some(existing_id) = state.pending_prompts.find_by_url(&payload.url).await {
+        let existing_label = format!("confirm-{}", existing_id);
+        if let Some(w) = app.get_webview_window(&existing_label) {
+            let _ = w.unminimize();
+            let _ = w.show();
+            let _ = w.set_focus();
+            return Ok(existing_id);
+        }
+        // Stale entry whose window no longer exists: clean it up before spawning.
+        state.pending_prompts.remove(&existing_id).await;
+    }
+
+    // 2. Cap concurrent confirm windows at MAX_OPEN_CONFIRM_WINDOWS to prevent desktop flooding.
+    if state.pending_prompts.len().await >= MAX_OPEN_CONFIRM_WINDOWS {
+        if let Some(any_id) = state.pending_prompts.any_id().await {
+            let label = format!("confirm-{}", any_id);
+            if let Some(w) = app.get_webview_window(&label) {
+                let _ = w.unminimize();
+                let _ = w.show();
+                let _ = w.set_focus();
+                return Ok(any_id);
+            }
+        }
+        return Err("Maximum open confirmation windows (5) reached".to_string());
+    }
+
     let prompt_id = state.pending_prompts.insert(payload).await;
     let label = format!("confirm-{}", prompt_id);
     let url = WebviewUrl::App(
