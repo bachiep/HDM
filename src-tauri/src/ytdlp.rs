@@ -1035,17 +1035,7 @@ pub async fn resolve_adaptive_streams(
     apply_common_ytdlp_flags(&mut cmd);
     apply_cookie_arg(&mut cmd, cookie_source);
 
-    if let Some(hdrs) = headers {
-        for (k, v) in hdrs {
-            let ck = sanitize_header_value(k);
-            let cv = sanitize_header_value(v);
-            if !ck.trim().is_empty() {
-                cmd.arg("--add-header")
-                    .arg(format!("{}: {}", ck.trim(), cv.trim()));
-            }
-        }
-    }
-
+    let _ = headers; // Let yt-dlp sign CDN URLs with its own clean client headers (avoids 403 from mismatched browser Referer/Cookie)
     cmd.arg("--").arg(validated_url.as_str());
     cmd.stdout(Stdio::piped())
         .stderr(Stdio::piped())
