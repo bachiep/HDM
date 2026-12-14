@@ -808,19 +808,31 @@ function isExcludedDomain(rawUrl, excludedList = config.excludedDomains) {
 
 const interceptedDownloadIds = new Set();
 const recentInterceptedUrls = new Map();
+let startupIgnoreUntil = 0;
+
+if (chrome.runtime && chrome.runtime.onStartup) {
+  chrome.runtime.onStartup.addListener(() => {
+    // Ignore history-replay and restored-tab downloads for 5s after browser startup
+    startupIgnoreUntil = Date.now() + 5000;
+  });
+}
 
 function tryInterceptBrowserDownload(downloadItem, resolvedFilename) {
   if (!config.autoIntercept) return false;
   if (!downloadItem || typeof downloadItem !== "object") return false;
+  if (Date.now() < startupIgnoreUntil) return false;
   if (interceptedDownloadIds.has(downloadItem.id)) return true;
 
-  // Never intercept historical completed/interrupted downloads replayed by Chromium on startup
+  // Never intercept historical completed/interrupted/paused downloads replayed by Chromium
+  if (downloadItem.endTime || downloadItem.error || downloadItem.paused === true) {
+    return false;
+  }
   if (downloadItem.state && downloadItem.state !== "in_progress") {
     return false;
   }
   if (downloadItem.startTime) {
     const startMs = Date.parse(downloadItem.startTime);
-    if (Number.isFinite(startMs) && Date.now() - startMs > 15000) {
+    if (Number.isFinite(startMs) && Date.now() - startMs > 10000) {
       return false;
     }
   }
@@ -835,9 +847,10 @@ function tryInterceptBrowserDownload(downloadItem, resolvedFilename) {
     extractFilenameFromUrl(targetUrl)
   ).trim();
 
+  const fileSize = typeof downloadItem.fileSize === "number" ? downloadItem.fileSize : -1;
   const mime = String(downloadItem.mime || "").toLowerCase();
-  const isBinaryMime =
-    mime.startsWith("application/octet-stream") ||
+  const hasKnownExt = matchesInterceptExtension(targetUrl, filename);
+  const isSpecificArchiveOrAppMime =
     mime.startsWith("application/zip") ||
     mime.startsWith("application/x-zip") ||
     mime.startsWith("application/x-rar") ||
@@ -845,17 +858,19 @@ function tryInterceptBrowserDownload(downloadItem, resolvedFilename) {
     mime.startsWith("application/x-msdownload") ||
     mime.startsWith("application/x-iso") ||
     mime.startsWith("application/vnd.microsoft") ||
-    mime.startsWith("application/pdf") ||
     mime.startsWith("video/") ||
     mime.startsWith("audio/");
-  const isLargeFile =
-    typeof downloadItem.fileSize === "number" && downloadItem.fileSize >= 1024 * 1024;
+  const isGenericBinaryLarge =
+    (mime.startsWith("application/octet-stream") || mime.startsWith("application/pdf")) &&
+    fileSize >= 256 * 1024;
+  const isLargeFile = fileSize >= 1024 * 1024;
   const isGDrive =
     isGoogleDriveUrl(targetUrl) || isGoogleDriveUrl(downloadItem.url);
 
   if (
-    !matchesInterceptExtension(targetUrl, filename) &&
-    !isBinaryMime &&
+    !hasKnownExt &&
+    !isSpecificArchiveOrAppMime &&
+    !isGenericBinaryLarge &&
     !isLargeFile &&
     !isGDrive
   ) {
