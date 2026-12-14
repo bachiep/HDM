@@ -280,6 +280,9 @@ async fn convert_local_media(
     audio_bitrate: Option<String>,
     trim_start: Option<String>,
     trim_end: Option<String>,
+    resolution: Option<String>,
+    quality: Option<String>,
+    encoder: Option<String>,
 ) -> Result<String, String> {
     let ffmpeg_path = state.engine.get_settings().await.ffmpeg_path;
     media_tools::convert_local_media(
@@ -288,7 +291,117 @@ async fn convert_local_media(
         audio_bitrate,
         trim_start,
         trim_end,
+        resolution,
+        quality,
+        encoder,
         &ffmpeg_path,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn merge_media_files(
+    state: State<'_, AppState>,
+    input_paths: Vec<String>,
+    output_format: String,
+) -> Result<String, String> {
+    let ffmpeg_path = state.engine.get_settings().await.ffmpeg_path;
+    media_tools::merge_media_files(input_paths, output_format, &ffmpeg_path).await
+}
+
+#[tauri::command]
+async fn mux_video_audio(
+    state: State<'_, AppState>,
+    video_path: String,
+    audio_path: String,
+    output_format: Option<String>,
+) -> Result<String, String> {
+    let ffmpeg_path = state.engine.get_settings().await.ffmpeg_path;
+    media_tools::mux_video_audio(video_path, audio_path, output_format, &ffmpeg_path).await
+}
+
+#[tauri::command]
+async fn compress_video(
+    state: State<'_, AppState>,
+    input_path: String,
+    target_mb: Option<f64>,
+    crf: Option<u8>,
+    resolution: Option<String>,
+) -> Result<String, String> {
+    let ffmpeg_path = state.engine.get_settings().await.ffmpeg_path;
+    media_tools::compress_video(input_path, target_mb, crf, resolution, &ffmpeg_path).await
+}
+
+#[tauri::command]
+async fn process_audio_tool(
+    state: State<'_, AppState>,
+    input_path: String,
+    action: String,
+    gain_db: Option<f32>,
+    output_format: Option<String>,
+) -> Result<String, String> {
+    let ffmpeg_path = state.engine.get_settings().await.ffmpeg_path;
+    media_tools::process_audio_tool(input_path, action, gain_db, output_format, &ffmpeg_path).await
+}
+
+#[tauri::command]
+async fn burn_subtitles(
+    state: State<'_, AppState>,
+    video_path: String,
+    subtitle_path: String,
+) -> Result<String, String> {
+    let ffmpeg_path = state.engine.get_settings().await.ffmpeg_path;
+    media_tools::burn_subtitles(video_path, subtitle_path, &ffmpeg_path).await
+}
+
+#[tauri::command]
+async fn extract_video_frame(
+    state: State<'_, AppState>,
+    video_path: String,
+    timestamp: String,
+    format: String,
+) -> Result<String, String> {
+    let ffmpeg_path = state.engine.get_settings().await.ffmpeg_path;
+    media_tools::extract_video_frame(video_path, timestamp, format, &ffmpeg_path).await
+}
+
+#[tauri::command]
+async fn inspect_local_media(
+    state: State<'_, AppState>,
+    input_path: String,
+) -> Result<media_tools::LocalMediaInfo, String> {
+    let ffmpeg_path = state.engine.get_settings().await.ffmpeg_path;
+    media_tools::inspect_local_media(input_path, &ffmpeg_path).await
+}
+
+#[tauri::command]
+async fn list_tts_voices() -> Result<Vec<String>, String> {
+    media_tools::list_tts_voices().await
+}
+
+#[tauri::command]
+async fn text_to_speech_file(
+    state: State<'_, AppState>,
+    text: String,
+    voice: Option<String>,
+    rate: Option<i8>,
+    output_format: String,
+    save_dir: Option<String>,
+) -> Result<String, String> {
+    let settings = state.engine.get_settings().await;
+    let effective_dir = save_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| settings.default_save_dir.clone());
+    media_tools::text_to_speech_file(
+        text,
+        voice,
+        rate,
+        output_format,
+        effective_dir,
+        &settings.ffmpeg_path,
     )
     .await
 }
@@ -764,6 +877,15 @@ pub fn run() {
             download_subtitle_only,
             convert_subtitle_file,
             convert_local_media,
+            merge_media_files,
+            mux_video_audio,
+            compress_video,
+            process_audio_tool,
+            burn_subtitles,
+            extract_video_frame,
+            inspect_local_media,
+            list_tts_voices,
+            text_to_speech_file,
             test_cookie_source,
             get_available_encoders
         ])

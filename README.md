@@ -3,22 +3,26 @@
 </p>
 
 <p align="center">
-  <strong>Hyper Download Manager (HDM) v2.3.2</strong> — A modern, open-source, high-speed multi-connection download manager and adaptive small-file transfer accelerator built with <strong>Rust</strong>, <strong>Tauri v2</strong>, and <strong>React + TypeScript</strong>.
+  <strong>Hyper Download Manager (HDM) v2.4.0</strong> — A modern, open-source, high-speed multi-connection download manager and adaptive small-file transfer accelerator built with <strong>Rust</strong>, <strong>Tauri v2</strong>, and <strong>React + TypeScript</strong>.
 </p>
 
 ---
 
-## Highlights (v2.3.2)
+## Highlights (v2.4.0)
+
+- **6-Tab Pro Media Studio (`MediaToolsPanel.tsx`, `MediaStudioExtraTabs.tsx`, `media_tools.rs`)**: Dedicated sidebar **TOOLS → Media Tools** workspace powered by local FFmpeg, `yt-dlp`, Windows SAPI, and pure Rust (every output has 1-click **Open Folder**):
+  - **Convert**: Single or batch multi-file converter (`MP4/MKV/WEBM/MOV/AVI/MP3/M4A/WAV/FLAC/OGG/OPUS/GIF`), Resolution (`Original/4K/1080p/720p/480p`), Quality (`High/Balanced/Small`), live Encoder detection (`h264_nvenc`, `h264_qsv`, `h264_amf`, `libx264`), palette-optimized GIFs (`palettegen,paletteuse`), Audio Bitrate, and lossless `-c copy` Trim.
+  - **Merge & Compress**: 1-click **Mux Video + Audio** (merges split `.f616.mp4` + `.f251.webm`), **Concat/Merge Videos** (2+ clips with reorder & `-c copy` fast path), and **Smart Compress** (Target Size `8 MB Discord` / `25 MB Mail` / `50 MB` / custom MB or `CRF 18–36` + scaling).
+  - **Audio & TTS**: **Normalize Loudness** (`EBU R128 loudnorm`), **Adjust Volume** (`-24..+24 dB`), lossless **Mute Video** (`-c:v copy -an`), and offline **Windows SAPI Text-to-Speech** (`MP3`/`WAV`/`M4A` with voice & speed controls).
+  - **Subtitles**: Standalone subtitle downloader (`yt-dlp --skip-download --write-subs`), pure-Rust `.srt` ↔ `.vtt` ↔ `.txt` converter, and **Burn Subtitles (Hardsub MP4)**.
+  - **Channel / Playlist**: Paginated `Start–End` (`1–50`, up to `200`/page) loader with title search filter, selectable checklist, and quality presets.
+  - **Inspector & Frame**: Instant `ffmpeg -i` metadata grid (Codec, Resolution, FPS, Duration, Bitrate, Audio, File Size) + **Extract Thumbnail Frame** (`PNG`/`JPG`).
 
 - **1:1 Classic IDM "Download File Info" Dialog & Multi-Window Architecture**: Browser captures immediately pause the browser download while silently waking `--background` via Native Messaging (canceling/erasing Edge/Chrome with 0 bytes written), deduplicate by URL (`PromptStore::find_by_url`, max 5 concurrent confirm windows, Chromium history-replay & 3s URL dedup guards), and open a pixel-perfect zero-overflow 2-column **Download File Info (`560×365` / `560×475` for media)** dialog with right-side **File Type Icon + Tabular Size + Resume Capability Preview Card**, `Category`, `Description`, `Connections (1–32)`, `Speed Limit (KB/s)`, `Download Later`, and **Download Progress (`560×460` / `560×285` compact)** with live OS titlebar percentage updates.
 - **Accurate Google Drive / CDN Probing (`engine.rs`, `gdrive.rs`)**: `probe_url` falls back to lightweight `GET Range: bytes=0-0` whenever `HEAD` omits `Content-Length`, `Accept-Ranges`, or `Content-Disposition` (resolving exact filenames and sizes for `drive.usercontent.google.com`, GitHub Releases, and CDNs).
 - **Zero-Split Media Safety & `cookies.txt` Support (`ytdlp.rs`, `SettingsModal.tsx`)**: Prevents unmerged `.f616.mp4` + `.f251.webm` split files when FFmpeg is absent (`b[ext=mp4]/b` progressive fallback or actionable prompt), adds Netscape `cookies.txt` file picker (`file:<path>`) + live **Test Cookies** verification (`test_cookie_source`) with Chromium App-Bound Encryption detection.
 - **Fast Stream-Copy Trim & Hardware Encoder Detection (`media_tools.rs`)**: `convert_local_media` automatically uses lossless `-c copy` stream-copy trimming (10×–50× faster) when input/output extensions match without audio re-encoding, and `get_available_encoders` detects `h264_nvenc`, `h264_qsv`, `h264_amf`, and `libx264`.
 - **Google Drive Direct Multi-Connection Downloader (`gdrive.rs`)**: Automatically resolves `drive.google.com/file/d/<ID>`, `/open?id=`, and `/uc?id=` links to `drive.usercontent.google.com/download` (parsing virus-scan confirm/uuid interstitials and `Content-Disposition` filenames) and routes them straight through HDM's **8-connection HTTP Range engine**.
-- **Built-in Media Tools (`MediaToolsPanel.tsx` & `media_tools.rs`)**: Dedicated sidebar **TOOLS → Media Tools** workspace with 3 focused tabs:
-  - **Converter & Trim**: Local FFmpeg converter & trimmer (`mp4`, `mkv`, `webm`, `mov`, `mp3`, `m4a`, `wav`, `flac`, `ogg`, `gif`, optional audio bitrate `320k`/`192k`/`128k`, `MM:SS`/`HH:MM:SS` trim, and inline **1-Click Install FFmpeg** banner).
-  - **Subtitles**: Standalone subtitle downloader (`yt-dlp --skip-download --write-subs`) + instant pure-Rust `.srt` ↔ `.vtt` ↔ `.txt` transcript converter.
-  - **Channel / Playlist**: Paginated `Start–End` (`1–50`, up to `200`/page) batch loader for YouTube Channels (`/@handle`), Playlists, TikTok Accounts, and Bilibili Channels with selectable checklist & quality presets.
 - **XGetter-Class Media Engine + YouTube EJS `--js-runtimes node` (`ytdlp.rs`)**: Auto-detects `node` on `PATH` and passes `--js-runtimes node` for YouTube 4K/8K & anti-throttle alongside `--trim-filenames 150` and `--socket-timeout 15`. Supports 70+ sites, **Quality** selector (`Best MP4 8-Conn`, `8K/4K/2K/1080p`, `Audio M4A/MP3`), **Subtitles**, **Video Trimming**, **Browser Cookie Auth**, and **1-Click Local FFmpeg Install** into `%LOCALAPPDATA%\HDM\bin\`.
 - **Async Multi-Connection HTTP/1.1 & HTTP/2 Engine**: Splits files (including resolved progressive MP4 streams and Google Drive files) into up to 32 concurrent byte-range chunks with pre-allocation, disjoint offset writes, strict `206 Partial Content` range checks, 1.5s sliding-window live speed & ETA, dynamic work-stealing, per-download + global speed limits, true Pause & Resume, **Refresh Expired Link**, and atomic JSON state persistence.
 - **Zero-Byte Output Guard & Real Video URL Resolution**: `content.js` resolves real `/watch?v=...`, `/shorts/...`, `/reel/...`, `/video/...`, `/status/...` links from feed cards (never bare homepages), while `ytdlp.rs`, `media_tools.rs`, and `engine.rs` reject bare homepages and verify a non-empty (`size > 0`) file exists on disk before marking any job completed.
@@ -27,7 +31,7 @@
 - **Download Scheduler + System Tray + Windows Clipboard Watcher**: Local `HH:MM` active-window scheduler with post-completion actions (`notify`, `none`, `sleep`, `shutdown`), single-instance system tray (`Show HDM`, `Pause All`, `Resume All`, `Quit`, minimize-to-tray), and live clipboard URL detection banner.
 - **HDM TurboCopy (AIMD Adaptive Multi-Thread Small-File Transfer)**: Decoupled multi-reader RAM-buffered pipeline (`auto` with Win32 `GetDriveTypeW` + `GetVolumeInformationW` FAT32/exFAT/NTFS detection and AIMD writer tuning `2..=12`, `ssd`, `removable`, and `burst_tar` POSIX USTAR 0%-store sequential archiver) + Windows Explorer HKCU context menu (`Transfer with HDM TurboCopy`).
 - **Built-in Cryptographic Integrity Verification**: Single-pass streaming SHA-256 & MD5 hashing with instant match/mismatch badges against expected checksums.
-- **Chrome & Edge Manifest V3 Extension (v2.3.2)**: Zero-error Native Messaging ping check when HDM is closed, pause-while-waking auto-interception with Chromium history-replay (`state === "in_progress"`, `< 15s`) and 3s duplicate guards, Google Drive auto-interception & right-click download support, context menus (`Download video / playlist with HDM`), per-tab HLS/DASH/video/audio media sniffer, and **Send All Page Media**.
+- **Chrome & Edge Manifest V3 Extension (v2.4.0)**: Zero-error Native Messaging ping check when HDM is closed, pause-while-waking auto-interception with Chromium history-replay (`state === "in_progress"`, `< 15s`) and 3s duplicate guards, Google Drive auto-interception & right-click download support, context menus (`Download video / playlist with HDM`), per-tab HLS/DASH/video/audio media sniffer, and **Send All Page Media**.
 - **Apple HIG Liquid Glass UI + 8 Languages**: Dark & Light themes, 60-tick throughput sparkline, per-chunk visual progress bars, tabular numerals (`tnum`), and live-switchable **English (`en`)**, **Vietnamese (`vi`)**, **Japanese (`ja`)**, **Simplified Chinese (`zh`)**, **Korean (`ko`)**, **Spanish (`es`)**, **French (`fr`)**, and **German (`de`)**.
 
 ---
@@ -56,24 +60,24 @@
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────┐
-│                    HDM Desktop App v2.3.2 (Tauri v2)                    │
+│                    HDM Desktop App v2.4.0 (Tauri v2)                    │
 ├───────────────────────────────────┬─────────────────────────────────────┤
 │   Frontend (React + TypeScript)   │      Backend (Rust + Tokio)         │
 │  • Liquid Glass UI & Dark/Light   │  • engine.rs: HTTP Range + Scheduler│
 │  • 60-tick SVG Speed Sparkline    │  • gdrive.rs: Drive Direct Resolver │
 │  • Site Grabber & Refresh Link    │  • media_parser.rs: Native HLS/DASH │
-│  • Media Tools (Convert/Sub/List) │  • media_tools.rs: FFmpeg + `-c copy`│
+│  • 6-Tab Pro Media Studio         │  • media_tools.rs: Mux/Compress/TTS │
 │  • TurboCopy Panel & Benchmark    │  • grabber.rs: Same-host crawler    │
 │  • Clipboard Prompt + Cookie Test │  • ytdlp.rs: Safe-mux + EJS node    │
 │  • 8-Language i18n                │  • clipboard.rs & shell_ext.rs      │
 │                                   │  • hasher.rs & turbocopy.rs         │
 │           Tauri v2 IPC            │  • storage.rs: Atomic JSON state    │
-│    (36 commands + 7 events) ◄────►│  • ws_bridge.rs: 127.0.0.1 WS       │
+│    (45 commands + 7 events) ◄────►│  • ws_bridge.rs: 127.0.0.1 WS       │
 └───────────────────────────────────┴──────────────────▲──────────────────┘
                                                        │ ws://127.0.0.1:45890
                                                        │ Origin Check + 64-hex Auth
                                     ┌──────────────────┴──────────────────┐
-                                    │ Chrome / Edge MV3 Extension v2.3.2  │
+                                    │ Chrome / Edge MV3 Extension v2.4.0  │
                                     │ • Auto-intercept + GDrive links     │
                                     │ • Context menus + Send All Media    │
                                     │ • HLS/DASH/Video/Audio sniffer      │
@@ -138,7 +142,7 @@ npm run tauri build
 
 Artifacts produced:
 - Standalone executable: `src-tauri/target/release/hdm.exe`
-- Windows NSIS installer: `src-tauri/target/release/bundle/nsis/HDM_2.3.2_x64-setup.exe`
+- Windows NSIS installer: `src-tauri/target/release/bundle/nsis/HDM_2.4.0_x64-setup.exe`
 
 ---
 

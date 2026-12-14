@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import type {
   AddDownloadRequest,
   AppSettings,
@@ -13,6 +14,7 @@ import type {
   GrabberRequest,
   HashResult,
   IncomingBrowserDownload,
+  LocalMediaInfo,
   MediaProbeResult,
   MediaToolsStatus,
   PlaylistEntry,
@@ -699,6 +701,9 @@ export async function convertLocalMedia(req: {
   audioBitrate?: string;
   trimStart?: string;
   trimEnd?: string;
+  resolution?: string;
+  quality?: string;
+  encoder?: string;
 }): Promise<string> {
   if (isTauriRuntime()) {
     return invoke<string>("convert_local_media", {
@@ -707,10 +712,149 @@ export async function convertLocalMedia(req: {
       audioBitrate: req.audioBitrate?.trim() || null,
       trimStart: req.trimStart?.trim() || null,
       trimEnd: req.trimEnd?.trim() || null,
+      resolution: req.resolution?.trim() || null,
+      quality: req.quality?.trim() || null,
+      encoder: req.encoder?.trim() || null,
     });
   }
   await new Promise((r) => window.setTimeout(r, 700));
   return req.inputPath.replace(/\.[^.]+$/, `_converted.${req.outputFormat}`);
+}
+
+export async function mergeMediaFiles(
+  inputPaths: string[],
+  outputFormat: string
+): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>("merge_media_files", { inputPaths, outputFormat });
+  }
+  await new Promise((r) => window.setTimeout(r, 600));
+  return `C:\\Users\\Downloads\\merged_output.${outputFormat}`;
+}
+
+export async function muxVideoAudio(
+  videoPath: string,
+  audioPath: string,
+  outputFormat?: string
+): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>("mux_video_audio", {
+      videoPath,
+      audioPath,
+      outputFormat: outputFormat?.trim() || null,
+    });
+  }
+  await new Promise((r) => window.setTimeout(r, 500));
+  return videoPath.replace(/\.[^.]+$/, `_muxed.${outputFormat || "mp4"}`);
+}
+
+export async function compressVideo(req: {
+  inputPath: string;
+  targetMb?: number;
+  crf?: number;
+  resolution?: string;
+}): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>("compress_video", {
+      inputPath: req.inputPath,
+      targetMb: req.targetMb ?? null,
+      crf: req.crf ?? null,
+      resolution: req.resolution?.trim() || null,
+    });
+  }
+  await new Promise((r) => window.setTimeout(r, 650));
+  return req.inputPath.replace(/\.[^.]+$/, "_compressed.mp4");
+}
+
+export async function processAudioTool(req: {
+  inputPath: string;
+  action: "normalize" | "gain" | "mute_video";
+  gainDb?: number;
+  outputFormat?: string;
+}): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>("process_audio_tool", {
+      inputPath: req.inputPath,
+      action: req.action,
+      gainDb: req.gainDb ?? null,
+      outputFormat: req.outputFormat?.trim() || null,
+    });
+  }
+  await new Promise((r) => window.setTimeout(r, 500));
+  return req.inputPath.replace(/\.[^.]+$/, `_${req.action}.${req.outputFormat || "mp4"}`);
+}
+
+export async function burnSubtitles(
+  videoPath: string,
+  subtitlePath: string
+): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>("burn_subtitles", { videoPath, subtitlePath });
+  }
+  await new Promise((r) => window.setTimeout(r, 650));
+  return videoPath.replace(/\.[^.]+$/, "_hardsub.mp4");
+}
+
+export async function extractVideoFrame(
+  videoPath: string,
+  timestamp: string,
+  format: string
+): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>("extract_video_frame", { videoPath, timestamp, format });
+  }
+  await new Promise((r) => window.setTimeout(r, 350));
+  return videoPath.replace(/\.[^.]+$/, `_frame.${format}`);
+}
+
+export async function inspectLocalMedia(
+  inputPath: string
+): Promise<LocalMediaInfo> {
+  if (isTauriRuntime()) {
+    return invoke<LocalMediaInfo>("inspect_local_media", { inputPath });
+  }
+  await new Promise((r) => window.setTimeout(r, 300));
+  return {
+    filename: inputPath.split(/[\\/]/).pop() || "sample.mp4",
+    format: "mov,mp4,m4a,3gp,3g2,mj2",
+    durationSecs: 245.6,
+    fileSize: 84_200_000,
+    videoCodec: "h264",
+    width: 1920,
+    height: 1080,
+    fps: 60,
+    audioCodec: "aac",
+    sampleRate: 48000,
+    channels: "stereo",
+    bitrateKbps: 2742,
+  };
+}
+
+export async function listTtsVoices(): Promise<string[]> {
+  if (isTauriRuntime()) {
+    return invoke<string[]>("list_tts_voices");
+  }
+  return ["Microsoft David Desktop", "Microsoft Zira Desktop"];
+}
+
+export async function textToSpeechFile(req: {
+  text: string;
+  voice?: string;
+  rate?: number;
+  outputFormat: string;
+  saveDir: string;
+}): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>("text_to_speech_file", {
+      text: req.text,
+      voice: req.voice?.trim() || null,
+      rate: req.rate ?? null,
+      outputFormat: req.outputFormat,
+      saveDir: req.saveDir,
+    });
+  }
+  await new Promise((r) => window.setTimeout(r, 500));
+  return `${req.saveDir}\\hdm_tts_${Date.now()}.${req.outputFormat}`;
 }
 
 export async function testCookieSource(cookieSource: string): Promise<string> {
@@ -841,6 +985,38 @@ export async function pickFile(
     filters,
   });
   return typeof selected === "string" ? selected : null;
+}
+
+export async function pickMultipleFiles(
+  filters?: { name: string; extensions: string[] }[]
+): Promise<string[]> {
+  if (!isTauriRuntime()) {
+    return [
+      "C:\\Users\\Downloads\\clip_01.mp4",
+      "C:\\Users\\Downloads\\clip_02.mp4",
+    ];
+  }
+  const selected = await openDialog({
+    directory: false,
+    multiple: true,
+    filters,
+  });
+  if (Array.isArray(selected)) {
+    return selected.filter((item): item is string => typeof item === "string");
+  }
+  if (typeof selected === "string") {
+    return [selected];
+  }
+  return [];
+}
+
+export async function openFileFolder(filePath: string): Promise<void> {
+  if (!isTauriRuntime() || !filePath.trim()) return;
+  try {
+    await revealItemInDir(filePath);
+  } catch {
+    // Ignore if platform opener fails
+  }
 }
 
 export async function listenDownloadsUpdated(

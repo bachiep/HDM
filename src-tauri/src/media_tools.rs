@@ -1,19 +1,38 @@
-//! HDM v2.2.0 Media Tools:
+//! HDM v2.4.0 Pro Media Studio:
 //! - Standalone Subtitle Downloader (`yt-dlp --skip-download --write-subs`)
 //! - Pure-Rust Subtitle Converter (`.srt` <-> `.vtt` <-> `.txt`)
-//! - Local FFmpeg Media Converter & Trimmer (`mp4`, `mkv`, `webm`, `mov`, `mp3`, `m4a`, `wav`, `flac`, `ogg`, `gif`)
+//! - Local FFmpeg Media Converter & Trimmer (`mp4`, `mkv`, `webm`, `mov`, `avi`, `mp3`, `m4a`, `wav`, `flac`, `ogg`, `opus`, `gif`)
+//! - Merge / Concat, Video+Audio Muxer, Smart Compressor, Audio Processor, Hardsub Burner, Frame Extractor, Media Inspector, Offline Windows SAPI TTS
 
 use crate::engine::validate_url;
 use crate::ytdlp::{
     apply_common_ytdlp_flags, apply_cookie_arg, resolve_ffmpeg_path, validate_media_target,
     validate_subtitle_lang, validate_trim_timestamp,
 };
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, SystemTime};
 use tokio::process::Command;
 
 const MAX_SUBTITLE_BYTES: u64 = 20 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalMediaInfo {
+    pub filename: String,
+    pub format: String,
+    pub duration_secs: Option<f64>,
+    pub file_size: u64,
+    pub video_codec: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub fps: Option<f64>,
+    pub audio_codec: Option<String>,
+    pub sample_rate: Option<u32>,
+    pub channels: Option<String>,
+    pub bitrate_kbps: Option<u64>,
+}
 
 pub fn validate_subtitle_target_format(raw: &str, allow_txt: bool) -> Result<String, String> {
     let lower = raw.trim().to_ascii_lowercase();
@@ -28,11 +47,51 @@ pub fn validate_media_output_format(raw: &str) -> Result<String, String> {
     let lower = raw.trim().to_ascii_lowercase();
     if matches!(
         lower.as_str(),
-        "mp4" | "mkv" | "webm" | "mov" | "mp3" | "m4a" | "wav" | "flac" | "ogg" | "gif"
+        "mp4" | "mkv" | "webm" | "mov" | "avi" | "mp3" | "m4a" | "wav" | "flac" | "ogg" | "opus" | "gif"
     ) {
         Ok(lower)
     } else {
         Err(format!("Unsupported media output format '{}'", raw))
+    }
+}
+
+pub fn validate_resolution(raw: &str) -> Result<u32, String> {
+    let clean = raw.trim().to_ascii_lowercase();
+    let normalized = clean.strip_suffix('p').unwrap_or(&clean);
+    match normalized {
+        "2160" | "4k" => Ok(2160),
+        "1080" => Ok(1080),
+        "720" => Ok(720),
+        "480" => Ok(480),
+        _ => Err(format!("Unsupported resolution '{}'", raw)),
+    }
+}
+
+pub fn validate_quality_preset(raw: &str) -> Result<String, String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "high" | "balanced" | "small" => Ok(lower),
+        _ => Err(format!("Unsupported quality preset '{}'", raw)),
+    }
+}
+
+pub fn validate_encoder_allowlist(raw: &str) -> Result<String, String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "auto"
+            | "libx264"
+            | "libx265"
+            | "h264_nvenc"
+            | "hevc_nvenc"
+            | "h264_qsv"
+            | "hevc_qsv"
+            | "h264_amf"
+            | "hevc_amf"
+    ) {
+        Ok(lower)
+    } else {
+        Err(format!("Unsupported encoder '{}'", raw))
     }
 }
 
@@ -322,7 +381,7 @@ pub async fn download_subtitle_only(
 }
 
 /// Builds FFmpeg CLI arguments, using `-c copy` for fast lossless stream-copy trim
-/// when input/output extensions match and no audio bitrate re-encode is requested.
+/// when input/output extensions match and no re-encoding options are requested.
 pub fn build_ffmpeg_args(
     in_path: &Path,
     out_path: &Path,
@@ -330,6 +389,31 @@ pub fn build_ffmpeg_args(
     bitrate: Option<&str>,
     trim_start: Option<&str>,
     trim_end: Option<&str>,
+) -> Vec<String> {
+    build_ffmpeg_args_v2(
+        in_path,
+        out_path,
+        out_fmt,
+        bitrate,
+        trim_start,
+        trim_end,
+        None,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_ffmpeg_args_v2(
+    in_path: &Path,
+    out_path: &Path,
+    out_fmt: &str,
+    bitrate: Option<&str>,
+    trim_start: Option<&str>,
+    trim_end: Option<&str>,
+    resolution_height: Option<u32>,
+    quality: Option<&str>,
+    encoder: Option<&str>,
 ) -> Vec<String> {
     let mut args = vec!["-y".to_string()];
     if let Some(s) = trim_start {
@@ -350,9 +434,17 @@ pub fn build_ffmpeg_args(
         .unwrap_or_default();
     let same_ext = !in_ext.is_empty() && in_ext == out_fmt;
     let is_trim = trim_start.is_some() || trim_end.is_some();
-    let is_audio_only = matches!(out_fmt, "mp3" | "m4a" | "wav" | "flac" | "ogg");
+    let is_audio_only = matches!(out_fmt, "mp3" | "m4a" | "wav" | "flac" | "ogg" | "opus");
+    let custom_enc = encoder.filter(|e| *e != "auto");
 
-    if same_ext && is_trim && bitrate.is_none() && out_fmt != "gif" {
+    if same_ext
+        && is_trim
+        && bitrate.is_none()
+        && out_fmt != "gif"
+        && resolution_height.is_none()
+        && quality.is_none()
+        && custom_enc.is_none()
+    {
         args.push("-c".to_string());
         args.push("copy".to_string());
     } else if is_audio_only {
@@ -362,11 +454,72 @@ pub fn build_ffmpeg_args(
             args.push(br.to_string());
         }
     } else if out_fmt == "gif" {
+        let width_expr = match resolution_height {
+            Some(2160) => "1280",
+            Some(1080) => "800",
+            Some(720) => "640",
+            Some(480) => "480",
+            _ => "640",
+        };
         args.push("-vf".to_string());
-        args.push("fps=15,scale=640:-1:flags=lanczos".to_string());
-    } else if let Some(br) = bitrate {
-        args.push("-b:a".to_string());
-        args.push(br.to_string());
+        args.push(format!(
+            "fps=15,scale={}:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
+            width_expr
+        ));
+    } else {
+        if let Some(h) = resolution_height {
+            args.push("-vf".to_string());
+            args.push(format!("scale=-2:{}", h));
+        }
+        if let Some(enc) = custom_enc {
+            args.push("-c:v".to_string());
+            args.push(enc.to_string());
+        }
+        if let Some(q) = quality {
+            let enc_name = custom_enc.unwrap_or("libx264");
+            if enc_name.ends_with("_nvenc") {
+                args.push("-cq".to_string());
+                args.push(match q {
+                    "high" => "19",
+                    "small" => "30",
+                    _ => "24",
+                }.to_string());
+            } else if enc_name.ends_with("_qsv") {
+                args.push("-global_quality".to_string());
+                args.push(match q {
+                    "high" => "19",
+                    "small" => "30",
+                    _ => "24",
+                }.to_string());
+            } else if enc_name.ends_with("_amf") {
+                args.push("-qp_i".to_string());
+                args.push(match q {
+                    "high" => "19",
+                    "small" => "30",
+                    _ => "24",
+                }.to_string());
+            } else if out_fmt == "webm" && custom_enc.is_none() {
+                args.push("-crf".to_string());
+                args.push(match q {
+                    "high" => "20",
+                    "small" => "35",
+                    _ => "28",
+                }.to_string());
+                args.push("-b:v".to_string());
+                args.push("0".to_string());
+            } else {
+                args.push("-crf".to_string());
+                args.push(match q {
+                    "high" => "18",
+                    "small" => "28",
+                    _ => "23",
+                }.to_string());
+            }
+        }
+        if let Some(br) = bitrate {
+            args.push("-b:a".to_string());
+            args.push(br.to_string());
+        }
     }
 
     args.push(out_path.to_string_lossy().to_string());
@@ -421,27 +574,89 @@ pub async fn get_available_encoders(configured_ffmpeg: &str) -> Result<Vec<Strin
     Ok(parse_available_encoders(&String::from_utf8_lossy(&out.stdout)))
 }
 
+fn strip_windows_unc_prefix(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+}
+
+async fn canonicalize_nonempty_file(raw: &str, label: &str) -> Result<(PathBuf, u64), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{} path is empty", label));
+    }
+    let canon = tokio::fs::canonicalize(trimmed)
+        .await
+        .map_err(|_| format!("{} file not found: {}", label, raw))?;
+    let meta = tokio::fs::metadata(&canon)
+        .await
+        .map_err(|_| format!("{} file not found: {}", label, raw))?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err(format!("{} file is missing or empty", label));
+    }
+    Ok((canon, meta.len()))
+}
+
+fn require_ffmpeg(configured_ffmpeg: &str) -> Result<PathBuf, String> {
+    resolve_ffmpeg_path(configured_ffmpeg).ok_or_else(|| {
+        "FFmpeg is required for this media tool. Click 'Install FFmpeg' first.".to_string()
+    })
+}
+
+async fn run_ffmpeg_to_output(
+    ffmpeg_exe: &Path,
+    args: &[String],
+    out_path: &Path,
+    timeout_secs: u64,
+    err_prefix: &str,
+) -> Result<String, String> {
+    let mut cmd = Command::new(ffmpeg_exe);
+    cmd.args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let output = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
+        .await
+        .map_err(|_| format!("{} timed out", err_prefix))?
+        .map_err(|e| format!("Failed spawning ffmpeg: {}", e))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let _ = tokio::fs::remove_file(out_path).await;
+        return Err(format!("{} failed: {}", err_prefix, stderr.trim()));
+    }
+
+    let out_meta = tokio::fs::metadata(out_path)
+        .await
+        .map_err(|_| format!("{} finished but output file is missing", err_prefix))?;
+    if !out_meta.is_file() || out_meta.len() == 0 {
+        let _ = tokio::fs::remove_file(out_path).await;
+        return Err(format!("{} produced an empty (0-byte) output file", err_prefix));
+    }
+
+    Ok(strip_windows_unc_prefix(out_path))
+}
+
 /// Converts or trims a local media file using FFmpeg.
+#[allow(clippy::too_many_arguments)]
 pub async fn convert_local_media(
     input_path: String,
     output_format: String,
     audio_bitrate: Option<String>,
     trim_start: Option<String>,
     trim_end: Option<String>,
+    resolution: Option<String>,
+    quality: Option<String>,
+    encoder: Option<String>,
     configured_ffmpeg: &str,
 ) -> Result<String, String> {
-    let ffmpeg_exe = resolve_ffmpeg_path(configured_ffmpeg).ok_or_else(|| {
-        "FFmpeg is required for local media conversion. Click 'Install FFmpeg' first.".to_string()
-    })?;
-    let in_path = tokio::fs::canonicalize(input_path.trim())
-        .await
-        .map_err(|_| format!("Input media file not found: {}", input_path))?;
-    let meta = tokio::fs::metadata(&in_path)
-        .await
-        .map_err(|_| format!("Input media file not found: {}", input_path))?;
-    if !meta.is_file() || meta.len() == 0 {
-        return Err("Input media file is missing or empty".to_string());
-    }
+    let ffmpeg_exe = require_ffmpeg(configured_ffmpeg)?;
+    let (in_path, _) = canonicalize_nonempty_file(&input_path, "Input media").await?;
 
     let fmt = validate_media_output_format(&output_format)?;
     let bitrate = audio_bitrate
@@ -462,49 +677,750 @@ pub async fn convert_local_media(
         .filter(|s| !s.is_empty())
         .map(validate_trim_timestamp)
         .transpose()?;
+    let res_height = resolution
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("original"))
+        .map(validate_resolution)
+        .transpose()?;
+    let qual = quality
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(validate_quality_preset)
+        .transpose()?;
+    let enc = encoder
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(validate_encoder_allowlist)
+        .transpose()?;
 
     let out_path = unique_sibling_path(&in_path, Some("_converted"), &fmt);
-    let args = build_ffmpeg_args(
+    let args = build_ffmpeg_args_v2(
         &in_path,
         &out_path,
         &fmt,
         bitrate.as_deref(),
         start.as_deref(),
         end.as_deref(),
+        res_height,
+        qual.as_deref(),
+        enc.as_deref(),
     );
 
+    run_ffmpeg_to_output(&ffmpeg_exe, &args, &out_path, 600, "FFmpeg conversion").await
+}
+
+pub fn escape_ffmpeg_concat_path(p: &Path) -> String {
+    let clean = strip_windows_unc_prefix(p).replace('\\', "/");
+    clean.replace('\'', r"'\''")
+}
+
+/// Merges/concatenates 2+ media files using FFmpeg concat demuxer (fast `-c copy` first,
+/// falling back to re-encode if stream parameters differ).
+pub async fn merge_media_files(
+    input_paths: Vec<String>,
+    output_format: String,
+    configured_ffmpeg: &str,
+) -> Result<String, String> {
+    if input_paths.len() < 2 {
+        return Err("At least 2 media files are required to merge".to_string());
+    }
+    if input_paths.len() > 100 {
+        return Err("Too many files to merge at once (max 100)".to_string());
+    }
+    let fmt = validate_media_output_format(&output_format)?;
+    if fmt == "gif" {
+        return Err("Cannot merge media files directly into GIF".to_string());
+    }
+    let ffmpeg_exe = require_ffmpeg(configured_ffmpeg)?;
+
+    let mut canonical_paths = Vec::with_capacity(input_paths.len());
+    for p in &input_paths {
+        let (canon, _) = canonicalize_nonempty_file(p, "Input media").await?;
+        canonical_paths.push(canon);
+    }
+
+    let mut list_content = String::new();
+    for p in &canonical_paths {
+        list_content.push_str(&format!("file '{}'\n", escape_ffmpeg_concat_path(p)));
+    }
+
+    let list_file = std::env::temp_dir().join(format!("hdm_concat_{}.txt", uuid::Uuid::new_v4()));
+    tokio::fs::write(&list_file, list_content.as_bytes())
+        .await
+        .map_err(|e| format!("Failed creating temp concat list: {}", e))?;
+
+    let out_path = unique_sibling_path(&canonical_paths[0], Some("_merged"), &fmt);
+    let list_str = strip_windows_unc_prefix(&list_file);
+    let out_str = strip_windows_unc_prefix(&out_path);
+
+    let copy_args = vec![
+        "-y".to_string(),
+        "-f".to_string(),
+        "concat".to_string(),
+        "-safe".to_string(),
+        "0".to_string(),
+        "-i".to_string(),
+        list_str.clone(),
+        "-c".to_string(),
+        "copy".to_string(),
+        out_str.clone(),
+    ];
+
+    let copy_res = run_ffmpeg_to_output(&ffmpeg_exe, &copy_args, &out_path, 600, "FFmpeg merge").await;
+    let final_res = if copy_res.is_ok() {
+        copy_res
+    } else {
+        let _ = tokio::fs::remove_file(&out_path).await;
+        let reencode_args = vec![
+            "-y".to_string(),
+            "-f".to_string(),
+            "concat".to_string(),
+            "-safe".to_string(),
+            "0".to_string(),
+            "-i".to_string(),
+            list_str,
+            out_str,
+        ];
+        run_ffmpeg_to_output(&ffmpeg_exe, &reencode_args, &out_path, 900, "FFmpeg merge (re-encode)").await
+    };
+
+    let _ = tokio::fs::remove_file(&list_file).await;
+    final_res
+}
+
+/// Muxes separate video and audio files into one container (`mp4`, `mkv`, `mov`, `webm`).
+pub async fn mux_video_audio(
+    video_path: String,
+    audio_path: String,
+    output_format: Option<String>,
+    configured_ffmpeg: &str,
+) -> Result<String, String> {
+    let ffmpeg_exe = require_ffmpeg(configured_ffmpeg)?;
+    let (vid, _) = canonicalize_nonempty_file(&video_path, "Video").await?;
+    let (aud, _) = canonicalize_nonempty_file(&audio_path, "Audio").await?;
+
+    let fmt = match output_format.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let lower = raw.to_ascii_lowercase();
+            if matches!(lower.as_str(), "mp4" | "mkv" | "mov" | "webm") {
+                lower
+            } else {
+                return Err(format!("Unsupported mux output format '{}'", raw));
+            }
+        }
+        None => "mp4".to_string(),
+    };
+
+    let out_path = unique_sibling_path(&vid, Some("_muxed"), &fmt);
+    let mut args = vec![
+        "-y".to_string(),
+        "-i".to_string(),
+        strip_windows_unc_prefix(&vid),
+        "-i".to_string(),
+        strip_windows_unc_prefix(&aud),
+        "-map".to_string(),
+        "0:v:0".to_string(),
+        "-map".to_string(),
+        "1:a:0".to_string(),
+    ];
+    if fmt == "mkv" {
+        args.push("-c".to_string());
+        args.push("copy".to_string());
+    } else if fmt == "webm" {
+        args.push("-c:v".to_string());
+        args.push("copy".to_string());
+        args.push("-c:a".to_string());
+        args.push("libopus".to_string());
+    } else {
+        args.push("-c:v".to_string());
+        args.push("copy".to_string());
+        args.push("-c:a".to_string());
+        args.push("aac".to_string());
+    }
+    args.push("-shortest".to_string());
+    args.push(strip_windows_unc_prefix(&out_path));
+
+    run_ffmpeg_to_output(&ffmpeg_exe, &args, &out_path, 600, "FFmpeg mux").await
+}
+
+pub fn compute_target_bitrate_kbps(target_mb: f64, duration_secs: f64, audio_kbps: u64) -> u64 {
+    let safe_dur = duration_secs.max(1.0);
+    let total_bits = target_mb * 8.0 * 1024.0 * 1024.0;
+    let total_kbps = (total_bits / safe_dur / 1000.0).floor() as u64;
+    total_kbps.saturating_sub(audio_kbps).max(150)
+}
+
+/// Compresses a video by target file size (MB) or CRF (18..=36), with optional resolution scaling.
+pub async fn compress_video(
+    input_path: String,
+    target_mb: Option<f64>,
+    crf: Option<u8>,
+    resolution: Option<String>,
+    configured_ffmpeg: &str,
+) -> Result<String, String> {
+    let ffmpeg_exe = require_ffmpeg(configured_ffmpeg)?;
+    let (in_path, _) = canonicalize_nonempty_file(&input_path, "Input video").await?;
+
+    let res_height = resolution
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("original"))
+        .map(validate_resolution)
+        .transpose()?;
+
+    let out_path = unique_sibling_path(&in_path, Some("_compressed"), "mp4");
+    let mut args = vec![
+        "-y".to_string(),
+        "-i".to_string(),
+        strip_windows_unc_prefix(&in_path),
+    ];
+
+    if let Some(h) = res_height {
+        args.push("-vf".to_string());
+        args.push(format!("scale=-2:{}", h));
+    }
+
+    if let Some(mb) = target_mb {
+        if !mb.is_finite() || mb <= 0.1 || mb > 100_000.0 {
+            return Err("Target size (MB) must be between 0.1 and 100000".to_string());
+        }
+        let info = inspect_local_media(input_path, configured_ffmpeg).await?;
+        let duration = info.duration_secs.ok_or_else(|| {
+            "Could not determine video duration for target-size compression".to_string()
+        })?;
+        let audio_kbps = 128u64;
+        let video_kbps = compute_target_bitrate_kbps(mb, duration, audio_kbps);
+        let maxrate = (video_kbps as f64 * 1.5).round() as u64;
+        let bufsize = video_kbps * 2;
+        args.extend([
+            "-c:v".to_string(),
+            "libx264".to_string(),
+            "-b:v".to_string(),
+            format!("{}k", video_kbps),
+            "-maxrate".to_string(),
+            format!("{}k", maxrate),
+            "-bufsize".to_string(),
+            format!("{}k", bufsize),
+            "-preset".to_string(),
+            "medium".to_string(),
+            "-c:a".to_string(),
+            "aac".to_string(),
+            "-b:a".to_string(),
+            format!("{}k", audio_kbps),
+        ]);
+    } else {
+        let crf_val = crf.unwrap_or(26).clamp(18, 36);
+        args.extend([
+            "-c:v".to_string(),
+            "libx264".to_string(),
+            "-crf".to_string(),
+            crf_val.to_string(),
+            "-preset".to_string(),
+            "medium".to_string(),
+            "-c:a".to_string(),
+            "aac".to_string(),
+            "-b:a".to_string(),
+            "128k".to_string(),
+        ]);
+    }
+
+    args.push(strip_windows_unc_prefix(&out_path));
+    run_ffmpeg_to_output(&ffmpeg_exe, &args, &out_path, 900, "FFmpeg compress").await
+}
+
+/// Processes audio on a local media file: `"normalize"` (EBU R128), `"gain"` (-24..+24 dB), or `"mute_video"` (lossless `-an`).
+pub async fn process_audio_tool(
+    input_path: String,
+    action: String,
+    gain_db: Option<f32>,
+    output_format: Option<String>,
+    configured_ffmpeg: &str,
+) -> Result<String, String> {
+    let ffmpeg_exe = require_ffmpeg(configured_ffmpeg)?;
+    let (in_path, _) = canonicalize_nonempty_file(&input_path, "Input media").await?;
+    let act = action.trim().to_ascii_lowercase();
+    if !matches!(act.as_str(), "normalize" | "gain" | "mute_video") {
+        return Err(format!("Unsupported audio tool action '{}'", action));
+    }
+
+    let in_ext = in_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .filter(|e| !e.is_empty())
+        .unwrap_or_else(|| "mp4".to_string());
+
+    let out_ext = match output_format.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => validate_media_output_format(raw)?,
+        None => in_ext,
+    };
+
+    let tag = match act.as_str() {
+        "normalize" => "_normalized",
+        "gain" => "_gain",
+        _ => "_muted",
+    };
+    let out_path = unique_sibling_path(&in_path, Some(tag), &out_ext);
+    let is_video_out = matches!(out_ext.as_str(), "mp4" | "mkv" | "mov" | "avi" | "webm");
+
+    let mut args = vec![
+        "-y".to_string(),
+        "-i".to_string(),
+        strip_windows_unc_prefix(&in_path),
+    ];
+
+    match act.as_str() {
+        "normalize" => {
+            if is_video_out {
+                args.extend(["-c:v".to_string(), "copy".to_string()]);
+            }
+            args.extend([
+                "-af".to_string(),
+                "loudnorm=I=-16:TP=-1.5:LRA=11".to_string(),
+            ]);
+        }
+        "gain" => {
+            let db = gain_db.unwrap_or(0.0);
+            if !db.is_finite() {
+                return Err("Invalid gain value".to_string());
+            }
+            let clamped = db.clamp(-24.0, 24.0);
+            if is_video_out {
+                args.extend(["-c:v".to_string(), "copy".to_string()]);
+            }
+            args.extend(["-af".to_string(), format!("volume={:.1}dB", clamped)]);
+        }
+        "mute_video" => {
+            args.extend(["-c:v".to_string(), "copy".to_string(), "-an".to_string()]);
+        }
+        _ => unreachable!(),
+    }
+
+    args.push(strip_windows_unc_prefix(&out_path));
+    run_ffmpeg_to_output(&ffmpeg_exe, &args, &out_path, 600, "FFmpeg audio tool").await
+}
+
+pub fn escape_ffmpeg_subtitles_path(p: &Path) -> String {
+    strip_windows_unc_prefix(p)
+        .replace('\\', "/")
+        .replace(':', r"\:")
+        .replace('\'', r"\'")
+        .replace('[', r"\[")
+        .replace(']', r"\]")
+}
+
+/// Hard-burns `.srt`/`.vtt`/`.ass` subtitles into an MP4 video.
+pub async fn burn_subtitles(
+    video_path: String,
+    subtitle_path: String,
+    configured_ffmpeg: &str,
+) -> Result<String, String> {
+    let ffmpeg_exe = require_ffmpeg(configured_ffmpeg)?;
+    let (vid, _) = canonicalize_nonempty_file(&video_path, "Video").await?;
+    let (sub, _) = canonicalize_nonempty_file(&subtitle_path, "Subtitle").await?;
+
+    let sub_ext = sub
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(sub_ext.as_str(), "srt" | "vtt" | "ass") {
+        return Err("Subtitle file must be .srt, .vtt, or .ass".to_string());
+    }
+
+    let out_path = unique_sibling_path(&vid, Some("_subtitled"), "mp4");
+    let escaped_sub = escape_ffmpeg_subtitles_path(&sub);
+    let args = vec![
+        "-y".to_string(),
+        "-i".to_string(),
+        strip_windows_unc_prefix(&vid),
+        "-vf".to_string(),
+        format!("subtitles={}", escaped_sub),
+        "-c:a".to_string(),
+        "copy".to_string(),
+        strip_windows_unc_prefix(&out_path),
+    ];
+
+    run_ffmpeg_to_output(&ffmpeg_exe, &args, &out_path, 900, "FFmpeg subtitle burn").await
+}
+
+/// Extracts a single crisp frame at `timestamp` as `.png` or `.jpg`.
+pub async fn extract_video_frame(
+    video_path: String,
+    timestamp: String,
+    format: String,
+    configured_ffmpeg: &str,
+) -> Result<String, String> {
+    let ffmpeg_exe = require_ffmpeg(configured_ffmpeg)?;
+    let (vid, _) = canonicalize_nonempty_file(&video_path, "Video").await?;
+    let valid_ts = validate_trim_timestamp(&timestamp)?;
+    let lower_fmt = format.trim().to_ascii_lowercase();
+    let fmt = match lower_fmt.as_str() {
+        "png" => "png",
+        "jpg" | "jpeg" => "jpg",
+        _ => return Err(format!("Unsupported frame format '{}'", format)),
+    };
+
+    let out_path = unique_sibling_path(&vid, Some("_frame"), fmt);
+    let mut args = vec![
+        "-y".to_string(),
+        "-ss".to_string(),
+        valid_ts,
+        "-i".to_string(),
+        strip_windows_unc_prefix(&vid),
+        "-frames:v".to_string(),
+        "1".to_string(),
+    ];
+    if fmt == "jpg" {
+        args.extend(["-q:v".to_string(), "2".to_string()]);
+    }
+    args.push(strip_windows_unc_prefix(&out_path));
+
+    run_ffmpeg_to_output(&ffmpeg_exe, &args, &out_path, 60, "FFmpeg frame extract").await
+}
+
+fn parse_duration_hms(raw: &str) -> Option<f64> {
+    let parts: Vec<&str> = raw.trim().split(':').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let h: f64 = parts[0].parse().ok()?;
+    let m: f64 = parts[1].parse().ok()?;
+    let s: f64 = parts[2].parse().ok()?;
+    Some(h * 3600.0 + m * 60.0 + s)
+}
+
+pub fn parse_ffmpeg_inspect_output(
+    filename: &str,
+    file_size: u64,
+    stderr: &str,
+) -> Result<LocalMediaInfo, String> {
+    let mut format = String::new();
+    let mut duration_secs = None;
+    let mut bitrate_kbps = None;
+    let mut video_codec = None;
+    let mut width = None;
+    let mut height = None;
+    let mut fps = None;
+    let mut audio_codec = None;
+    let mut sample_rate = None;
+    let mut channels = None;
+
+    for line in stderr.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Input #0, ") {
+            if let Some(rest) = trimmed.strip_prefix("Input #0, ") {
+                if let Some((fmt_part, _)) = rest.split_once(", from ") {
+                    format = fmt_part.trim().to_string();
+                }
+            }
+        } else if trimmed.starts_with("Duration: ") {
+            if let Some(dur_part) = trimmed.strip_prefix("Duration: ") {
+                let dur_str = dur_part.split(',').next().unwrap_or("").trim();
+                if dur_str != "N/A" {
+                    duration_secs = parse_duration_hms(dur_str);
+                }
+            }
+            if let Some(idx) = trimmed.find("bitrate: ") {
+                let br_part = &trimmed[idx + "bitrate: ".len()..];
+                if let Some(num_str) = br_part.split_whitespace().next() {
+                    if let Ok(v) = num_str.parse::<u64>() {
+                        bitrate_kbps = Some(v);
+                    }
+                }
+            }
+        } else if trimmed.starts_with("Stream #") && trimmed.contains("Video: ") && video_codec.is_none() {
+            if let Some((_, after_video)) = trimmed.split_once("Video: ") {
+                let parts: Vec<&str> = after_video.split(',').map(str::trim).collect();
+                if let Some(first) = parts.first() {
+                    let codec = first
+                        .split(|c: char| c.is_whitespace() || c == '(')
+                        .next()
+                        .unwrap_or("")
+                        .trim();
+                    if !codec.is_empty() {
+                        video_codec = Some(codec.to_string());
+                    }
+                }
+                for part in &parts {
+                    let token = part.split_whitespace().next().unwrap_or("");
+                    if width.is_none() {
+                        if let Some((w_str, h_str)) = token.split_once('x') {
+                            if let (Ok(w), Ok(h)) = (w_str.parse::<u32>(), h_str.parse::<u32>()) {
+                                width = Some(w);
+                                height = Some(h);
+                            }
+                        }
+                    }
+                    if fps.is_none() && part.ends_with(" fps") {
+                        if let Some(fps_str) = part.strip_suffix(" fps").and_then(|s| s.split_whitespace().last()) {
+                            if let Ok(v) = fps_str.parse::<f64>() {
+                                fps = Some(v);
+                            }
+                        }
+                    }
+                }
+            }
+        } else if trimmed.starts_with("Stream #") && trimmed.contains("Audio: ") && audio_codec.is_none() {
+            if let Some((_, after_audio)) = trimmed.split_once("Audio: ") {
+                let parts: Vec<&str> = after_audio.split(',').map(str::trim).collect();
+                if let Some(first) = parts.first() {
+                    let codec = first
+                        .split(|c: char| c.is_whitespace() || c == '(')
+                        .next()
+                        .unwrap_or("")
+                        .trim();
+                    if !codec.is_empty() {
+                        audio_codec = Some(codec.to_string());
+                    }
+                }
+                for (idx, part) in parts.iter().enumerate() {
+                    if sample_rate.is_none() && part.ends_with(" Hz") {
+                        if let Some(hz_str) = part.strip_suffix(" Hz").and_then(|s| s.split_whitespace().last()) {
+                            if let Ok(hz) = hz_str.parse::<u32>() {
+                                sample_rate = Some(hz);
+                                if let Some(next_part) = parts.get(idx + 1) {
+                                    let ch = next_part.trim();
+                                    if !ch.is_empty() {
+                                        channels = Some(ch.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if format.is_empty() && duration_secs.is_none() && video_codec.is_none() && audio_codec.is_none() {
+        return Err("Unable to parse media metadata from FFmpeg output".to_string());
+    }
+
+    Ok(LocalMediaInfo {
+        filename: filename.to_string(),
+        format: if format.is_empty() { "unknown".to_string() } else { format },
+        duration_secs,
+        file_size,
+        video_codec,
+        width,
+        height,
+        fps,
+        audio_codec,
+        sample_rate,
+        channels,
+        bitrate_kbps,
+    })
+}
+
+/// Inspects a local media file using `ffmpeg -hide_banner -i` (works without `ffprobe.exe`).
+pub async fn inspect_local_media(
+    input_path: String,
+    configured_ffmpeg: &str,
+) -> Result<LocalMediaInfo, String> {
+    let ffmpeg_exe = require_ffmpeg(configured_ffmpeg)?;
+    let (in_path, file_size) = canonicalize_nonempty_file(&input_path, "Input media").await?;
+    let filename = in_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("unknown")
+        .to_string();
+
     let mut cmd = Command::new(&ffmpeg_exe);
-    cmd.args(&args);
-    cmd.stdout(Stdio::null())
+    cmd.arg("-hide_banner")
+        .arg("-i")
+        .arg(strip_windows_unc_prefix(&in_path))
+        .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-
     #[cfg(target_os = "windows")]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let output = tokio::time::timeout(Duration::from_secs(600), cmd.output())
+    let output = tokio::time::timeout(Duration::from_secs(15), cmd.output())
         .await
-        .map_err(|_| "FFmpeg conversion timed out".to_string())?
+        .map_err(|_| "FFmpeg inspect timed out".to_string())?
         .map_err(|e| format!("Failed spawning ffmpeg: {}", e))?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let _ = tokio::fs::remove_file(&out_path).await;
-        return Err(format!("FFmpeg conversion failed: {}", stderr.trim()));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    parse_ffmpeg_inspect_output(&filename, file_size, &stderr)
+}
+
+/// Lists installed Windows SAPI SpeechSynthesizer voices.
+pub async fn list_tts_voices() -> Result<Vec<String>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Add-Type -AssemblyName System.Speech; (New-Object System.Speech.Synthesis.SpeechSynthesizer).GetInstalledVoices() | Where-Object { $_.Enabled } | ForEach-Object { $_.VoiceInfo.Name }",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let out = tokio::time::timeout(Duration::from_secs(10), cmd.output())
+            .await
+            .map_err(|_| "TTS voice query timed out".to_string())?
+            .map_err(|e| format!("Failed spawning PowerShell: {}", e))?;
+        if !out.status.success() {
+            return Err(format!(
+                "Failed listing TTS voices: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        let voices: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(String::from)
+            .collect();
+        Ok(voices)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(Vec::new())
+    }
+}
+
+/// Renders text to speech using Windows SAPI (`System.Speech.Synthesis.SpeechSynthesizer`)
+/// via temp UTF-8 file + environment variables (zero shell injection), optionally converting to `.mp3`/`.m4a`.
+pub async fn text_to_speech_file(
+    text: String,
+    voice: Option<String>,
+    rate: Option<i8>,
+    output_format: String,
+    save_dir: String,
+    configured_ffmpeg: &str,
+) -> Result<String, String> {
+    let trimmed_text = text.trim();
+    if trimmed_text.is_empty() {
+        return Err("TTS text cannot be empty".to_string());
+    }
+    if trimmed_text.len() > 20_000 {
+        return Err("TTS text is too long (max 20,000 characters)".to_string());
     }
 
-    let out_meta = tokio::fs::metadata(&out_path)
-        .await
-        .map_err(|_| "FFmpeg finished but output file is missing".to_string())?;
-    if !out_meta.is_file() || out_meta.len() == 0 {
-        let _ = tokio::fs::remove_file(&out_path).await;
-        return Err("FFmpeg produced an empty (0-byte) output file".to_string());
+    let fmt = output_format.trim().to_ascii_lowercase();
+    if !matches!(fmt.as_str(), "wav" | "mp3" | "m4a") {
+        return Err(format!("Unsupported TTS output format '{}'", output_format));
     }
 
-    Ok(out_path.to_string_lossy().to_string())
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (voice, rate, save_dir, configured_ffmpeg);
+        return Err("Offline TTS is currently only supported on Windows".to_string());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let dir = PathBuf::from(save_dir.trim());
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .map_err(|e| format!("Failed creating save directory {:?}: {}", dir, e))?;
+
+        let ffmpeg_exe = if fmt != "wav" {
+            Some(require_ffmpeg(configured_ffmpeg)?)
+        } else {
+            None
+        };
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let base_marker = dir.join(format!("hdm_tts_{}.{}", ts, fmt));
+        let final_out = unique_sibling_path(&base_marker, None, &fmt);
+        let temp_txt = std::env::temp_dir().join(format!("hdm_tts_{}.txt", uuid::Uuid::new_v4()));
+        let temp_wav = if fmt == "wav" {
+            final_out.clone()
+        } else {
+            std::env::temp_dir().join(format!("hdm_tts_{}.wav", uuid::Uuid::new_v4()))
+        };
+
+        tokio::fs::write(&temp_txt, trimmed_text.as_bytes())
+            .await
+            .map_err(|e| format!("Failed writing temp TTS text file: {}", e))?;
+
+        let clamped_rate = rate.unwrap_or(0).clamp(-10, 10);
+        let ps_script = r#"
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Speech
+$synth = New-Object System.Speech.Synthesis.SpeechSynthesizer
+try {
+  if ($env:HDM_TTS_VOICE) { $synth.SelectVoice($env:HDM_TTS_VOICE) }
+  $synth.Rate = [int]$env:HDM_TTS_RATE
+  $synth.SetOutputToWaveFile($env:HDM_TTS_WAV_FILE)
+  $text = [System.IO.File]::ReadAllText($env:HDM_TTS_TEXT_FILE, [System.Text.Encoding]::UTF8)
+  $synth.Speak($text)
+} finally {
+  $synth.Dispose()
+}
+"#;
+
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
+            .env("HDM_TTS_TEXT_FILE", strip_windows_unc_prefix(&temp_txt))
+            .env("HDM_TTS_WAV_FILE", strip_windows_unc_prefix(&temp_wav))
+            .env("HDM_TTS_RATE", clamped_rate.to_string())
+            .env(
+                "HDM_TTS_VOICE",
+                voice.as_deref().map(str::trim).unwrap_or(""),
+            )
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let ps_res = tokio::time::timeout(Duration::from_secs(120), cmd.output()).await;
+        let _ = tokio::fs::remove_file(&temp_txt).await;
+
+        let out = ps_res
+            .map_err(|_| "TTS synthesis timed out".to_string())?
+            .map_err(|e| format!("Failed spawning PowerShell TTS: {}", e))?;
+
+        if !out.status.success() {
+            let _ = tokio::fs::remove_file(&temp_wav).await;
+            return Err(format!(
+                "TTS synthesis failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+
+        let wav_meta = tokio::fs::metadata(&temp_wav).await;
+        if !wav_meta.is_ok_and(|m| m.is_file() && m.len() > 0) {
+            let _ = tokio::fs::remove_file(&temp_wav).await;
+            return Err("TTS produced an empty audio file".to_string());
+        }
+
+        if let Some(ff) = ffmpeg_exe {
+            let args = vec![
+                "-y".to_string(),
+                "-i".to_string(),
+                strip_windows_unc_prefix(&temp_wav),
+                "-vn".to_string(),
+                "-b:a".to_string(),
+                "192k".to_string(),
+                strip_windows_unc_prefix(&final_out),
+            ];
+            let conv_res =
+                run_ffmpeg_to_output(&ff, &args, &final_out, 120, "FFmpeg TTS encode").await;
+            let _ = tokio::fs::remove_file(&temp_wav).await;
+            conv_res
+        } else {
+            Ok(strip_windows_unc_prefix(&final_out))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -584,5 +1500,113 @@ mod tests {
         assert!(content.contains("Hello World"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parse_ffmpeg_inspect_output() {
+        let stderr = r#"Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'C:\Videos\demo.mp4':
+  Metadata:
+    major_brand     : isom
+  Duration: 00:02:15.50, start: 0.000000, bitrate: 2450 kb/s
+  Stream #0:0[0x1](und): Video: h264 (High) (avc1 / 0x31637661), yuv420p(tv, bt709, progressive), 1920x1080 [SAR 1:1 DAR 16:9], 2310 kb/s, 60 fps, 60 tbr, 15360 tbn (default)
+  Stream #0:1[0x2](und): Audio: aac (LC) (mp4a / 0x6134706D), 48000 Hz, stereo, fltp, 128 kb/s (default)"#;
+        let info = parse_ffmpeg_inspect_output("demo.mp4", 41_500_000, stderr).unwrap();
+        assert_eq!(info.filename, "demo.mp4");
+        assert_eq!(info.format, "mov,mp4,m4a,3gp,3g2,mj2");
+        assert_eq!(info.duration_secs, Some(135.5));
+        assert_eq!(info.file_size, 41_500_000);
+        assert_eq!(info.bitrate_kbps, Some(2450));
+        assert_eq!(info.video_codec.as_deref(), Some("h264"));
+        assert_eq!(info.width, Some(1920));
+        assert_eq!(info.height, Some(1080));
+        assert_eq!(info.fps, Some(60.0));
+        assert_eq!(info.audio_codec.as_deref(), Some("aac"));
+        assert_eq!(info.sample_rate, Some(48000));
+        assert_eq!(info.channels.as_deref(), Some("stereo"));
+
+        assert!(parse_ffmpeg_inspect_output("bad.bin", 10, "Invalid data found").is_err());
+    }
+
+    #[test]
+    fn test_escape_ffmpeg_subtitles_path() {
+        let p = Path::new(r"\\?\C:\Users\O'Brien\Videos\[HD] sub.srt");
+        assert_eq!(
+            escape_ffmpeg_subtitles_path(p),
+            r"C\:/Users/O\'Brien/Videos/\[HD\] sub.srt"
+        );
+    }
+
+    #[test]
+    fn test_compute_target_bitrate_kbps() {
+        // 8 MiB over 60s -> 1118 kbps total - 128 audio = 990 kbps
+        let kbps = compute_target_bitrate_kbps(8.0, 60.0, 128);
+        assert_eq!(kbps, 990);
+        // Tiny target clamps safely to 150 kbps floor
+        assert_eq!(compute_target_bitrate_kbps(0.5, 600.0, 128), 150);
+    }
+
+    #[test]
+    fn test_validate_encoder_allowlist_and_v2_options() {
+        assert_eq!(validate_encoder_allowlist("AUTO").unwrap(), "auto");
+        assert_eq!(validate_encoder_allowlist("h264_nvenc").unwrap(), "h264_nvenc");
+        assert_eq!(validate_encoder_allowlist("libx264").unwrap(), "libx264");
+        assert!(validate_encoder_allowlist("libx264;calc.exe").is_err());
+
+        assert_eq!(validate_resolution("4K").unwrap(), 2160);
+        assert_eq!(validate_resolution("1080p").unwrap(), 1080);
+        assert!(validate_resolution("9999").is_err());
+
+        assert_eq!(validate_quality_preset("High").unwrap(), "high");
+        assert!(validate_quality_preset("ultra").is_err());
+
+        let args = build_ffmpeg_args_v2(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            "mp4",
+            Some("192k"),
+            None,
+            None,
+            Some(720),
+            Some("high"),
+            Some("h264_nvenc"),
+        );
+        assert!(args.windows(2).any(|w| w == ["-vf", "scale=-2:720"]));
+        assert!(args.windows(2).any(|w| w == ["-c:v", "h264_nvenc"]));
+        assert!(args.windows(2).any(|w| w == ["-cq", "19"]));
+
+        let gif_args = build_ffmpeg_args_v2(
+            Path::new("in.mp4"),
+            Path::new("out.gif"),
+            "gif",
+            None,
+            None,
+            None,
+            Some(720),
+            None,
+            None,
+        );
+        assert!(gif_args.iter().any(|a| a.contains("palettegen") && a.contains("paletteuse")));
+    }
+
+    #[tokio::test]
+    async fn test_merge_and_mux_validators() {
+        let err_count = merge_media_files(vec!["only_one.mp4".to_string()], "mp4".to_string(), "")
+            .await
+            .unwrap_err();
+        assert!(err_count.contains("At least 2"));
+
+        let err_gif = merge_media_files(
+            vec!["a.mp4".to_string(), "b.mp4".to_string()],
+            "gif".to_string(),
+            "",
+        )
+        .await
+        .unwrap_err();
+        assert!(err_gif.contains("GIF"));
+
+        let err_mux = mux_video_audio("".to_string(), "a.m4a".to_string(), None, "missing_ffmpeg")
+            .await
+            .unwrap_err();
+        assert!(!err_mux.is_empty());
     }
 }

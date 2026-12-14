@@ -1,6 +1,6 @@
 [package]
 name = "hdm"
-version = "2.3.2"
+version = "2.4.0"
 description = "HDM — Hyper Download Manager: High-speed multi-connection async download manager in Rust"
 authors = ["bachiep"]
 edition = "2021"

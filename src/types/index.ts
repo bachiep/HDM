@@ -127,6 +127,21 @@ export interface MediaToolsStatus {
   ffmpegPath: string | null;
 }
 
+export interface LocalMediaInfo {
+  filename: string;
+  format: string | null;
+  durationSecs: number | null;
+  fileSize: number;
+  videoCodec: string | null;
+  width: number | null;
+  height: number | null;
+  fps: number | null;
+  audioCodec: string | null;
+  sampleRate: number | null;
+  channels: string | null;
+  bitrateKbps: number | null;
+}
+
 export interface ProbeUrlResult {
   url: string;
   filename: string;

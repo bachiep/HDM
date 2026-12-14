@@ -1,34 +1,41 @@
 import React, { useEffect, useState } from "react";
 import {
-  CheckCircle2,
-  CheckSquare,
-  Download,
+  ArrowDown,
+  ArrowUp,
+  Combine,
   FileAudio,
-  FileCode2,
   FolderOpen,
+  Info,
+  Layers,
   ListVideo,
   Loader2,
+  Minimize2,
+  Plus,
   Scissors,
-  Square,
   Subtitles,
+  Trash2,
+  Volume2,
   Wrench,
 } from "lucide-react";
-import type {
-  AddDownloadRequest,
-  MediaToolsStatus,
-  PlaylistEntry,
-} from "../types";
-import { formatEta, isValidHttpUrl } from "../lib/format";
+import type { AddDownloadRequest, MediaToolsStatus } from "../types";
 import {
   checkMediaTools,
+  compressVideo,
   convertLocalMedia,
-  convertSubtitleFile,
-  downloadSubtitleOnly,
+  getAvailableEncoders,
   installFfmpegLocal,
-  pickDirectory,
+  mergeMediaFiles,
+  muxVideoAudio,
   pickFile,
-  probePlaylist,
+  pickMultipleFiles,
 } from "../lib/tauri";
+import {
+  AudioTtsTab,
+  ChannelPlaylistTab,
+  InspectorFrameTab,
+  OutputFileBanner,
+  SubtitlesStudioTab,
+} from "./media/MediaStudioExtraTabs";
 
 interface MediaToolsPanelProps {
   defaultSaveDir: string;
@@ -38,22 +45,58 @@ interface MediaToolsPanelProps {
   onNotify: (text: string, tone?: "info" | "success" | "warning" | "error") => void;
 }
 
-type MediaToolsTab = "converter" | "subtitles" | "channel";
+type MediaToolsTab =
+  | "converter"
+  | "merge"
+  | "audio"
+  | "subtitles"
+  | "channel"
+  | "inspector";
 
 const OUTPUT_FORMATS = [
   "mp4",
   "mkv",
   "webm",
   "mov",
+  "avi",
   "mp3",
   "m4a",
   "wav",
   "flac",
   "ogg",
+  "opus",
   "gif",
 ] as const;
 
-type ChannelQuality = "best_mp4" | "1080p" | "720p" | "audio_m4a" | "audio_mp3";
+const MEDIA_FILTERS = [
+  {
+    name: "Media Files",
+    extensions: [
+      "mp4",
+      "mkv",
+      "webm",
+      "mov",
+      "avi",
+      "flv",
+      "ts",
+      "mp3",
+      "m4a",
+      "wav",
+      "flac",
+      "ogg",
+      "opus",
+      "aac",
+    ],
+  },
+];
+
+const VIDEO_FILTERS = [
+  { name: "Video Files", extensions: ["mp4", "mkv", "webm", "mov", "avi", "ts"] },
+];
+
+const AUDIO_FILTERS = [
+  { name: "Audio Files", extensions: ["m4a", "mp3", "webm", "opus", "ogg", "wav", "aac", "flac"] },
+];
 
 export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
   defaultSaveDir,
@@ -64,51 +107,55 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
 }) => {
   const [tab, setTab] = useState<MediaToolsTab>("converter");
   const [toolsStatus, setToolsStatus] = useState<MediaToolsStatus | null>(null);
+  const [encoders, setEncoders] = useState<string[]>(["libx264"]);
   const [installingFfmpeg, setInstallingFfmpeg] = useState(false);
 
-  // Tab 1: Converter & Trim
-  const [inputMediaPath, setInputMediaPath] = useState("");
-  const [outputFormat, setOutputFormat] = useState<string>("mp3");
+  // Tab 1: Convert (Single or Batch)
+  const [convertInputs, setConvertInputs] = useState<string[]>([]);
+  const [outputFormat, setOutputFormat] = useState<string>("mp4");
+  const [resolution, setResolution] = useState<string>("");
+  const [quality, setQuality] = useState<string>("balanced");
+  const [encoder, setEncoder] = useState<string>("auto");
   const [audioBitrate, setAudioBitrate] = useState<string>("192k");
   const [trimStart, setTrimStart] = useState("");
   const [trimEnd, setTrimEnd] = useState("");
   const [converting, setConverting] = useState(false);
-  const [convertResult, setConvertResult] = useState<string | null>(null);
+  const [convertResults, setConvertResults] = useState<string[]>([]);
   const [convertError, setConvertError] = useState<string | null>(null);
 
-  // Tab 2: Subtitles
-  const [subUrl, setSubUrl] = useState("");
-  const [subLang, setSubLang] = useState("vi");
-  const [subFormat, setSubFormat] = useState("srt");
-  const [subSaveDir, setSubSaveDir] = useState(defaultSaveDir);
-  const [subDownloading, setSubDownloading] = useState(false);
-  const [subDownloadedFiles, setSubDownloadedFiles] = useState<string[]>([]);
-  const [subError, setSubError] = useState<string | null>(null);
+  // Tab 2A: Mux Video + Audio
+  const [muxVideoPath, setMuxVideoPath] = useState("");
+  const [muxAudioPath, setMuxAudioPath] = useState("");
+  const [muxOutFmt, setMuxOutFmt] = useState<"mp4" | "mkv">("mp4");
+  const [muxing, setMuxing] = useState(false);
+  const [muxOutput, setMuxOutput] = useState<string | null>(null);
+  const [muxError, setMuxError] = useState<string | null>(null);
 
-  const [localSubPath, setLocalSubPath] = useState("");
-  const [localSubTarget, setLocalSubTarget] = useState("txt");
-  const [localSubConverting, setLocalSubConverting] = useState(false);
-  const [localSubOutput, setLocalSubOutput] = useState<string | null>(null);
-  const [localSubError, setLocalSubError] = useState<string | null>(null);
+  // Tab 2B: Concat / Merge 2+ Videos
+  const [mergePaths, setMergePaths] = useState<string[]>([]);
+  const [mergeFmt, setMergeFmt] = useState<"mp4" | "mkv">("mp4");
+  const [merging, setMerging] = useState(false);
+  const [mergeOutput, setMergeOutput] = useState<string | null>(null);
+  const [mergeError, setMergeError] = useState<string | null>(null);
 
-  // Tab 3: Channel / Playlist
-  const [channelUrl, setChannelUrl] = useState("");
-  const [rangeStart, setRangeStart] = useState<number>(1);
-  const [rangeEnd, setRangeEnd] = useState<number>(50);
-  const [channelQuality, setChannelQuality] = useState<ChannelQuality>("best_mp4");
-  const [fetchingChannel, setFetchingChannel] = useState(false);
-  const [channelError, setChannelError] = useState<string | null>(null);
-  const [entries, setEntries] = useState<PlaylistEntry[]>([]);
-  const [selectedUrls, setSelectedUrls] = useState<Set<string>>(new Set());
-  const [queueingChannel, setQueueingChannel] = useState(false);
-
-  useEffect(() => {
-    setSubSaveDir(defaultSaveDir);
-  }, [defaultSaveDir]);
+  // Tab 2C: Smart Compress
+  const [compressInput, setCompressInput] = useState("");
+  const [compressMode, setCompressMode] = useState<"target" | "crf">("target");
+  const [targetMb, setTargetMb] = useState<number>(25);
+  const [crf, setCrf] = useState<number>(26);
+  const [compressRes, setCompressRes] = useState<string>("");
+  const [compressing, setCompressing] = useState(false);
+  const [compressOutput, setCompressOutput] = useState<string | null>(null);
+  const [compressError, setCompressError] = useState<string | null>(null);
 
   useEffect(() => {
     void checkMediaTools()
       .then(setToolsStatus)
+      .catch(() => {});
+    void getAvailableEncoders()
+      .then((list) => {
+        if (list.length > 0) setEncoders(list);
+      })
       .catch(() => {});
   }, []);
 
@@ -130,201 +177,130 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
   };
 
   // --- Tab 1 handlers ---
-  const handlePickMediaFile = async () => {
-    const picked = await pickFile([
-      {
-        name: "Media Files",
-        extensions: [
-          "mp4",
-          "mkv",
-          "webm",
-          "mov",
-          "avi",
-          "flv",
-          "ts",
-          "mp3",
-          "m4a",
-          "wav",
-          "flac",
-          "ogg",
-          "aac",
-        ],
-      },
-    ]);
-    if (picked) {
-      setInputMediaPath(picked);
-      setConvertError(null);
-      setConvertResult(null);
-    }
-  };
-
-  const handleConvertMedia = async (e: React.FormEvent) => {
+  const handleConvertBatch = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!inputMediaPath.trim()) {
-      setConvertError("Please select an input media file.");
+    if (convertInputs.length === 0) {
+      setConvertError("Please pick one or more video/audio files.");
       return;
     }
     setConverting(true);
     setConvertError(null);
-    setConvertResult(null);
+    setConvertResults([]);
+    const outputs: string[] = [];
     try {
-      const outPath = await convertLocalMedia({
-        inputPath: inputMediaPath.trim(),
-        outputFormat,
-        audioBitrate: audioBitrate || undefined,
-        trimStart: trimStart.trim() || undefined,
-        trimEnd: trimEnd.trim() || undefined,
-      });
-      setConvertResult(outPath);
-      onNotify(`Converted: ${outPath}`, "success");
+      for (const path of convertInputs) {
+        const out = await convertLocalMedia({
+          inputPath: path,
+          outputFormat,
+          audioBitrate: audioBitrate || undefined,
+          trimStart: trimStart.trim() || undefined,
+          trimEnd: trimEnd.trim() || undefined,
+          resolution: resolution || undefined,
+          quality: quality || undefined,
+          encoder: encoder !== "auto" ? encoder : undefined,
+        });
+        outputs.push(out);
+      }
+      setConvertResults(outputs);
+      onNotify(`Converted ${outputs.length} file(s)`, "success");
     } catch (err) {
       setConvertError(err instanceof Error ? err.message : String(err));
+      if (outputs.length > 0) setConvertResults(outputs);
     } finally {
       setConverting(false);
     }
   };
 
   // --- Tab 2 handlers ---
-  const handleDownloadSubtitles = async (e: React.FormEvent) => {
+  const handleMux = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!isValidHttpUrl(subUrl)) {
-      setSubError("Please enter a valid http:// or https:// video URL.");
+    if (!muxVideoPath.trim() || !muxAudioPath.trim()) {
+      setMuxError("Please select both a video file and an audio file.");
       return;
     }
-    setSubDownloading(true);
-    setSubError(null);
-    setSubDownloadedFiles([]);
+    setMuxing(true);
+    setMuxError(null);
+    setMuxOutput(null);
     try {
-      const files = await downloadSubtitleOnly({
-        url: subUrl.trim(),
-        lang: subLang.trim() || "en",
-        format: subFormat,
-        saveDir: subSaveDir.trim() || defaultSaveDir,
-        cookieSource,
-      });
-      setSubDownloadedFiles(files);
-      onNotify(`Downloaded ${files.length} subtitle file(s)`, "success");
+      const out = await muxVideoAudio(
+        muxVideoPath.trim(),
+        muxAudioPath.trim(),
+        muxOutFmt
+      );
+      setMuxOutput(out);
+      onNotify("Muxed video + audio cleanly", "success");
     } catch (err) {
-      setSubError(err instanceof Error ? err.message : String(err));
+      setMuxError(err instanceof Error ? err.message : String(err));
     } finally {
-      setSubDownloading(false);
+      setMuxing(false);
     }
   };
 
-  const handlePickSubtitleFile = async () => {
-    const picked = await pickFile([
-      { name: "Subtitles", extensions: ["srt", "vtt"] },
-    ]);
-    if (picked) {
-      setLocalSubPath(picked);
-      setLocalSubError(null);
-      setLocalSubOutput(null);
-    }
-  };
-
-  const handleConvertSubtitle = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!localSubPath.trim()) {
-      setLocalSubError("Please select a .srt or .vtt subtitle file.");
-      return;
-    }
-    setLocalSubConverting(true);
-    setLocalSubError(null);
-    setLocalSubOutput(null);
-    try {
-      const out = await convertSubtitleFile(localSubPath.trim(), localSubTarget);
-      setLocalSubOutput(out);
-      onNotify(`Subtitle converted: ${out}`, "success");
-    } catch (err) {
-      setLocalSubError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLocalSubConverting(false);
-    }
-  };
-
-  // --- Tab 3 handlers ---
-  const handleFetchChannel = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!isValidHttpUrl(channelUrl)) {
-      setChannelError("Please enter a valid channel or playlist URL.");
-      return;
-    }
-    setFetchingChannel(true);
-    setChannelError(null);
-    try {
-      const s = Math.max(1, Math.floor(rangeStart || 1));
-      const end = Math.max(s, Math.min(s + 199, Math.floor(rangeEnd || s + 49)));
-      const list = await probePlaylist(channelUrl.trim(), cookieSource, s, end);
-      setEntries(list);
-      setSelectedUrls(new Set(list.map((item) => item.url)));
-      if (list.length === 0) {
-        setChannelError("No videos found in this range.");
-      }
-    } catch (err) {
-      setChannelError(err instanceof Error ? err.message : String(err));
-      setEntries([]);
-      setSelectedUrls(new Set());
-    } finally {
-      setFetchingChannel(false);
-    }
-  };
-
-  const toggleEntry = (url: string) => {
-    setSelectedUrls((prev) => {
-      const next = new Set(prev);
-      if (next.has(url)) next.delete(url);
-      else next.add(url);
-      return next;
+  const moveMergeItem = (idx: number, delta: -1 | 1) => {
+    const nextIdx = idx + delta;
+    if (nextIdx < 0 || nextIdx >= mergePaths.length) return;
+    setMergePaths((prev) => {
+      const copy = [...prev];
+      const [item] = copy.splice(idx, 1);
+      copy.splice(nextIdx, 0, item);
+      return copy;
     });
   };
 
-  const handleQueueChannel = async () => {
-    const picked = entries.filter((e) => selectedUrls.has(e.url));
-    if (picked.length === 0) return;
-    setQueueingChannel(true);
+  const handleMerge = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (mergePaths.length < 2) {
+      setMergeError("Select at least 2 media files to merge.");
+      return;
+    }
+    setMerging(true);
+    setMergeError(null);
+    setMergeOutput(null);
     try {
-      const isAudio = channelQuality === "audio_m4a" || channelQuality === "audio_mp3";
-      const audioFormat =
-        channelQuality === "audio_mp3"
-          ? "mp3"
-          : channelQuality === "audio_m4a"
-            ? "m4a"
-            : undefined;
-      const mediaFormatId =
-        channelQuality === "1080p"
-          ? "bv*[height<=1080]+ba/b[height<=1080]/b"
-          : channelQuality === "720p"
-            ? "bv*[height<=720]+ba/b[height<=720]/b"
-            : channelQuality === "audio_m4a"
-              ? "ba[ext=m4a]/ba"
-              : channelQuality === "audio_mp3"
-                ? "ba/b"
-                : undefined;
-
-      const reqs: AddDownloadRequest[] = picked.map((entry) => ({
-        url: entry.url,
-        filename: entry.title
-          ? `${entry.title.replace(/[<>:"/\\|?*]/g, "_").trim()}.${audioFormat ?? "mp4"}`
-          : undefined,
-        saveDir: defaultSaveDir || undefined,
-        connections: defaultConnections,
-        category: isAudio ? "Audio" : "Videos",
-        useYtdlp: true,
-        mediaFormatId,
-        audioOnly: isAudio || undefined,
-        audioFormat,
-        cookieSource: cookieSource || undefined,
-      }));
-      await onQueueRequests(reqs);
+      const out = await mergeMediaFiles(mergePaths, mergeFmt);
+      setMergeOutput(out);
+      onNotify("Videos merged successfully", "success");
+    } catch (err) {
+      setMergeError(err instanceof Error ? err.message : String(err));
     } finally {
-      setQueueingChannel(false);
+      setMerging(false);
     }
   };
 
+  const handleCompress = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!compressInput.trim()) {
+      setCompressError("Please select a video file to compress.");
+      return;
+    }
+    setCompressing(true);
+    setCompressError(null);
+    setCompressOutput(null);
+    try {
+      const out = await compressVideo({
+        inputPath: compressInput.trim(),
+        targetMb: compressMode === "target" ? Math.max(1, targetMb) : undefined,
+        crf: compressMode === "crf" ? crf : undefined,
+        resolution: compressRes || undefined,
+      });
+      setCompressOutput(out);
+      onNotify("Video compression completed", "success");
+    } catch (err) {
+      setCompressError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCompressing(false);
+    }
+  };
+
+  const needsFfmpegBanner =
+    toolsStatus &&
+    !toolsStatus.ffmpegAvailable &&
+    (tab === "converter" || tab === "merge" || tab === "audio" || tab === "inspector");
+
   return (
-    <section className="media-tools-pane" aria-label="Media Tools">
-      {/* Compact 3-Tab Header */}
-      <div className="idm-tabs" role="tablist">
+    <section className="media-tools-pane" aria-label="Pro Media Studio">
+      {/* Crisp 6-Tab Pro Media Studio Header */}
+      <div className="idm-tabs media-studio-tabs" role="tablist">
         <button
           type="button"
           role="tab"
@@ -332,8 +308,25 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
           className={`idm-tab-btn ${tab === "converter" ? "active" : ""}`}
           onClick={() => setTab("converter")}
         >
-          <Scissors size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} />
-          Converter &amp; Trim
+          <Scissors size={13} /> Convert
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "merge"}
+          className={`idm-tab-btn ${tab === "merge" ? "active" : ""}`}
+          onClick={() => setTab("merge")}
+        >
+          <Combine size={13} /> Merge &amp; Compress
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "audio"}
+          className={`idm-tab-btn ${tab === "audio" ? "active" : ""}`}
+          onClick={() => setTab("audio")}
+        >
+          <Volume2 size={13} /> Audio &amp; TTS
         </button>
         <button
           type="button"
@@ -342,8 +335,7 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
           className={`idm-tab-btn ${tab === "subtitles" ? "active" : ""}`}
           onClick={() => setTab("subtitles")}
         >
-          <Subtitles size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} />
-          Subtitles
+          <Subtitles size={13} /> Subtitles
         </button>
         <button
           type="button"
@@ -352,16 +344,23 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
           className={`idm-tab-btn ${tab === "channel" ? "active" : ""}`}
           onClick={() => setTab("channel")}
         >
-          <ListVideo size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} />
-          Channel / Playlist
+          <ListVideo size={13} /> Channel / Playlist
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "inspector"}
+          className={`idm-tab-btn ${tab === "inspector" ? "active" : ""}`}
+          onClick={() => setTab("inspector")}
+        >
+          <Info size={13} /> Inspector &amp; Frame
         </button>
       </div>
 
       <div className="media-tools-body">
-        {/* FFmpeg missing banner on Converter tab */}
-        {tab === "converter" && toolsStatus && !toolsStatus.ffmpegAvailable && (
+        {needsFfmpegBanner && (
           <div className="idm-ffmpeg-inline">
-            <span>FFmpeg is required for local media conversion &amp; trimming.</span>
+            <span>FFmpeg is required for local video/audio processing.</span>
             <button
               type="button"
               className="idm-mini-btn primary"
@@ -381,39 +380,73 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
           </div>
         )}
 
-        {/* TAB 1: CONVERTER & TRIM */}
+        {/* TAB 1: SINGLE / BATCH CONVERTER & TRIM */}
         {tab === "converter" && (
-          <form className="media-tool-card" onSubmit={handleConvertMedia}>
-            <div className="idm-confirm-row">
-              <label className="idm-confirm-label" htmlFor="mt-input-file">
-                Input Video / Audio File
-              </label>
-              <div className="input-with-btn">
-                <input
-                  id="mt-input-file"
-                  type="text"
-                  className="idm-standalone-input"
-                  value={inputMediaPath}
-                  onChange={(e) => setInputMediaPath(e.target.value)}
-                  placeholder="Select a local .mp4, .mkv, .webm, .mp3, .wav file…"
-                />
+          <form className="media-tool-card" onSubmit={handleConvertBatch}>
+            <div className="idm-playlist-head">
+              <div className="media-tool-card-title">
+                <FileAudio size={14} />
+                <span>Batch Media Converter &amp; Trimmer</span>
+              </div>
+              <div className="idm-standalone-footer-right">
                 <button
                   type="button"
                   className="idm-mini-btn"
-                  onClick={() => void handlePickMediaFile()}
+                  onClick={async () => {
+                    const picked = await pickMultipleFiles(MEDIA_FILTERS);
+                    if (picked.length > 0) {
+                      setConvertInputs((prev) => Array.from(new Set([...prev, ...picked])));
+                      setConvertError(null);
+                    }
+                  }}
                 >
-                  <FolderOpen size={13} /> Browse
+                  <Plus size={13} /> Add Files
                 </button>
+                {convertInputs.length > 0 && (
+                  <button
+                    type="button"
+                    className="idm-mini-btn"
+                    onClick={() => setConvertInputs([])}
+                  >
+                    Clear
+                  </button>
+                )}
               </div>
             </div>
 
-            <div className="idm-confirm-row-2">
+            {convertInputs.length > 0 ? (
+              <div className="media-file-list">
+                {convertInputs.map((p) => (
+                  <div key={p} className="media-file-row">
+                    <span className="kv-mono media-file-name" title={p}>
+                      {p.split(/[\\/]/).pop() || p}
+                    </span>
+                    <button
+                      type="button"
+                      className="idm-prog-close"
+                      onClick={() =>
+                        setConvertInputs((prev) => prev.filter((item) => item !== p))
+                      }
+                      aria-label="Remove"
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="media-drop-hint">
+                Click <strong>Add Files</strong> to pick 1 or more video/audio files.
+              </div>
+            )}
+
+            <div className="media-studio-grid-4">
               <div className="idm-confirm-row">
-                <label className="idm-confirm-label" htmlFor="mt-output-fmt">
-                  Output Format
+                <label className="idm-confirm-label" htmlFor="mt-fmt">
+                  Format
                 </label>
                 <select
-                  id="mt-output-fmt"
+                  id="mt-fmt"
                   className="idm-standalone-input"
                   value={outputFormat}
                   onChange={(e) => setOutputFormat(e.target.value)}
@@ -427,26 +460,77 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
               </div>
 
               <div className="idm-confirm-row">
-                <label className="idm-confirm-label" htmlFor="mt-bitrate">
-                  Audio Bitrate
+                <label className="idm-confirm-label" htmlFor="mt-res">
+                  Resolution
                 </label>
                 <select
-                  id="mt-bitrate"
+                  id="mt-res"
                   className="idm-standalone-input"
-                  value={audioBitrate}
-                  onChange={(e) => setAudioBitrate(e.target.value)}
+                  value={resolution}
+                  onChange={(e) => setResolution(e.target.value)}
                 >
-                  <option value="320k">320 kbps (Best)</option>
-                  <option value="192k">192 kbps (Standard)</option>
-                  <option value="128k">128 kbps (Compact)</option>
-                  <option value="">Default</option>
+                  <option value="">Original</option>
+                  <option value="2160">4K (2160p)</option>
+                  <option value="1080">1080p HD</option>
+                  <option value="720">720p</option>
+                  <option value="480">480p</option>
+                </select>
+              </div>
+
+              <div className="idm-confirm-row">
+                <label className="idm-confirm-label" htmlFor="mt-qual">
+                  Quality
+                </label>
+                <select
+                  id="mt-qual"
+                  className="idm-standalone-input"
+                  value={quality}
+                  onChange={(e) => setQuality(e.target.value)}
+                >
+                  <option value="high">High</option>
+                  <option value="balanced">Balanced</option>
+                  <option value="small">Small</option>
+                </select>
+              </div>
+
+              <div className="idm-confirm-row">
+                <label className="idm-confirm-label" htmlFor="mt-enc">
+                  Encoder
+                </label>
+                <select
+                  id="mt-enc"
+                  className="idm-standalone-input"
+                  value={encoder}
+                  onChange={(e) => setEncoder(e.target.value)}
+                >
+                  <option value="auto">Auto</option>
+                  {encoders.map((enc) => (
+                    <option key={enc} value={enc}>
+                      {enc}
+                    </option>
+                  ))}
                 </select>
               </div>
             </div>
 
             <div className="idm-media-inline-row">
               <div className="idm-trim-group">
-                <span className="idm-confirm-label">Trim (optional)</span>
+                <span className="idm-confirm-label">Audio</span>
+                <select
+                  className="idm-standalone-input"
+                  style={{ width: 96 }}
+                  value={audioBitrate}
+                  onChange={(e) => setAudioBitrate(e.target.value)}
+                >
+                  <option value="320k">320 kbps</option>
+                  <option value="192k">192 kbps</option>
+                  <option value="128k">128 kbps</option>
+                  <option value="">Default</option>
+                </select>
+
+                <span className="idm-confirm-label" style={{ marginLeft: 8 }}>
+                  Trim
+                </span>
                 <input
                   type="text"
                   className="idm-standalone-input idm-trim-input tnum"
@@ -466,8 +550,8 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
 
               <button
                 type="submit"
-                className="idm-mini-btn primary"
-                disabled={converting}
+                className="idm-mini-btn primary tnum"
+                disabled={converting || convertInputs.length === 0}
               >
                 {converting ? (
                   <>
@@ -475,346 +559,343 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
                   </>
                 ) : (
                   <>
-                    <FileAudio size={13} /> Convert
+                    <FileAudio size={13} /> Convert ({convertInputs.length})
                   </>
                 )}
               </button>
             </div>
 
             {convertError && <div className="dl-error-banner">{convertError}</div>}
-            {convertResult && (
-              <div className="media-tool-success">
-                <CheckCircle2 size={14} />
-                <span className="kv-mono">{convertResult}</span>
-              </div>
+            {convertResults.length > 0 && (
+              <OutputFileBanner path={convertResults[convertResults.length - 1]} />
             )}
           </form>
         )}
 
-        {/* TAB 2: SUBTITLES */}
-        {tab === "subtitles" && (
+        {/* TAB 2: MERGE & COMPRESS */}
+        {tab === "merge" && (
           <div className="media-tools-stack">
-            <form className="media-tool-card" onSubmit={handleDownloadSubtitles}>
+            {/* 2A: Mux Video + Audio */}
+            <form className="media-tool-card" onSubmit={handleMux}>
               <div className="media-tool-card-title">
-                <Subtitles size={14} />
-                <span>Download Subtitles Only</span>
-              </div>
-
-              <div className="idm-confirm-row">
-                <label className="idm-confirm-label" htmlFor="mt-sub-url">
-                  Video URL
-                </label>
-                <input
-                  id="mt-sub-url"
-                  type="url"
-                  className="idm-standalone-input"
-                  value={subUrl}
-                  onChange={(e) => setSubUrl(e.target.value)}
-                  placeholder="https://www.youtube.com/watch?v=..."
-                />
+                <Layers size={14} />
+                <span>Mux Separate Video + Audio (Fix Split .f616.mp4 + .f251.webm)</span>
               </div>
 
               <div className="idm-confirm-row-2">
-                <div className="idm-confirm-row">
-                  <label className="idm-confirm-label" htmlFor="mt-sub-lang">
-                    Language
-                  </label>
-                  <select
-                    id="mt-sub-lang"
-                    className="idm-standalone-input"
-                    value={subLang}
-                    onChange={(e) => setSubLang(e.target.value)}
-                  >
-                    <option value="vi">Vietnamese (vi)</option>
-                    <option value="en">English (en)</option>
-                    <option value="ja">Japanese (ja)</option>
-                    <option value="ko">Korean (ko)</option>
-                    <option value="zh">Chinese (zh)</option>
-                  </select>
-                </div>
-
-                <div className="idm-confirm-row">
-                  <label className="idm-confirm-label" htmlFor="mt-sub-fmt">
-                    Format
-                  </label>
-                  <select
-                    id="mt-sub-fmt"
-                    className="idm-standalone-input"
-                    value={subFormat}
-                    onChange={(e) => setSubFormat(e.target.value)}
-                  >
-                    <option value="srt">SRT (.srt)</option>
-                    <option value="vtt">WebVTT (.vtt)</option>
-                  </select>
-                </div>
-              </div>
-
-              <div className="idm-confirm-row">
-                <label className="idm-confirm-label" htmlFor="mt-sub-dir">
-                  Save Directory
-                </label>
                 <div className="input-with-btn">
                   <input
-                    id="mt-sub-dir"
                     type="text"
                     className="idm-standalone-input"
-                    value={subSaveDir}
-                    onChange={(e) => setSubSaveDir(e.target.value)}
+                    value={muxVideoPath}
+                    onChange={(e) => setMuxVideoPath(e.target.value)}
+                    placeholder="Video stream (.mp4 / .webm)…"
                   />
                   <button
                     type="button"
                     className="idm-mini-btn"
                     onClick={async () => {
-                      const d = await pickDirectory(subSaveDir || undefined);
-                      if (d) setSubSaveDir(d);
+                      const p = await pickFile(VIDEO_FILTERS);
+                      if (p) setMuxVideoPath(p);
                     }}
                   >
                     <FolderOpen size={13} />
                   </button>
-                  <button
-                    type="submit"
-                    className="idm-mini-btn primary"
-                    disabled={subDownloading}
-                  >
-                    {subDownloading ? (
-                      <>
-                        <Loader2 size={13} className="spin" /> Downloading…
-                      </>
-                    ) : (
-                      <>
-                        <Download size={13} /> Download Subtitles
-                      </>
-                    )}
-                  </button>
                 </div>
-              </div>
 
-              {subError && <div className="dl-error-banner">{subError}</div>}
-              {subDownloadedFiles.length > 0 && (
-                <div className="media-tool-success">
-                  <CheckCircle2 size={14} />
-                  <span className="kv-mono">{subDownloadedFiles.join(", ")}</span>
-                </div>
-              )}
-            </form>
-
-            <form className="media-tool-card" onSubmit={handleConvertSubtitle}>
-              <div className="media-tool-card-title">
-                <FileCode2 size={14} />
-                <span>Local Subtitle Converter (SRT / VTT / TXT)</span>
-              </div>
-
-              <div className="idm-confirm-row">
-                <label className="idm-confirm-label" htmlFor="mt-local-sub">
-                  Subtitle File (.srt / .vtt)
-                </label>
                 <div className="input-with-btn">
                   <input
-                    id="mt-local-sub"
                     type="text"
                     className="idm-standalone-input"
-                    value={localSubPath}
-                    onChange={(e) => setLocalSubPath(e.target.value)}
-                    placeholder="Pick a .srt or .vtt file…"
+                    value={muxAudioPath}
+                    onChange={(e) => setMuxAudioPath(e.target.value)}
+                    placeholder="Audio stream (.m4a / .webm / .mp3)…"
                   />
                   <button
                     type="button"
                     className="idm-mini-btn"
-                    onClick={() => void handlePickSubtitleFile()}
+                    onClick={async () => {
+                      const p = await pickFile(AUDIO_FILTERS);
+                      if (p) setMuxAudioPath(p);
+                    }}
                   >
-                    <FolderOpen size={13} /> Browse
+                    <FolderOpen size={13} />
                   </button>
                 </div>
               </div>
 
               <div className="idm-media-inline-row">
-                <div className="idm-trim-group">
-                  <label className="idm-confirm-label" htmlFor="mt-sub-target">
-                    Target
-                  </label>
-                  <select
-                    id="mt-sub-target"
-                    className="idm-standalone-input"
-                    style={{ width: 130 }}
-                    value={localSubTarget}
-                    onChange={(e) => setLocalSubTarget(e.target.value)}
+                <select
+                  className="idm-standalone-input"
+                  style={{ width: 100 }}
+                  value={muxOutFmt}
+                  onChange={(e) => setMuxOutFmt(e.target.value as "mp4" | "mkv")}
+                >
+                  <option value="mp4">.MP4</option>
+                  <option value="mkv">.MKV</option>
+                </select>
+                <button type="submit" className="idm-mini-btn primary" disabled={muxing}>
+                  {muxing ? (
+                    <>
+                      <Loader2 size={13} className="spin" /> Muxing…
+                    </>
+                  ) : (
+                    <span>Mux into {muxOutFmt.toUpperCase()}</span>
+                  )}
+                </button>
+              </div>
+
+              {muxError && <div className="dl-error-banner">{muxError}</div>}
+              {muxOutput && <OutputFileBanner path={muxOutput} />}
+            </form>
+
+            {/* 2B: Concat / Merge 2+ Videos */}
+            <form className="media-tool-card" onSubmit={handleMerge}>
+              <div className="idm-playlist-head">
+                <div className="media-tool-card-title">
+                  <Combine size={14} />
+                  <span>Concat / Merge Multiple Videos</span>
+                </div>
+                <div className="idm-standalone-footer-right">
+                  <button
+                    type="button"
+                    className="idm-mini-btn"
+                    onClick={async () => {
+                      const picked = await pickMultipleFiles(VIDEO_FILTERS);
+                      if (picked.length > 0) {
+                        setMergePaths((prev) => [...prev, ...picked]);
+                        setMergeError(null);
+                      }
+                    }}
                   >
-                    <option value="srt">SRT (.srt)</option>
-                    <option value="vtt">VTT (.vtt)</option>
-                    <option value="txt">Plain Text (.txt)</option>
+                    <Plus size={13} /> Add Clips
+                  </button>
+                  <select
+                    className="idm-standalone-input"
+                    style={{ width: 82 }}
+                    value={mergeFmt}
+                    onChange={(e) => setMergeFmt(e.target.value as "mp4" | "mkv")}
+                  >
+                    <option value="mp4">MP4</option>
+                    <option value="mkv">MKV</option>
+                  </select>
+                  <button
+                    type="submit"
+                    className="idm-mini-btn primary"
+                    disabled={merging || mergePaths.length < 2}
+                  >
+                    {merging ? <Loader2 size={13} className="spin" /> : "Merge Videos"}
+                  </button>
+                </div>
+              </div>
+
+              {mergePaths.length > 0 && (
+                <div className="media-file-list">
+                  {mergePaths.map((p, idx) => (
+                    <div key={`${p}-${idx}`} className="media-file-row">
+                      <span className="tnum" style={{ minWidth: 20 }}>
+                        {idx + 1}.
+                      </span>
+                      <span className="kv-mono media-file-name" title={p}>
+                        {p.split(/[\\/]/).pop() || p}
+                      </span>
+                      <button
+                        type="button"
+                        className="idm-prog-close"
+                        disabled={idx === 0}
+                        onClick={() => moveMergeItem(idx, -1)}
+                        aria-label="Move up"
+                      >
+                        <ArrowUp size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        className="idm-prog-close"
+                        disabled={idx === mergePaths.length - 1}
+                        onClick={() => moveMergeItem(idx, 1)}
+                        aria-label="Move down"
+                      >
+                        <ArrowDown size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        className="idm-prog-close"
+                        onClick={() =>
+                          setMergePaths((prev) => prev.filter((_, i) => i !== idx))
+                        }
+                        aria-label="Remove"
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {mergeError && <div className="dl-error-banner">{mergeError}</div>}
+              {mergeOutput && <OutputFileBanner path={mergeOutput} />}
+            </form>
+
+            {/* 2C: Smart Compress */}
+            <form className="media-tool-card" onSubmit={handleCompress}>
+              <div className="media-tool-card-title">
+                <Minimize2 size={14} />
+                <span>Smart Video Compressor (Target MB / CRF)</span>
+              </div>
+
+              <div className="input-with-btn">
+                <input
+                  type="text"
+                  className="idm-standalone-input"
+                  value={compressInput}
+                  onChange={(e) => setCompressInput(e.target.value)}
+                  placeholder="Pick a video to compress…"
+                />
+                <button
+                  type="button"
+                  className="idm-mini-btn"
+                  onClick={async () => {
+                    const p = await pickFile(VIDEO_FILTERS);
+                    if (p) setCompressInput(p);
+                  }}
+                >
+                  <FolderOpen size={13} /> Browse
+                </button>
+              </div>
+
+              <div className="media-chip-row">
+                <button
+                  type="button"
+                  className={`filter-chip ${
+                    compressMode === "target" && targetMb === 8 ? "active" : ""
+                  }`}
+                  onClick={() => {
+                    setCompressMode("target");
+                    setTargetMb(8);
+                  }}
+                >
+                  8 MB (Discord)
+                </button>
+                <button
+                  type="button"
+                  className={`filter-chip ${
+                    compressMode === "target" && targetMb === 25 ? "active" : ""
+                  }`}
+                  onClick={() => {
+                    setCompressMode("target");
+                    setTargetMb(25);
+                  }}
+                >
+                  25 MB (Mail)
+                </button>
+                <button
+                  type="button"
+                  className={`filter-chip ${
+                    compressMode === "target" && targetMb === 50 ? "active" : ""
+                  }`}
+                  onClick={() => {
+                    setCompressMode("target");
+                    setTargetMb(50);
+                  }}
+                >
+                  50 MB
+                </button>
+                <button
+                  type="button"
+                  className={`filter-chip ${compressMode === "crf" ? "active" : ""}`}
+                  onClick={() => setCompressMode("crf")}
+                >
+                  CRF Quality
+                </button>
+              </div>
+
+              <div className="idm-media-inline-row">
+                <div className="idm-trim-group">
+                  {compressMode === "target" ? (
+                    <>
+                      <span className="idm-confirm-label">Target MB</span>
+                      <input
+                        type="number"
+                        min={1}
+                        step={1}
+                        className="idm-standalone-input idm-trim-input tnum"
+                        value={targetMb}
+                        onChange={(e) => setTargetMb(Number(e.target.value) || 10)}
+                      />
+                    </>
+                  ) : (
+                    <>
+                      <span className="idm-confirm-label">CRF (18–36)</span>
+                      <input
+                        type="number"
+                        min={18}
+                        max={36}
+                        className="idm-standalone-input idm-trim-input tnum"
+                        value={crf}
+                        onChange={(e) => setCrf(Number(e.target.value) || 26)}
+                      />
+                    </>
+                  )}
+                  <select
+                    className="idm-standalone-input"
+                    style={{ width: 115 }}
+                    value={compressRes}
+                    onChange={(e) => setCompressRes(e.target.value)}
+                  >
+                    <option value="">Original Res</option>
+                    <option value="1080">1080p</option>
+                    <option value="720">720p</option>
+                    <option value="480">480p</option>
                   </select>
                 </div>
 
                 <button
                   type="submit"
                   className="idm-mini-btn primary"
-                  disabled={localSubConverting}
+                  disabled={compressing || !compressInput.trim()}
                 >
-                  {localSubConverting ? (
+                  {compressing ? (
                     <>
-                      <Loader2 size={13} className="spin" /> Converting…
+                      <Loader2 size={13} className="spin" /> Compressing…
                     </>
                   ) : (
-                    <span>Convert Subtitle</span>
+                    <span>Compress</span>
                   )}
                 </button>
               </div>
 
-              {localSubError && <div className="dl-error-banner">{localSubError}</div>}
-              {localSubOutput && (
-                <div className="media-tool-success">
-                  <CheckCircle2 size={14} />
-                  <span className="kv-mono">{localSubOutput}</span>
-                </div>
-              )}
+              {compressError && <div className="dl-error-banner">{compressError}</div>}
+              {compressOutput && <OutputFileBanner path={compressOutput} />}
             </form>
           </div>
         )}
 
-        {/* TAB 3: CHANNEL / PLAYLIST */}
+        {/* TAB 3: AUDIO & TTS */}
+        {tab === "audio" && (
+          <AudioTtsTab defaultSaveDir={defaultSaveDir} onNotify={onNotify} />
+        )}
+
+        {/* TAB 4: SUBTITLES & HARDSUB */}
+        {tab === "subtitles" && (
+          <SubtitlesStudioTab
+            defaultSaveDir={defaultSaveDir}
+            cookieSource={cookieSource}
+            onNotify={onNotify}
+          />
+        )}
+
+        {/* TAB 5: CHANNEL / PLAYLIST */}
         {tab === "channel" && (
-          <div className="media-tool-card">
-            <form onSubmit={handleFetchChannel} className="media-tools-stack">
-              <div className="idm-confirm-row">
-                <label className="idm-confirm-label" htmlFor="mt-ch-url">
-                  Channel / Playlist URL (YouTube /@handle, Playlist, TikTok, Bilibili)
-                </label>
-                <div className="input-with-btn">
-                  <input
-                    id="mt-ch-url"
-                    type="url"
-                    className="idm-standalone-input"
-                    value={channelUrl}
-                    onChange={(e) => setChannelUrl(e.target.value)}
-                    placeholder="https://www.youtube.com/@handle/videos"
-                  />
-                  <button
-                    type="submit"
-                    className="idm-mini-btn primary"
-                    disabled={fetchingChannel}
-                  >
-                    {fetchingChannel ? (
-                      <>
-                        <Loader2 size={13} className="spin" /> Fetching…
-                      </>
-                    ) : (
-                      <span>Fetch</span>
-                    )}
-                  </button>
-                </div>
-              </div>
-
-              <div className="idm-media-inline-row">
-                <div className="idm-trim-group">
-                  <span className="idm-confirm-label">Range</span>
-                  <input
-                    type="number"
-                    min={1}
-                    className="idm-standalone-input idm-trim-input tnum"
-                    value={rangeStart}
-                    onChange={(e) => setRangeStart(Number(e.target.value) || 1)}
-                    aria-label="Start index"
-                  />
-                  <span className="idm-trim-sep">–</span>
-                  <input
-                    type="number"
-                    min={1}
-                    className="idm-standalone-input idm-trim-input tnum"
-                    value={rangeEnd}
-                    onChange={(e) => setRangeEnd(Number(e.target.value) || 50)}
-                    aria-label="End index"
-                  />
-                </div>
-
-                <div className="idm-trim-group">
-                  <label className="idm-confirm-label" htmlFor="mt-ch-quality">
-                    Quality
-                  </label>
-                  <select
-                    id="mt-ch-quality"
-                    className="idm-standalone-input"
-                    style={{ width: 145 }}
-                    value={channelQuality}
-                    onChange={(e) =>
-                      setChannelQuality(e.target.value as ChannelQuality)
-                    }
-                  >
-                    <option value="best_mp4">Best MP4</option>
-                    <option value="1080p">1080p HD</option>
-                    <option value="720p">720p</option>
-                    <option value="audio_m4a">Audio M4A</option>
-                    <option value="audio_mp3">Audio MP3</option>
-                  </select>
-                </div>
-              </div>
-            </form>
-
-            {channelError && <div className="dl-error-banner">{channelError}</div>}
-
-            {entries.length > 0 && (
-              <>
-                <div className="idm-playlist-head">
-                  <span className="idm-confirm-label tnum">
-                    {selectedUrls.size} / {entries.length} selected
-                  </span>
-                  <div className="idm-standalone-footer-right">
-                    <button
-                      type="button"
-                      className="idm-mini-btn"
-                      onClick={() =>
-                        setSelectedUrls(new Set(entries.map((e) => e.url)))
-                      }
-                    >
-                      All
-                    </button>
-                    <button
-                      type="button"
-                      className="idm-mini-btn"
-                      onClick={() => setSelectedUrls(new Set())}
-                    >
-                      Clear
-                    </button>
-                    <button
-                      type="button"
-                      className="idm-mini-btn primary tnum"
-                      disabled={selectedUrls.size === 0 || queueingChannel}
-                      onClick={() => void handleQueueChannel()}
-                    >
-                      <Download size={13} /> Queue Selected ({selectedUrls.size})
-                    </button>
-                  </div>
-                </div>
-
-                <div className="media-channel-list">
-                  {entries.map((entry) => {
-                    const checked = selectedUrls.has(entry.url);
-                    return (
-                      <button
-                        key={entry.url}
-                        type="button"
-                        className={`idm-playlist-row ${checked ? "selected" : ""}`}
-                        onClick={() => toggleEntry(entry.url)}
-                      >
-                        {checked ? <CheckSquare size={14} /> : <Square size={14} />}
-                        <span className="tnum" style={{ minWidth: 26 }}>
-                          {entry.index}.
-                        </span>
-                        <span className="idm-playlist-title" style={{ flex: 1 }}>
-                          {entry.title}
-                        </span>
-                        {entry.durationSecs ? (
-                          <span className="tnum" style={{ opacity: 0.65 }}>
-                            {formatEta(entry.durationSecs)}
-                          </span>
-                        ) : null}
-                      </button>
-                    );
-                  })}
-                </div>
-              </>
-            )}
-          </div>
+          <ChannelPlaylistTab
+            defaultSaveDir={defaultSaveDir}
+            defaultConnections={defaultConnections}
+            cookieSource={cookieSource}
+            onQueueRequests={onQueueRequests}
+          />
         )}
+
+        {/* TAB 6: INSPECTOR & FRAME */}
+        {tab === "inspector" && <InspectorFrameTab onNotify={onNotify} />}
       </div>
     </section>
   );
