@@ -220,7 +220,7 @@ function scheduleReconnect() {
 function isDesktopBridgeRunning() {
   return new Promise((resolve) => {
     if (!chrome.runtime || typeof chrome.runtime.sendNativeMessage !== "function") {
-      resolve(false);
+      resolve({ status: "unavailable" });
       return;
     }
     try {
@@ -229,14 +229,18 @@ function isDesktopBridgeRunning() {
         { action: "ping" },
         (resp) => {
           if (chrome.runtime.lastError || !resp) {
-            resolve(false);
+            resolve({ status: "unavailable" });
             return;
           }
-          resolve(Boolean(resp.ok && resp.running === true));
+          if (resp.ok && resp.running === true) {
+            resolve({ status: "running" });
+          } else {
+            resolve({ status: "stopped" });
+          }
         }
       );
     } catch {
-      resolve(false);
+      resolve({ status: "unavailable" });
     }
   });
 }
@@ -278,8 +282,8 @@ async function connectWebSocket({ skipPing = false } = {}) {
     }
 
     if (!skipPing) {
-      const running = await isDesktopBridgeRunning();
-      if (!running) {
+      const bridge = await isDesktopBridgeRunning();
+      if (bridge.status === "stopped") {
         setConnectionState("disconnected", "");
         scheduleNativePoll(10000);
         return;
@@ -834,15 +838,30 @@ function tryInterceptBrowserDownload(downloadItem, resolvedFilename) {
     }
   }
 
-  // Path 2: HDM is closed -> auto-launch HDM via Native Messaging; ONLY cancel Edge download if HDM accepted it!
+  // Path 2: HDM is closed -> pause Edge download immediately while waking HDM via Native Messaging!
+  if (chrome.downloads && typeof chrome.downloads.pause === "function") {
+    chrome.downloads.pause(downloadItem.id, () => {
+      void chrome.runtime.lastError;
+    });
+  }
   sendViaNativeHost(payload).then((nativeRes) => {
     if (nativeRes.ok) {
       chrome.downloads.cancel(downloadItem.id, () => {
-        chrome.downloads.erase({ id: downloadItem.id }, () => {});
+        void chrome.runtime.lastError;
+        chrome.downloads.erase({ id: downloadItem.id }, () => {
+          void chrome.runtime.lastError;
+        });
       });
+    } else {
+      interceptedDownloadIds.delete(downloadItem.id);
+      if (chrome.downloads && typeof chrome.downloads.resume === "function") {
+        chrome.downloads.resume(downloadItem.id, () => {
+          void chrome.runtime.lastError;
+        });
+      }
     }
   });
-  return false;
+  return true;
 }
 
 // Intercept browser downloads both onCreated (fast URL match) and onDeterminingFilename

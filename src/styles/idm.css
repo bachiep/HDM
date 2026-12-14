@@ -961,6 +961,139 @@
   gap: 10px;
 }
 
+/* ── v2.3.1 Classic 2-Column IDM Download File Info Layout ─────────────── */
+.idm-confirm-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 114px;
+  gap: 14px;
+  align-items: start;
+}
+
+.idm-confirm-left {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+
+.idm-confirm-field {
+  display: grid;
+  grid-template-columns: 74px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+}
+
+.idm-confirm-flabel {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--idm-text-muted);
+  text-align: right;
+  white-space: nowrap;
+}
+
+.idm-confirm-opts-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.idm-opt-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--idm-text-muted);
+}
+
+.idm-opt-select {
+  width: 58px !important;
+  height: 26px !important;
+  padding: 0 5px !important;
+}
+
+.idm-opt-limit {
+  width: 74px !important;
+  height: 26px !important;
+  padding: 0 6px !important;
+}
+
+.idm-confirm-media-block {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 2px;
+  padding-top: 7px;
+  border-top: 1px solid var(--idm-border-subtle);
+}
+
+.idm-confirm-preview {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
+  padding: 12px 8px;
+  border-radius: 6px;
+  background: var(--idm-sidebar-bg);
+  border: 1px solid var(--idm-border-subtle);
+  text-align: center;
+}
+
+.idm-preview-icon {
+  width: 60px;
+  height: 60px;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  background: var(--idm-bg);
+  border: 1px solid var(--idm-border);
+  color: var(--idm-text-muted);
+}
+
+.idm-preview-icon.cat-Archives { color: var(--idm-orange); }
+.idm-preview-icon.cat-Videos { color: #8b5cf6; }
+.idm-preview-icon.cat-Audio { color: #ec4899; }
+.idm-preview-icon.cat-Programs { color: var(--idm-green); }
+.idm-preview-icon.cat-Documents { color: var(--idm-accent); }
+
+.idm-preview-ext {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: var(--idm-header-bg);
+  color: var(--idm-text-muted);
+}
+
+.idm-preview-size {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--idm-text);
+  margin-top: 2px;
+}
+
+.idm-preview-resume {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 9999px;
+}
+
+.idm-preview-resume.yes {
+  background: rgba(22, 163, 74, 0.14);
+  color: var(--idm-green);
+}
+
+.idm-preview-resume.no {
+  background: var(--idm-header-bg);
+  color: var(--idm-text-muted);
+}
+
 .idm-confirm-label {
   font-size: 11.5px;
   font-weight: 600;

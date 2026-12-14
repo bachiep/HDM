@@ -55,7 +55,7 @@ pub async fn spawn_confirm_window(
 
     let built = WebviewWindowBuilder::new(app, &label, url)
         .title("Download File Info")
-        .inner_size(540.0, 330.0)
+        .inner_size(560.0, 365.0)
         .resizable(false)
         .maximizable(false)
         .center()
@@ -657,8 +657,9 @@ pub fn run() {
             }
             tray.build(app)?;
 
-            // Auto-register Windows Explorer right-click menu ("HDM TurboCopy: Dán vào đây")
+            // Auto-register Windows Explorer right-click menu & keep native host manifest path accurate
             tauri::async_runtime::spawn_blocking(|| {
+                native_host::ensure_manifest_exe_path();
                 if !shell_ext::is_explorer_context_menu_enabled() {
                     let _ = shell_ext::set_explorer_context_menu(true);
                 }

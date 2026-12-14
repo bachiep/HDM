@@ -44,9 +44,56 @@ fn manifest_path() -> PathBuf {
         .join("hdm_native_host.json")
 }
 
+/// Returns true only when running as the real `hdm.exe` binary (never `cargo test` runners).
+pub fn is_production_hdm_exe() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let expected = if cfg!(target_os = "windows") {
+        "hdm.exe"
+    } else {
+        "hdm"
+    };
+    exe.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(expected))
+}
+
+/// If `hdm_native_host.json` exists with a stale `"path"`, rewrites it to the running `hdm.exe`.
+pub fn ensure_manifest_exe_path() {
+    if !is_production_hdm_exe() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let exe_str = exe.to_string_lossy().to_string();
+    let mpath = manifest_path();
+    let Ok(raw) = fs::read_to_string(&mpath) else {
+        return;
+    };
+    let Ok(mut val) = serde_json::from_str::<Value>(&raw) else {
+        return;
+    };
+    if val.get("path").and_then(|v| v.as_str()) != Some(exe_str.as_str()) {
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("path".to_string(), json!(exe_str));
+            if let Ok(pretty) = serde_json::to_string_pretty(&val) {
+                let _ = fs::write(&mpath, pretty);
+            }
+        }
+    }
+}
+
 /// Writes `hdm_native_host.json` with the given `chrome-extension://<id>/` origin and registers it
 /// under per-user HKCU registry keys for both Microsoft Edge and Google Chrome.
 pub fn register_for_origin(origin: &str) -> Result<(), String> {
+    if !is_production_hdm_exe() {
+        return Ok(());
+    }
     let Some(norm_origin) = normalize_extension_origin(origin) else {
         return Ok(());
     };
@@ -316,5 +363,12 @@ mod tests {
         assert_eq!(reply_down, json!({ "ok": true, "running": false }));
 
         assert!(handle_ping_action(&json!({ "type": "add_download" }), open_port).is_none());
+    }
+
+    #[test]
+    fn test_is_production_hdm_exe_blocks_test_runner() {
+        assert!(!is_production_hdm_exe());
+        // Calling register_for_origin in tests must be a safe no-op
+        assert!(register_for_origin("chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").is_ok());
     }
 }

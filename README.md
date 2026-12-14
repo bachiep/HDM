@@ -3,14 +3,15 @@
 </p>
 
 <p align="center">
-  <strong>Hyper Download Manager (HDM) v2.3.0</strong> — A modern, open-source, high-speed multi-connection download manager and adaptive small-file transfer accelerator built with <strong>Rust</strong>, <strong>Tauri v2</strong>, and <strong>React + TypeScript</strong>.
+  <strong>Hyper Download Manager (HDM) v2.3.1</strong> — A modern, open-source, high-speed multi-connection download manager and adaptive small-file transfer accelerator built with <strong>Rust</strong>, <strong>Tauri v2</strong>, and <strong>React + TypeScript</strong>.
 </p>
 
 ---
 
-## Highlights (v2.3.0)
+## Highlights (v2.3.1)
 
-- **True Standalone IDM Multi-Window Architecture**: Browser captures launch `--background` silently (keeping the main window hidden) and pop up compact standalone native OS windows for **Download File Info (`540×330`, with 1-line `uploader · duration` metadata strip on media URLs)** and **Download Progress (`560×460` / `560×285` compact, 3-tab status / per-download speed limiter / options)** with live OS titlebar percentage updates.
+- **1:1 Classic IDM "Download File Info" Dialog & Multi-Window Architecture**: Browser captures immediately pause the browser download while silently waking `--background` via Native Messaging (canceling/erasing Edge/Chrome with 0 bytes written), then pop up the classic 2-column **Download File Info (`560×365` / `560×475` for media)** dialog with right-side **File Type Icon + Tabular Size + Resume Capability Preview Card**, `Category`, `Description`, `Connections (1–32)`, `Speed Limit (KB/s)`, `Download Later`, and **Download Progress (`560×460` / `560×285` compact)** with live OS titlebar percentage updates.
+- **Accurate Google Drive / CDN Probing (`engine.rs`, `gdrive.rs`)**: `probe_url` falls back to lightweight `GET Range: bytes=0-0` whenever `HEAD` omits `Content-Length`, `Accept-Ranges`, or `Content-Disposition` (resolving exact filenames and sizes for `drive.usercontent.google.com`, GitHub Releases, and CDNs).
 - **Zero-Split Media Safety & `cookies.txt` Support (`ytdlp.rs`, `SettingsModal.tsx`)**: Prevents unmerged `.f616.mp4` + `.f251.webm` split files when FFmpeg is absent (`b[ext=mp4]/b` progressive fallback or actionable prompt), adds Netscape `cookies.txt` file picker (`file:<path>`) + live **Test Cookies** verification (`test_cookie_source`) with Chromium App-Bound Encryption detection.
 - **Fast Stream-Copy Trim & Hardware Encoder Detection (`media_tools.rs`)**: `convert_local_media` automatically uses lossless `-c copy` stream-copy trimming (10×–50× faster) when input/output extensions match without audio re-encoding, and `get_available_encoders` detects `h264_nvenc`, `h264_qsv`, `h264_amf`, and `libx264`.
 - **Google Drive Direct Multi-Connection Downloader (`gdrive.rs`)**: Automatically resolves `drive.google.com/file/d/<ID>`, `/open?id=`, and `/uc?id=` links to `drive.usercontent.google.com/download` (parsing virus-scan confirm/uuid interstitials and `Content-Disposition` filenames) and routes them straight through HDM's **8-connection HTTP Range engine**.
@@ -26,7 +27,7 @@
 - **Download Scheduler + System Tray + Windows Clipboard Watcher**: Local `HH:MM` active-window scheduler with post-completion actions (`notify`, `none`, `sleep`, `shutdown`), single-instance system tray (`Show HDM`, `Pause All`, `Resume All`, `Quit`, minimize-to-tray), and live clipboard URL detection banner.
 - **HDM TurboCopy (AIMD Adaptive Multi-Thread Small-File Transfer)**: Decoupled multi-reader RAM-buffered pipeline (`auto` with Win32 `GetDriveTypeW` + `GetVolumeInformationW` FAT32/exFAT/NTFS detection and AIMD writer tuning `2..=12`, `ssd`, `removable`, and `burst_tar` POSIX USTAR 0%-store sequential archiver) + Windows Explorer HKCU context menu (`Transfer with HDM TurboCopy`).
 - **Built-in Cryptographic Integrity Verification**: Single-pass streaming SHA-256 & MD5 hashing with instant match/mismatch badges against expected checksums.
-- **Chrome & Edge Manifest V3 Extension (v2.3.0)**: Zero-error Native Messaging ping check when HDM is closed, `--background` auto-launch, Google Drive auto-interception & right-click download support, context menus (`Download video / playlist with HDM`), per-tab HLS/DASH/video/audio media sniffer, and **Send All Page Media**.
+- **Chrome & Edge Manifest V3 Extension (v2.3.1)**: Zero-error Native Messaging ping check when HDM is closed, pause-while-waking auto-interception (`--background` launch), Google Drive auto-interception & right-click download support, context menus (`Download video / playlist with HDM`), per-tab HLS/DASH/video/audio media sniffer, and **Send All Page Media**.
 - **Apple HIG Liquid Glass UI + 8 Languages**: Dark & Light themes, 60-tick throughput sparkline, per-chunk visual progress bars, tabular numerals (`tnum`), and live-switchable **English (`en`)**, **Vietnamese (`vi`)**, **Japanese (`ja`)**, **Simplified Chinese (`zh`)**, **Korean (`ko`)**, **Spanish (`es`)**, **French (`fr`)**, and **German (`de`)**.
 
 ---
@@ -55,7 +56,7 @@
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────┐
-│                    HDM Desktop App v2.3.0 (Tauri v2)                    │
+│                    HDM Desktop App v2.3.1 (Tauri v2)                    │
 ├───────────────────────────────────┬─────────────────────────────────────┤
 │   Frontend (React + TypeScript)   │      Backend (Rust + Tokio)         │
 │  • Liquid Glass UI & Dark/Light   │  • engine.rs: HTTP Range + Scheduler│
@@ -72,7 +73,7 @@
                                                        │ ws://127.0.0.1:45890
                                                        │ Origin Check + 64-hex Auth
                                     ┌──────────────────┴──────────────────┐
-                                    │ Chrome / Edge MV3 Extension v2.3.0  │
+                                    │ Chrome / Edge MV3 Extension v2.3.1  │
                                     │ • Auto-intercept + GDrive links     │
                                     │ • Context menus + Send All Media    │
                                     │ • HLS/DASH/Video/Audio sniffer      │
@@ -137,7 +138,7 @@ npm run tauri build
 
 Artifacts produced:
 - Standalone executable: `src-tauri/target/release/hdm.exe`
-- Windows NSIS installer: `src-tauri/target/release/bundle/nsis/HDM_2.3.0_x64-setup.exe`
+- Windows NSIS installer: `src-tauri/target/release/bundle/nsis/HDM_2.3.1_x64-setup.exe`
 
 ---
 

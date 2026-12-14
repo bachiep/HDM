@@ -2033,8 +2033,8 @@ impl DownloadEngine {
             }
         }
 
-        // Step 2: Fallback to GET Range: bytes=0-0 if HEAD lacked size or range support info
-        if total_size.is_none() || !resumable {
+        // Step 2: Fallback to GET Range: bytes=0-0 if HEAD lacked size, range support, or filename
+        if total_size.is_none() || !resumable || filename.is_none() {
             let mut range_headers = header_map;
             range_headers.insert(RANGE, HeaderValue::from_static("bytes=0-0"));
 
@@ -2265,11 +2265,18 @@ impl DownloadEngine {
                 _ => (parsed.to_string(), None),
             };
         let probe = self.probe_url(&target_url, headers).await?;
+        let is_gdrive = gdrive::extract_gdrive_file_id(parsed.as_str()).is_some();
         let filename = probe
             .filename
             .map(|s| sanitize_filename(&s))
             .or(gdrive_name)
-            .or_else(|| extract_filename_from_url(&parsed))
+            .or_else(|| {
+                if is_gdrive {
+                    None
+                } else {
+                    extract_filename_from_url(&parsed)
+                }
+            })
             .unwrap_or_else(|| "download.bin".to_string());
         let category = categorize_filename(&filename);
         Ok(ProbeUrlResult {

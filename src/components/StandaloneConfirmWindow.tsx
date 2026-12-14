@@ -1,11 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Archive,
   CheckSquare,
   Clock,
+  Cpu,
   Download,
-  FolderOpen,
+  File,
+  FileText,
+  Film,
   ListVideo,
   Loader2,
+  Music,
   Square,
   Wrench,
 } from "lucide-react";
@@ -20,7 +25,6 @@ import type {
   ProbeUrlResult,
   ThemeMode,
 } from "../types";
-import { DOWNLOAD_CATEGORIES } from "../types";
 import { getTranslator, normalizeLanguage } from "../i18n";
 import {
   extractFilenameFromUrl,
@@ -43,11 +47,23 @@ import {
   removePendingPrompt,
   setCurrentWindowSize,
   setCurrentWindowTitle,
+  setDownloadSpeedLimit,
 } from "../lib/tauri";
 
 interface StandaloneConfirmWindowProps {
   promptId: string;
 }
+
+const IDM_CATEGORY_OPTIONS: { value: DownloadCategory; label: string }[] = [
+  { value: "Other", label: "General" },
+  { value: "Archives", label: "Compressed" },
+  { value: "Documents", label: "Documents" },
+  { value: "Audio", label: "Music" },
+  { value: "Programs", label: "Programs" },
+  { value: "Videos", label: "Video" },
+];
+
+const CONNECTION_OPTIONS = [1, 2, 4, 8, 16, 32] as const;
 
 function formatVideoDuration(secs: number | null | undefined): string | null {
   if (!secs || !Number.isFinite(secs) || secs <= 0) return null;
@@ -61,6 +77,36 @@ function formatVideoDuration(secs: number | null | undefined): string | null {
   return `${m}:${s.toString().padStart(2, "0")}`;
 }
 
+function getFileExtension(name: string): string {
+  const clean = name.trim();
+  const dot = clean.lastIndexOf(".");
+  if (dot <= 0 || dot === clean.length - 1) return "";
+  const ext = clean.slice(dot + 1).toUpperCase();
+  return ext.length <= 6 ? ext : "";
+}
+
+function isPlaceholderFilename(name: string | null | undefined): boolean {
+  const n = (name || "").trim().toLowerCase();
+  return !n || n === "download" || n === "download.bin" || n === "uc" || n === "file";
+}
+
+function renderPreviewIcon(cat: DownloadCategory): React.ReactNode {
+  switch (cat) {
+    case "Archives":
+      return <Archive size={36} strokeWidth={1.7} />;
+    case "Videos":
+      return <Film size={36} strokeWidth={1.7} />;
+    case "Audio":
+      return <Music size={36} strokeWidth={1.7} />;
+    case "Programs":
+      return <Cpu size={36} strokeWidth={1.7} />;
+    case "Documents":
+      return <FileText size={36} strokeWidth={1.7} />;
+    default:
+      return <File size={36} strokeWidth={1.7} />;
+  }
+}
+
 export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = ({
   promptId,
 }) => {
@@ -69,6 +115,10 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
   const [filename, setFilename] = useState("");
   const [saveDir, setSaveDir] = useState("");
   const [category, setCategory] = useState<DownloadCategory>("Other");
+  const [description, setDescription] = useState("");
+  const [connections, setConnections] = useState<number>(8);
+  const [speedLimitKbps, setSpeedLimitKbps] = useState<number>(0);
+
   const [probing, setProbing] = useState(false);
   const [probe, setProbe] = useState<ProbeUrlResult | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -130,6 +180,8 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
         setSettings(loadedSettings);
         setPrompt(loadedPrompt);
         setSaveDir(loadedSettings.defaultSaveDir || "");
+        setConnections(loadedSettings.defaultConnections || 8);
+
         const fallbackName =
           (loadedPrompt.filename || "").trim() ||
           extractFilenameFromUrl(loadedPrompt.url);
@@ -140,7 +192,7 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
         setCategory(mediaTarget ? "Videos" : "Other");
 
         if (mediaTarget) {
-          void setCurrentWindowSize(540, 445);
+          void setCurrentWindowSize(560, 475);
           setMediaProbing(true);
           void probeMediaInfo(
             loadedPrompt.url,
@@ -174,7 +226,12 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
             );
             if (!alive) return;
             setProbe(res);
-            if (res.filename && !loadedPrompt.filename && !userEditedNameRef.current) {
+            if (
+              res.filename &&
+              !userEditedNameRef.current &&
+              (isPlaceholderFilename(loadedPrompt.filename) ||
+                res.filename !== fallbackName)
+            ) {
               setFilename(res.filename);
             }
             setCategory(normalizeCategory(res.category));
@@ -238,7 +295,7 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
     setPlaylistOpen(true);
     setPlaylistLoading(true);
     setError(null);
-    void setCurrentWindowSize(540, 520);
+    void setCurrentWindowSize(560, 545);
     try {
       const entries = await probePlaylist(
         prompt.url,
@@ -272,9 +329,11 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
       for (const entry of chosen) {
         await addDownload({
           url: entry.url,
-          filename: entry.title ? `${entry.title}.${selectedFormat?.ext || "mp4"}` : undefined,
+          filename: entry.title
+            ? `${entry.title}.${selectedFormat?.ext || "mp4"}`
+            : undefined,
           saveDir: saveDir.trim() || undefined,
-          connections: settings?.defaultConnections ?? 8,
+          connections,
           category: isAudio ? "Audio" : category,
           useYtdlp: true,
           mediaFormatId: selectedFormatId || undefined,
@@ -302,7 +361,7 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
         url: prompt.url,
         filename: filename.trim() || undefined,
         saveDir: saveDir.trim() || undefined,
-        connections: settings?.defaultConnections ?? 8,
+        connections,
         category: isAudio ? "Audio" : category,
         useYtdlp: isMediaUrl,
         headers: prompt.headers ?? undefined,
@@ -316,6 +375,15 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
         cookieSource:
           isMediaUrl && settings?.cookieSource ? settings.cookieSource : undefined,
       });
+
+      if (speedLimitKbps > 0) {
+        try {
+          await setDownloadSpeedLimit(created.id, Math.floor(speedLimitKbps));
+        } catch {
+          // Non-fatal
+        }
+      }
+
       if (!startPaused) {
         await openProgressWindow(created.id);
       }
@@ -341,19 +409,26 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
     isMediaUrl &&
     !playlistOpen &&
     Boolean(
-      mediaProbe?.isPlaylist ||
-        (prompt && isLikelyPlaylistUrl(prompt.url))
+      mediaProbe?.isPlaylist || (prompt && isLikelyPlaylistUrl(prompt.url))
     );
 
-  const displayedSize = isMediaUrl
+  const fileExt = getFileExtension(filename) || (isMediaUrl ? "MP4" : "FILE");
+  const isProbingAny = probing || mediaProbing;
+  const previewSizeText = isMediaUrl
     ? selectedFormat?.filesize
       ? formatBytes(selectedFormat.filesize)
       : mediaProbing
-        ? null
-        : "yt-dlp Media"
+        ? "Probing…"
+        : "Media"
     : probe?.totalSize
-      ? `${formatBytes(probe.totalSize)} • ${probe.resumable ? t("resumable") : "1x"}`
-      : t("unknownSize");
+      ? formatBytes(probe.totalSize)
+      : probing
+        ? "Probing…"
+        : "Unknown";
+
+  const previewResumable = isMediaUrl
+    ? selectedFormat?.hasDirectUrl ?? true
+    : probe?.resumable ?? null;
 
   return (
     <div className="idm-standalone-win">
@@ -364,18 +439,19 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
             <span>Loading download info…</span>
           </div>
         ) : (
-          <>
-            <div className="idm-confirm-row">
-              <label className="idm-confirm-label">URL</label>
-              <div className="idm-prog-url" title={prompt?.url ?? ""}>
-                {prompt?.url ?? "—"}
+          <div className="idm-confirm-grid">
+            {/* Left Column: Classic IDM Fields */}
+            <div className="idm-confirm-left">
+              <div className="idm-confirm-field">
+                <label className="idm-confirm-flabel">URL</label>
+                <div className="idm-prog-url" title={prompt?.url ?? ""}>
+                  {prompt?.url ?? "—"}
+                </div>
               </div>
-            </div>
 
-            <div className="idm-confirm-row-2">
-              <div className="idm-confirm-row">
-                <label className="idm-confirm-label" htmlFor="sc-category">
-                  {t("categoryLabel")}
+              <div className="idm-confirm-field">
+                <label className="idm-confirm-flabel" htmlFor="sc-category">
+                  Category
                 </label>
                 <select
                   id="sc-category"
@@ -383,271 +459,340 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
                   value={category}
                   onChange={(e) => setCategory(e.target.value as DownloadCategory)}
                 >
-                  {DOWNLOAD_CATEGORIES.map((c) => (
-                    <option key={c} value={c}>
-                      {c}
+                  {IDM_CATEGORY_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
                     </option>
                   ))}
                 </select>
               </div>
 
-              <div className="idm-confirm-row">
-                <span className="idm-confirm-label">Size</span>
-                <div className="idm-standalone-size tnum">
-                  {probing || mediaProbing ? (
-                    <>
-                      <Loader2 size={13} className="spin" />
-                      <span>Probing…</span>
-                    </>
-                  ) : (
-                    <span>{displayedSize}</span>
-                  )}
+              <div className="idm-confirm-field">
+                <label className="idm-confirm-flabel" htmlFor="sc-filename">
+                  File
+                </label>
+                <input
+                  id="sc-filename"
+                  type="text"
+                  className="idm-standalone-input"
+                  value={filename}
+                  onChange={(e) => {
+                    userEditedNameRef.current = true;
+                    setFilename(e.target.value);
+                  }}
+                />
+              </div>
+
+              <div className="idm-confirm-field">
+                <label className="idm-confirm-flabel" htmlFor="sc-savedir">
+                  Save As
+                </label>
+                <div className="input-with-btn">
+                  <input
+                    id="sc-savedir"
+                    type="text"
+                    className="idm-standalone-input"
+                    value={saveDir}
+                    onChange={(e) => setSaveDir(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="idm-mini-btn"
+                    onClick={handleBrowse}
+                    title={t("browse")}
+                  >
+                    …
+                  </button>
                 </div>
               </div>
-            </div>
 
-            {/* XGetter-Class Smart Media Options (ONLY shown for media platform URLs) */}
-            {isMediaUrl && (
-              <>
-                {mediaProbe &&
-                  (mediaProbe.uploader || formatVideoDuration(mediaProbe.durationSecs)) && (
-                    <div className="idm-media-meta-strip tnum">
-                      {mediaProbe.uploader && (
-                        <span className="idm-media-uploader">{mediaProbe.uploader}</span>
-                      )}
-                      {mediaProbe.uploader &&
-                        formatVideoDuration(mediaProbe.durationSecs) && (
-                          <span>·</span>
-                        )}
-                      {formatVideoDuration(mediaProbe.durationSecs) && (
-                        <span>{formatVideoDuration(mediaProbe.durationSecs)}</span>
-                      )}
-                    </div>
-                  )}
+              <div className="idm-confirm-field">
+                <label className="idm-confirm-flabel" htmlFor="sc-desc">
+                  Description
+                </label>
+                <input
+                  id="sc-desc"
+                  type="text"
+                  className="idm-standalone-input"
+                  value={description}
+                  onChange={(e) => setDescription(e.target.value)}
+                  placeholder="Optional note…"
+                />
+              </div>
 
-                <div className="idm-confirm-row-2">
-                  <div className="idm-confirm-row">
-                    <label className="idm-confirm-label" htmlFor="sc-quality">
-                      Quality
-                    </label>
+              {/* Compact 1-Line Connections & Speed Limit Row */}
+              <div className="idm-confirm-field">
+                <span className="idm-confirm-flabel">Options</span>
+                <div className="idm-confirm-opts-row">
+                  <label className="idm-opt-inline">
+                    <span>Connections</span>
                     <select
-                      id="sc-quality"
-                      className="idm-standalone-input"
-                      value={selectedFormatId}
-                      onChange={(e) => {
-                        const nextId = e.target.value;
-                        setSelectedFormatId(nextId);
-                        const fmt = mediaProbe?.formats.find(
-                          (f) => f.formatId === nextId
-                        );
-                        if (fmt) {
-                          setCategory(fmt.audioOnly ? "Audio" : "Videos");
-                          if (mediaProbe?.title && !userEditedNameRef.current) {
-                            const clean = mediaProbe.title
-                              .replace(/[<>:"/\\|?*]/g, "_")
-                              .trim();
-                            if (clean) setFilename(`${clean}.${fmt.ext}`);
-                          }
-                        }
-                      }}
+                      className="idm-standalone-input idm-opt-select tnum"
+                      value={connections}
+                      onChange={(e) => setConnections(Number(e.target.value))}
                     >
-                      {mediaProbe && mediaProbe.formats.length > 0 ? (
-                        mediaProbe.formats.map((f) => (
-                          <option key={f.formatId} value={f.formatId}>
-                            {f.label}
-                            {f.filesize ? ` (${formatBytes(f.filesize)})` : ""}
-                          </option>
-                        ))
-                      ) : (
-                        <option value="">
-                          {mediaProbing ? "Best MP4 (8 conn) — Probing…" : "Best MP4 (8 conn)"}
-                        </option>
-                      )}
-                    </select>
-                  </div>
-
-                  <div className="idm-confirm-row">
-                    <label className="idm-confirm-label" htmlFor="sc-subtitle">
-                      Subtitles
-                    </label>
-                    <select
-                      id="sc-subtitle"
-                      className="idm-standalone-input"
-                      value={subtitleLang}
-                      onChange={(e) => setSubtitleLang(e.target.value)}
-                    >
-                      <option value="">None</option>
-                      {mediaProbe?.subtitles.map((s) => (
-                        <option key={s.lang} value={s.lang}>
-                          {s.label}
+                      {CONNECTION_OPTIONS.map((n) => (
+                        <option key={n} value={n}>
+                          {n}
                         </option>
                       ))}
                     </select>
-                  </div>
-                </div>
+                  </label>
 
-                <div className="idm-media-inline-row">
-                  <div className="idm-trim-group">
-                    <span className="idm-confirm-label">Trim</span>
+                  <label className="idm-opt-inline">
+                    <span>Limit (KB/s)</span>
                     <input
-                      type="text"
-                      className="idm-standalone-input idm-trim-input tnum"
-                      value={trimStart}
-                      onChange={(e) => setTrimStart(e.target.value)}
-                      placeholder="00:00"
-                      aria-label="Trim start"
+                      type="number"
+                      min={0}
+                      step={64}
+                      className="idm-standalone-input idm-opt-limit tnum"
+                      value={speedLimitKbps}
+                      onChange={(e) =>
+                        setSpeedLimitKbps(Math.max(0, Number(e.target.value) || 0))
+                      }
+                      title="0 = Unlimited"
                     />
-                    <span className="idm-trim-sep">–</span>
-                    <input
-                      type="text"
-                      className="idm-standalone-input idm-trim-input tnum"
-                      value={trimEnd}
-                      onChange={(e) => setTrimEnd(e.target.value)}
-                      placeholder="00:00"
-                      aria-label="Trim end"
-                    />
-                  </div>
-
-                  {showPlaylistButton && (
-                    <button
-                      type="button"
-                      className="idm-mini-btn"
-                      onClick={() => void handleOpenPlaylist()}
-                    >
-                      <ListVideo size={13} />
-                      <span>
-                        Playlist
-                        {mediaProbe && mediaProbe.playlistCount > 0
-                          ? ` (${mediaProbe.playlistCount})`
-                          : ""}
-                        …
-                      </span>
-                    </button>
-                  )}
+                  </label>
                 </div>
+              </div>
 
-                {showFfmpegWarning && (
-                  <div className="idm-ffmpeg-inline">
-                    <span>FFmpeg required for HD muxing / MP3 / Trim.</span>
-                    <button
-                      type="button"
-                      className="idm-mini-btn primary"
-                      disabled={installingFfmpeg}
-                      onClick={() => void handleInstallFfmpeg()}
-                    >
-                      {installingFfmpeg ? (
-                        <>
-                          <Loader2 size={12} className="spin" /> Installing…
-                        </>
-                      ) : (
-                        <>
-                          <Wrench size={12} /> Install FFmpeg
-                        </>
-                      )}
-                    </button>
-                  </div>
-                )}
-
-                {playlistOpen && (
-                  <div className="idm-playlist-box">
-                    <div className="idm-playlist-head">
-                      <span className="idm-confirm-label tnum">
-                        Playlist ({selectedPlaylistUrls.size}/{playlistEntries.length})
-                      </span>
-                      <div className="idm-standalone-footer-right">
-                        <button
-                          type="button"
-                          className="idm-mini-btn"
-                          onClick={() =>
-                            setSelectedPlaylistUrls(
-                              new Set(playlistEntries.map((e) => e.url))
-                            )
-                          }
-                        >
-                          All
-                        </button>
-                        <button
-                          type="button"
-                          className="idm-mini-btn"
-                          onClick={() => setSelectedPlaylistUrls(new Set())}
-                        >
-                          Clear
-                        </button>
-                      </div>
-                    </div>
-                    {playlistLoading ? (
-                      <div className="idm-standalone-loading" style={{ padding: 12 }}>
-                        <Loader2 size={14} className="spin" />
-                        <span>Loading playlist…</span>
-                      </div>
-                    ) : (
-                      <div className="idm-playlist-scroll">
-                        {playlistEntries.map((entry) => {
-                          const checked = selectedPlaylistUrls.has(entry.url);
-                          return (
-                            <button
-                              key={entry.url}
-                              type="button"
-                              className={`idm-playlist-row ${checked ? "selected" : ""}`}
-                              onClick={() => togglePlaylistEntry(entry.url)}
-                            >
-                              {checked ? <CheckSquare size={14} /> : <Square size={14} />}
-                              <span className="tnum">{entry.index}.</span>
-                              <span className="idm-playlist-title">{entry.title}</span>
-                            </button>
-                          );
-                        })}
+              {/* XGetter-Class Smart Media Options (ONLY shown for media platform URLs) */}
+              {isMediaUrl && (
+                <div className="idm-confirm-media-block">
+                  {mediaProbe &&
+                    (mediaProbe.uploader ||
+                      formatVideoDuration(mediaProbe.durationSecs)) && (
+                      <div className="idm-media-meta-strip tnum">
+                        {mediaProbe.uploader && (
+                          <span className="idm-media-uploader">
+                            {mediaProbe.uploader}
+                          </span>
+                        )}
+                        {mediaProbe.uploader &&
+                          formatVideoDuration(mediaProbe.durationSecs) && (
+                            <span>·</span>
+                          )}
+                        {formatVideoDuration(mediaProbe.durationSecs) && (
+                          <span>{formatVideoDuration(mediaProbe.durationSecs)}</span>
+                        )}
                       </div>
                     )}
+
+                  <div className="idm-confirm-row-2">
+                    <div className="idm-confirm-row">
+                      <label className="idm-confirm-label" htmlFor="sc-quality">
+                        Quality
+                      </label>
+                      <select
+                        id="sc-quality"
+                        className="idm-standalone-input"
+                        value={selectedFormatId}
+                        onChange={(e) => {
+                          const nextId = e.target.value;
+                          setSelectedFormatId(nextId);
+                          const fmt = mediaProbe?.formats.find(
+                            (f) => f.formatId === nextId
+                          );
+                          if (fmt) {
+                            setCategory(fmt.audioOnly ? "Audio" : "Videos");
+                            if (mediaProbe?.title && !userEditedNameRef.current) {
+                              const clean = mediaProbe.title
+                                .replace(/[<>:"/\\|?*]/g, "_")
+                                .trim();
+                              if (clean) setFilename(`${clean}.${fmt.ext}`);
+                            }
+                          }
+                        }}
+                      >
+                        {mediaProbe && mediaProbe.formats.length > 0 ? (
+                          mediaProbe.formats.map((f) => (
+                            <option key={f.formatId} value={f.formatId}>
+                              {f.label}
+                              {f.filesize ? ` (${formatBytes(f.filesize)})` : ""}
+                            </option>
+                          ))
+                        ) : (
+                          <option value="">
+                            {mediaProbing
+                              ? "Best MP4 (8 conn) — Probing…"
+                              : "Best MP4 (8 conn)"}
+                          </option>
+                        )}
+                      </select>
+                    </div>
+
+                    <div className="idm-confirm-row">
+                      <label className="idm-confirm-label" htmlFor="sc-subtitle">
+                        Subtitles
+                      </label>
+                      <select
+                        id="sc-subtitle"
+                        className="idm-standalone-input"
+                        value={subtitleLang}
+                        onChange={(e) => setSubtitleLang(e.target.value)}
+                      >
+                        <option value="">None</option>
+                        {mediaProbe?.subtitles.map((s) => (
+                          <option key={s.lang} value={s.lang}>
+                            {s.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
                   </div>
-                )}
-              </>
-            )}
 
-            <div className="idm-confirm-row">
-              <label className="idm-confirm-label" htmlFor="sc-filename">
-                File
-              </label>
-              <input
-                id="sc-filename"
-                type="text"
-                className="idm-standalone-input"
-                value={filename}
-                onChange={(e) => {
-                  userEditedNameRef.current = true;
-                  setFilename(e.target.value);
-                }}
-              />
+                  <div className="idm-media-inline-row">
+                    <div className="idm-trim-group">
+                      <span className="idm-confirm-label">Trim</span>
+                      <input
+                        type="text"
+                        className="idm-standalone-input idm-trim-input tnum"
+                        value={trimStart}
+                        onChange={(e) => setTrimStart(e.target.value)}
+                        placeholder="00:00"
+                        aria-label="Trim start"
+                      />
+                      <span className="idm-trim-sep">–</span>
+                      <input
+                        type="text"
+                        className="idm-standalone-input idm-trim-input tnum"
+                        value={trimEnd}
+                        onChange={(e) => setTrimEnd(e.target.value)}
+                        placeholder="00:00"
+                        aria-label="Trim end"
+                      />
+                    </div>
+
+                    {showPlaylistButton && (
+                      <button
+                        type="button"
+                        className="idm-mini-btn"
+                        onClick={() => void handleOpenPlaylist()}
+                      >
+                        <ListVideo size={13} />
+                        <span>
+                          Playlist
+                          {mediaProbe && mediaProbe.playlistCount > 0
+                            ? ` (${mediaProbe.playlistCount})`
+                            : ""}
+                          …
+                        </span>
+                      </button>
+                    )}
+                  </div>
+
+                  {showFfmpegWarning && (
+                    <div className="idm-ffmpeg-inline">
+                      <span>FFmpeg required for HD muxing / MP3 / Trim.</span>
+                      <button
+                        type="button"
+                        className="idm-mini-btn primary"
+                        disabled={installingFfmpeg}
+                        onClick={() => void handleInstallFfmpeg()}
+                      >
+                        {installingFfmpeg ? (
+                          <>
+                            <Loader2 size={12} className="spin" /> Installing…
+                          </>
+                        ) : (
+                          <>
+                            <Wrench size={12} /> Install FFmpeg
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  )}
+
+                  {playlistOpen && (
+                    <div className="idm-playlist-box">
+                      <div className="idm-playlist-head">
+                        <span className="idm-confirm-label tnum">
+                          Playlist ({selectedPlaylistUrls.size}/{playlistEntries.length})
+                        </span>
+                        <div className="idm-standalone-footer-right">
+                          <button
+                            type="button"
+                            className="idm-mini-btn"
+                            onClick={() =>
+                              setSelectedPlaylistUrls(
+                                new Set(playlistEntries.map((e) => e.url))
+                              )
+                            }
+                          >
+                            All
+                          </button>
+                          <button
+                            type="button"
+                            className="idm-mini-btn"
+                            onClick={() => setSelectedPlaylistUrls(new Set())}
+                          >
+                            Clear
+                          </button>
+                        </div>
+                      </div>
+                      {playlistLoading ? (
+                        <div className="idm-standalone-loading" style={{ padding: 10 }}>
+                          <Loader2 size={14} className="spin" />
+                          <span>Loading playlist…</span>
+                        </div>
+                      ) : (
+                        <div className="idm-playlist-scroll">
+                          {playlistEntries.map((entry) => {
+                            const checked = selectedPlaylistUrls.has(entry.url);
+                            return (
+                              <button
+                                key={entry.url}
+                                type="button"
+                                className={`idm-playlist-row ${checked ? "selected" : ""}`}
+                                onClick={() => togglePlaylistEntry(entry.url)}
+                              >
+                                {checked ? (
+                                  <CheckSquare size={14} />
+                                ) : (
+                                  <Square size={14} />
+                                )}
+                                <span className="tnum">{entry.index}.</span>
+                                <span className="idm-playlist-title">
+                                  {entry.title}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {error && <div className="dl-error-banner">{error}</div>}
             </div>
 
-            <div className="idm-confirm-row">
-              <label className="idm-confirm-label" htmlFor="sc-savedir">
-                Save As
-              </label>
-              <div className="input-with-btn">
-                <input
-                  id="sc-savedir"
-                  type="text"
-                  className="idm-standalone-input"
-                  value={saveDir}
-                  onChange={(e) => setSaveDir(e.target.value)}
-                />
-                <button
-                  type="button"
-                  className="idm-mini-btn"
-                  onClick={handleBrowse}
-                  title={t("browse")}
-                >
-                  <FolderOpen size={13} />
-                </button>
+            {/* Right Column: Classic 110px IDM File Type Icon + Size + Resume Preview */}
+            <aside className="idm-confirm-preview" aria-label="File summary">
+              <div className={`idm-preview-icon cat-${category}`}>
+                {renderPreviewIcon(category)}
               </div>
-            </div>
-
-            {error && <div className="dl-error-banner">{error}</div>}
-          </>
+              <span className="idm-preview-ext">{fileExt}</span>
+              <div className="idm-preview-size tnum">
+                {isProbingAny && <Loader2 size={12} className="spin" />}
+                <span>{previewSizeText}</span>
+              </div>
+              {previewResumable !== null && (
+                <span
+                  className={`idm-preview-resume ${
+                    previewResumable ? "yes" : "no"
+                  }`}
+                >
+                  {previewResumable ? "Resume: Yes" : "Single-stream"}
+                </span>
+              )}
+            </aside>
+          </div>
         )}
       </div>
 
+      {/* Bottom Bar: 1:1 IDM */}
       <div className="idm-standalone-footer">
         <button
           type="button"
