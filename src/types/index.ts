@@ -232,7 +232,7 @@ export interface ToastMessage {
   tone: "info" | "success" | "warning" | "error";
 }
 
-export type ActiveView = "downloads" | "turbocopy";
+export type ActiveView = "downloads" | "turbocopy" | "mediatools";
 
 export type TurboCopyMode = "auto" | "ssd" | "removable" | "burst_tar";
 

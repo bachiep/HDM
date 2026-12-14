@@ -176,6 +176,16 @@ export const Toolbar: React.FC<ToolbarProps> = ({
               >
                 {t("navTurboCopy")} {activeView === "turbocopy" ? "✓" : ""}
               </button>
+              <button
+                type="button"
+                onClick={() =>
+                  runAndClose(() =>
+                    onSelectView(activeView === "mediatools" ? "downloads" : "mediatools")
+                  )
+                }
+              >
+                Media Tools {activeView === "mediatools" ? "✓" : ""}
+              </button>
               <button type="button" onClick={() => runAndClose(onOpenSiteGrabber)}>
                 {t("siteGrabber")}
               </button>

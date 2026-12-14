@@ -1,3 +1,4 @@
+use crate::gdrive;
 use crate::hasher;
 use crate::media_parser::{self, ManifestKind};
 use crate::models::{
@@ -878,7 +879,19 @@ impl DownloadEngine {
         let parsed_url = validate_url(&req.url)?;
         let settings = self.settings.read().await.clone();
 
-        let is_media = req.use_ytdlp.unwrap_or_else(|| is_media_url(parsed_url.as_str()));
+        // Resolve Google Drive share links to direct `drive.usercontent.google.com` URLs
+        let (gdrive_direct, gdrive_name) =
+            match gdrive::resolve_gdrive_download(&self.client, parsed_url.as_str()).await {
+                Ok(Some((direct, name))) => (Some(direct), name),
+                _ => (None, None),
+            };
+
+        let is_media = if gdrive_direct.is_some() {
+            false
+        } else {
+            req.use_ytdlp
+                .unwrap_or_else(|| is_media_url(parsed_url.as_str()))
+        };
         if is_media {
             // Fail fast instead of creating a download that yt-dlp would "finish" with 0 bytes.
             ytdlp::validate_media_target(&parsed_url)?;
@@ -907,7 +920,14 @@ impl DownloadEngine {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(sanitize_filename)
-            .or_else(|| extract_filename_from_url(&parsed_url))
+            .or(gdrive_name)
+            .or_else(|| {
+                if gdrive_direct.is_some() {
+                    None
+                } else {
+                    extract_filename_from_url(&parsed_url)
+                }
+            })
             .unwrap_or_else(|| {
                 if is_media {
                     "media_download.mp4".to_string()
@@ -992,7 +1012,7 @@ impl DownloadEngine {
             headers: req.headers,
             segmented: false,
             speed_limit_kbps: None,
-            direct_url: None,
+            direct_url: gdrive_direct,
             media_format_id: req.media_format_id,
             audio_only: req.audio_only,
             audio_format: req.audio_format,
@@ -2239,10 +2259,16 @@ impl DownloadEngine {
         headers: Option<&HashMap<String, String>>,
     ) -> Result<ProbeUrlResult, String> {
         let parsed = validate_url(url)?;
-        let probe = self.probe_url(parsed.as_str(), headers).await?;
+        let (target_url, gdrive_name) =
+            match gdrive::resolve_gdrive_download(&self.client, parsed.as_str()).await {
+                Ok(Some((direct, name))) => (direct, name),
+                _ => (parsed.to_string(), None),
+            };
+        let probe = self.probe_url(&target_url, headers).await?;
         let filename = probe
             .filename
             .map(|s| sanitize_filename(&s))
+            .or(gdrive_name)
             .or_else(|| extract_filename_from_url(&parsed))
             .unwrap_or_else(|| "download.bin".to_string());
         let category = categorize_filename(&filename);

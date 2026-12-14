@@ -641,20 +641,76 @@ export async function probeMediaInfo(
 
 export async function probePlaylist(
   url: string,
-  cookieSource?: string
+  cookieSource?: string,
+  start?: number,
+  end?: number
 ): Promise<PlaylistEntry[]> {
   if (isTauriRuntime()) {
     return invoke<PlaylistEntry[]>("probe_playlist", {
       url,
       cookieSource: cookieSource?.trim() || null,
+      start: start ?? null,
+      end: end ?? null,
     });
   }
   await new Promise((r) => window.setTimeout(r, 400));
+  const s = start ?? 1;
   return [
-    { index: 1, title: "Playlist Video #1", url: `${url}&index=1`, durationSecs: 210 },
-    { index: 2, title: "Playlist Video #2", url: `${url}&index=2`, durationSecs: 340 },
-    { index: 3, title: "Playlist Video #3", url: `${url}&index=3`, durationSecs: 185 },
+    { index: s, title: `Playlist Video #${s}`, url: `${url}&index=${s}`, durationSecs: 210 },
+    { index: s + 1, title: `Playlist Video #${s + 1}`, url: `${url}&index=${s + 1}`, durationSecs: 340 },
+    { index: s + 2, title: `Playlist Video #${s + 2}`, url: `${url}&index=${s + 2}`, durationSecs: 185 },
   ];
+}
+
+export async function downloadSubtitleOnly(req: {
+  url: string;
+  lang: string;
+  format: string;
+  saveDir: string;
+  cookieSource?: string;
+}): Promise<string[]> {
+  if (isTauriRuntime()) {
+    return invoke<string[]>("download_subtitle_only", {
+      url: req.url,
+      lang: req.lang,
+      format: req.format,
+      saveDir: req.saveDir,
+      cookieSource: req.cookieSource?.trim() || null,
+    });
+  }
+  await new Promise((r) => window.setTimeout(r, 500));
+  return [`${req.saveDir}\\subtitle.${req.lang}.${req.format}`];
+}
+
+export async function convertSubtitleFile(
+  inputPath: string,
+  targetFormat: string
+): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>("convert_subtitle_file", { inputPath, targetFormat });
+  }
+  await new Promise((r) => window.setTimeout(r, 250));
+  return inputPath.replace(/\.[^.]+$/, `.${targetFormat}`);
+}
+
+export async function convertLocalMedia(req: {
+  inputPath: string;
+  outputFormat: string;
+  audioBitrate?: string;
+  trimStart?: string;
+  trimEnd?: string;
+}): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>("convert_local_media", {
+      inputPath: req.inputPath,
+      outputFormat: req.outputFormat,
+      audioBitrate: req.audioBitrate?.trim() || null,
+      trimStart: req.trimStart?.trim() || null,
+      trimEnd: req.trimEnd?.trim() || null,
+    });
+  }
+  await new Promise((r) => window.setTimeout(r, 700));
+  return req.inputPath.replace(/\.[^.]+$/, `_converted.${req.outputFormat}`);
 }
 
 export async function checkMediaTools(): Promise<MediaToolsStatus> {
@@ -754,6 +810,20 @@ export async function pickDirectory(defaultPath?: string): Promise<string | null
     directory: true,
     multiple: false,
     defaultPath: defaultPath || undefined,
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+export async function pickFile(
+  filters?: { name: string; extensions: string[] }[]
+): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    return "C:\\Users\\Downloads\\sample.mp4";
+  }
+  const selected = await openDialog({
+    directory: false,
+    multiple: false,
+    filters,
   });
   return typeof selected === "string" ? selected : null;
 }

@@ -1,8 +1,10 @@
 pub mod clipboard;
 pub mod engine;
+pub mod gdrive;
 pub mod grabber;
 pub mod hasher;
 pub mod media_parser;
+pub mod media_tools;
 pub mod models;
 pub mod native_host;
 pub mod prompts;
@@ -185,6 +187,8 @@ async fn probe_playlist(
     state: State<'_, AppState>,
     url: String,
     cookie_source: Option<String>,
+    start: Option<u32>,
+    end: Option<u32>,
 ) -> Result<Vec<PlaylistEntry>, String> {
     let settings = state.engine.get_settings().await;
     let effective_cookie = cookie_source
@@ -196,7 +200,66 @@ async fn probe_playlist(
             let s = settings.cookie_source.trim();
             if s.is_empty() { None } else { Some(s.to_string()) }
         });
-    ytdlp::probe_playlist(&url, effective_cookie.as_deref()).await
+    ytdlp::probe_playlist(&url, effective_cookie.as_deref(), start, end).await
+}
+
+#[tauri::command]
+async fn download_subtitle_only(
+    state: State<'_, AppState>,
+    url: String,
+    lang: String,
+    format: String,
+    save_dir: String,
+    cookie_source: Option<String>,
+) -> Result<Vec<String>, String> {
+    let settings = state.engine.get_settings().await;
+    let effective_cookie = cookie_source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            let s = settings.cookie_source.trim();
+            if s.is_empty() { None } else { Some(s.to_string()) }
+        });
+    media_tools::download_subtitle_only(
+        url,
+        lang,
+        format,
+        save_dir,
+        effective_cookie,
+        &settings.ffmpeg_path,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn convert_subtitle_file(
+    input_path: String,
+    target_format: String,
+) -> Result<String, String> {
+    media_tools::convert_subtitle_file(input_path, target_format).await
+}
+
+#[tauri::command]
+async fn convert_local_media(
+    state: State<'_, AppState>,
+    input_path: String,
+    output_format: String,
+    audio_bitrate: Option<String>,
+    trim_start: Option<String>,
+    trim_end: Option<String>,
+) -> Result<String, String> {
+    let ffmpeg_path = state.engine.get_settings().await.ffmpeg_path;
+    media_tools::convert_local_media(
+        input_path,
+        output_format,
+        audio_bitrate,
+        trim_start,
+        trim_end,
+        &ffmpeg_path,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -654,7 +717,10 @@ pub fn run() {
             probe_media_info,
             probe_playlist,
             check_media_tools,
-            install_ffmpeg_local
+            install_ffmpeg_local,
+            download_subtitle_only,
+            convert_subtitle_file,
+            convert_local_media
         ])
         .run(tauri::generate_context!())
         .expect("error while running HDM application");

@@ -609,7 +609,7 @@ pub fn parse_dump_single_json(raw: &str) -> Result<Option<ResolvedStream>, Strin
     }))
 }
 
-fn apply_cookie_arg(cmd: &mut Command, cookie_source: Option<&str>) {
+pub fn apply_cookie_arg(cmd: &mut Command, cookie_source: Option<&str>) {
     if let Some(raw) = cookie_source {
         if let Ok(Some(cookie)) = validate_cookie_source(raw) {
             match cookie {
@@ -622,6 +622,47 @@ fn apply_cookie_arg(cmd: &mut Command, cookie_source: Option<&str>) {
             }
         }
     }
+}
+
+/// Detects `node` on `PATH` so `yt-dlp` can use `--js-runtimes node` for YouTube EJS 4K/8K & anti-throttle.
+pub fn is_node_available() -> bool {
+    let mut cmd = std::process::Command::new("node");
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.status().map(|s| s.success()).unwrap_or(false)
+}
+
+pub fn build_common_ytdlp_args(node_available: bool) -> Vec<&'static str> {
+    let mut args = vec!["--trim-filenames", "150", "--socket-timeout", "15"];
+    if node_available {
+        args.push("--js-runtimes");
+        args.push("node");
+    }
+    args
+}
+
+pub fn apply_common_ytdlp_flags(cmd: &mut Command) {
+    let has_node = is_node_available();
+    for a in build_common_ytdlp_args(has_node) {
+        cmd.arg(a);
+    }
+}
+
+pub fn build_playlist_range_args(start: Option<u32>, end: Option<u32>) -> (u32, u32) {
+    let s = start.unwrap_or(1).max(1);
+    let default_e = s.saturating_add(49);
+    let e = end
+        .unwrap_or(default_e)
+        .max(s)
+        .min(s.saturating_add(MAX_PLAYLIST_ENTRIES as u32 - 1));
+    (s, e)
 }
 
 /// Resolves a video site URL (e.g., YouTube) to a direct HTTP(S) media stream via `yt-dlp --dump-single-json`.
@@ -639,6 +680,7 @@ pub async fn resolve_direct_stream(
         .arg("--no-playlist")
         .arg("-f")
         .arg("b[ext=mp4]/b");
+    apply_common_ytdlp_flags(&mut cmd);
 
     apply_cookie_arg(&mut cmd, cookie_source);
 
@@ -903,6 +945,7 @@ pub async fn probe_media_info(
     cmd.arg("--dump-single-json")
         .arg("--no-warnings")
         .arg("--no-playlist");
+    apply_common_ytdlp_flags(&mut cmd);
     apply_cookie_arg(&mut cmd, cookie_source);
     cmd.arg("--").arg(validated_url.as_str());
     cmd.stdout(Stdio::piped())
@@ -999,16 +1042,22 @@ pub fn parse_playlist_json(raw: &str) -> Result<Vec<PlaylistEntry>, String> {
 pub async fn probe_playlist(
     url: &str,
     cookie_source: Option<&str>,
+    start: Option<u32>,
+    end: Option<u32>,
 ) -> Result<Vec<PlaylistEntry>, String> {
     let validated_url = validate_url(url)?;
     validate_media_target(&validated_url)?;
 
+    let (p_start, p_end) = build_playlist_range_args(start, end);
     let mut cmd = Command::new("yt-dlp");
     cmd.arg("--flat-playlist")
         .arg("--dump-single-json")
         .arg("--no-warnings")
+        .arg("--playlist-start")
+        .arg(p_start.to_string())
         .arg("--playlist-end")
-        .arg(MAX_PLAYLIST_ENTRIES.to_string());
+        .arg(p_end.to_string());
+    apply_common_ytdlp_flags(&mut cmd);
     apply_cookie_arg(&mut cmd, cookie_source);
     cmd.arg("--").arg(validated_url.as_str());
     cmd.stdout(Stdio::piped())
@@ -1091,6 +1140,7 @@ where
         .arg("after_move:HDM_FILE|%(filepath)s")
         .arg("-o")
         .arg(&output_template);
+    apply_common_ytdlp_flags(&mut cmd);
 
     if let Some(ref ff) = options.ffmpeg_location {
         let loc = ff.parent().unwrap_or(ff);
@@ -1282,6 +1332,24 @@ mod tests {
 
     fn u(s: &str) -> url::Url {
         url::Url::parse(s).unwrap()
+    }
+
+    #[test]
+    fn test_common_ytdlp_args_and_playlist_range() {
+        let with_node = build_common_ytdlp_args(true);
+        assert!(with_node.windows(2).any(|w| w == ["--js-runtimes", "node"]));
+        assert!(with_node.windows(2).any(|w| w == ["--trim-filenames", "150"]));
+        assert!(with_node.windows(2).any(|w| w == ["--socket-timeout", "15"]));
+
+        let without_node = build_common_ytdlp_args(false);
+        assert!(!without_node.contains(&"--js-runtimes"));
+        assert!(without_node.windows(2).any(|w| w == ["--trim-filenames", "150"]));
+
+        assert_eq!(build_playlist_range_args(None, None), (1, 50));
+        assert_eq!(build_playlist_range_args(Some(51), Some(100)), (51, 100));
+        assert_eq!(build_playlist_range_args(Some(0), Some(10)), (1, 10));
+        // Capped at 200 items per page
+        assert_eq!(build_playlist_range_args(Some(10), Some(999)), (10, 209));
     }
 
     #[test]

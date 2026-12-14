@@ -89,6 +89,26 @@ function parseExtensionList(extStr) {
     .map((s) => (s.startsWith(".") ? s : `.${s}`));
 }
 
+function isGoogleDriveUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== "string") return false;
+  try {
+    const u = new URL(rawUrl);
+    const h = u.hostname.toLowerCase();
+    if (h === "drive.google.com") {
+      return (
+        /^\/file\/d\/[A-Za-z0-9_-]+/i.test(u.pathname) ||
+        ((u.pathname === "/open" || u.pathname === "/uc") && Boolean(u.searchParams.get("id")))
+      );
+    }
+    if (h === "drive.usercontent.google.com") {
+      return u.pathname.startsWith("/download") && Boolean(u.searchParams.get("id"));
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 function matchesInterceptExtension(url, filename) {
   const exts = parseExtensionList(config.interceptExtensions);
   if (exts.length === 0) return false;
@@ -774,8 +794,15 @@ function tryInterceptBrowserDownload(downloadItem, resolvedFilename) {
     mime.startsWith("audio/");
   const isLargeFile =
     typeof downloadItem.fileSize === "number" && downloadItem.fileSize >= 1024 * 1024;
+  const isGDrive =
+    isGoogleDriveUrl(targetUrl) || isGoogleDriveUrl(downloadItem.url);
 
-  if (!matchesInterceptExtension(targetUrl, filename) && !isBinaryMime && !isLargeFile) {
+  if (
+    !matchesInterceptExtension(targetUrl, filename) &&
+    !isBinaryMime &&
+    !isLargeFile &&
+    !isGDrive
+  ) {
     return false;
   }
 
@@ -837,13 +864,17 @@ if (chrome.downloads && chrome.downloads.onDeterminingFilename) {
 chrome.contextMenus.onClicked.addListener((info, tab) => {
   const referrer = info.pageUrl || tab?.url || "";
   if (info.menuItemId === "hdm-download") {
-    const targetUrl = info.linkUrl || info.srcUrl;
+    const targetUrl =
+      info.linkUrl ||
+      info.srcUrl ||
+      (isGoogleDriveUrl(info.pageUrl) ? info.pageUrl : "");
     if (!targetUrl || !isValidHttpUrl(targetUrl)) return;
     const isMedia = info.mediaType === "video" || info.mediaType === "audio";
     const headers = getCachedHeadersForUrl(targetUrl, referrer);
+    const filename = isGoogleDriveUrl(targetUrl) ? "" : extractFilenameFromUrl(targetUrl);
     sendDownloadToHdm({
       url: targetUrl,
-      filename: extractFilenameFromUrl(targetUrl),
+      filename,
       headers,
       isMedia,
     });

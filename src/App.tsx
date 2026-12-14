@@ -53,6 +53,7 @@ import { BatchImportModal } from "./components/BatchImportModal";
 import { SettingsModal } from "./components/SettingsModal";
 import { DeleteConfirmModal } from "./components/DeleteConfirmModal";
 import { TurboCopyPanel } from "./components/TurboCopyPanel";
+import { MediaToolsPanel } from "./components/MediaToolsPanel";
 import { SiteGrabberModal } from "./components/SiteGrabberModal";
 import { RefreshLinkModal } from "./components/RefreshLinkModal";
 
@@ -529,6 +530,14 @@ export const App: React.FC = () => {
             onCancelJob={handleCancelTurboCopy}
             onRunBenchmark={runTurboBenchmark}
             t={t}
+          />
+        ) : activeView === "mediatools" ? (
+          <MediaToolsPanel
+            defaultSaveDir={settings.defaultSaveDir}
+            defaultConnections={settings.defaultConnections}
+            cookieSource={settings.cookieSource}
+            onQueueRequests={handleBatchImport}
+            onNotify={pushToast}
           />
         ) : (
           <DownloadTable

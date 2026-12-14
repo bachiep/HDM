@@ -11,6 +11,7 @@ import {
   Music,
   Package,
   PauseCircle,
+  Sliders,
   Zap,
 } from "lucide-react";
 import type { ActiveView, DownloadCategory, DownloadItem, StatusFilter } from "../types";
@@ -215,6 +216,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
         {turboActiveCount > 0 && (
           <span className="idm-tree-count tnum">{turboActiveCount}</span>
         )}
+      </button>
+
+      <button
+        type="button"
+        className={`idm-tree-item ${activeView === "mediatools" ? "active" : ""}`}
+        onClick={() => onSelectView("mediatools")}
+      >
+        <span className="idm-tree-left">
+          <Sliders size={14} />
+          <span>Media Tools</span>
+        </span>
       </button>
     </aside>
   );
