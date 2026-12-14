@@ -593,6 +593,233 @@ fn parse_total_from_content_range(val: &str) -> Option<u64> {
     total_str.parse::<u64>().ok()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DestinationResolution {
+    Write {
+        filename: String,
+        path: PathBuf,
+        overwrite: bool,
+    },
+    Skip {
+        filename: String,
+        path: PathBuf,
+    },
+}
+
+pub fn resolve_destination_path(
+    dir: &Path,
+    filename: &str,
+    policy: &str,
+    existing_paths: &[String],
+) -> DestinationResolution {
+    let safe_name = sanitize_filename(filename);
+    let candidate = dir.join(&safe_name);
+    let candidate_str = candidate.to_string_lossy().to_string();
+    let already_exists =
+        candidate.exists() || existing_paths.iter().any(|p| p.eq_ignore_ascii_case(&candidate_str));
+
+    if !already_exists {
+        return DestinationResolution::Write {
+            filename: safe_name,
+            path: candidate,
+            overwrite: false,
+        };
+    }
+
+    match policy.trim().to_ascii_lowercase().as_str() {
+        "overwrite" => DestinationResolution::Write {
+            filename: safe_name,
+            path: candidate,
+            overwrite: true,
+        },
+        "skip" => DestinationResolution::Skip {
+            filename: safe_name,
+            path: candidate,
+        },
+        _ => {
+            let (unique_name, unique_path) = resolve_unique_save_path(dir, filename, existing_paths);
+            DestinationResolution::Write {
+                filename: unique_name,
+                path: unique_path,
+                overwrite: false,
+            }
+        }
+    }
+}
+
+pub fn validate_proxy_url(raw: &str) -> Result<Option<String>, String> {
+    if raw.chars().any(|c| c.is_control() && c != ' ' && c != '\t') {
+        return Err("Invalid proxy URL".to_string());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.starts_with('-') {
+        return Err("Invalid proxy URL".to_string());
+    }
+    let parsed = Url::parse(trimmed).map_err(|e| format!("Invalid proxy URL: {}", e))?;
+    match parsed.scheme() {
+        "http" | "https" | "socks5" | "socks5h" => {}
+        other => {
+            return Err(format!(
+                "Unsupported proxy scheme '{}': expected http, https, socks5, or socks5h",
+                other
+            ));
+        }
+    }
+    if parsed.host_str().is_none_or(|h| h.is_empty()) {
+        return Err("Proxy URL must include a host".to_string());
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = *chunk.get(1).unwrap_or(&0) as usize;
+        let b2 = *chunk.get(2).unwrap_or(&0) as usize;
+        out.push(TABLE[(b0 >> 2) & 0x3f] as char);
+        out.push(TABLE[((b0 & 0x03) << 4) | ((b1 >> 4) & 0x0f)] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((b1 & 0x0f) << 2) | ((b2 >> 6) & 0x03)] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[b2 & 0x3f] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+pub fn encode_basic_auth(username: &str, password: &str) -> String {
+    let creds = format!("{}:{}", username, password);
+    format!("Basic {}", base64_encode(creds.as_bytes()))
+}
+
+pub fn parse_ef2_and_txt_urls(content: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut urls = Vec::new();
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty()
+            || line == "<"
+            || line == ">"
+            || line.starts_with('#')
+            || line.starts_with("cookie:")
+            || line.starts_with("referer:")
+        {
+            continue;
+        }
+        if let Ok(parsed) = validate_url(line) {
+            let s = parsed.to_string();
+            if seen.insert(s.clone()) {
+                urls.push(s);
+                if urls.len() >= 500 {
+                    break;
+                }
+            }
+        }
+    }
+    urls
+}
+
+fn build_http_client(proxy_url: &str, custom_user_agent: &str) -> Result<Client, String> {
+    let ua = {
+        let trimmed = custom_user_agent.trim();
+        if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+            "HDM/2.4 (Hyper Download Manager)".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    let mut builder = Client::builder()
+        .user_agent(ua)
+        .connect_timeout(Duration::from_secs(20))
+        .pool_max_idle_per_host(32)
+        .redirect(safe_redirect_policy());
+
+    if let Some(proxy) = validate_proxy_url(proxy_url)? {
+        let p = reqwest::Proxy::all(&proxy)
+            .map_err(|e| format!("Failed configuring proxy '{}': {}", proxy, e))?;
+        builder = builder.proxy(p);
+    }
+
+    builder
+        .build()
+        .map_err(|e| format!("Failed building HTTP client: {}", e))
+}
+
+pub fn is_retryable_http_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504)
+}
+
+pub fn compute_retry_backoff_ms(base_delay_secs: u64, attempt: u32) -> u64 {
+    let base_ms = base_delay_secs.max(1).saturating_mul(1000);
+    base_ms.saturating_mul(1u64 << attempt.min(5))
+}
+
+/// Checks whether the target volume has at least `required_bytes` of free space.
+pub fn check_free_disk_space(dir: &Path, required_bytes: u64) -> Result<(), String> {
+    if required_bytes == 0 {
+        return Ok(());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetDiskFreeSpaceExW(
+                lpDirectoryName: *const u16,
+                lpFreeBytesAvailableToCaller: *mut u64,
+                lpTotalNumberOfBytes: *mut u64,
+                lpTotalNumberOfFreeBytes: *mut u64,
+            ) -> i32;
+        }
+
+        let mut probe_dir = dir.to_path_buf();
+        while !probe_dir.exists() {
+            let Some(parent) = probe_dir.parent() else {
+                break;
+            };
+            probe_dir = parent.to_path_buf();
+        }
+        let wide: Vec<u16> = probe_dir
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut free_avail: u64 = 0;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free_avail,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 && free_avail < required_bytes {
+            let need_mb = required_bytes as f64 / (1024.0 * 1024.0);
+            let avail_mb = free_avail as f64 / (1024.0 * 1024.0);
+            return Err(format!(
+                "Insufficient disk space on {:?}: need {:.1} MiB, only {:.1} MiB free",
+                probe_dir, need_mb, avail_mb
+            ));
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = dir;
+    }
+    Ok(())
+}
+
 fn resolve_unique_save_path(dir: &Path, filename: &str, existing_paths: &[String]) -> (String, PathBuf) {
     let safe_name = sanitize_filename(filename);
     let candidate = dir.join(&safe_name);
@@ -649,7 +876,8 @@ pub struct DownloadEngine {
     pub downloads: Arc<RwLock<Vec<DownloadItem>>>,
     pub settings: Arc<RwLock<AppSettings>>,
     controls: Arc<Mutex<HashMap<String, watch::Sender<ControlSignal>>>>,
-    client: Client,
+    client: std::sync::RwLock<Client>,
+    ephemeral_auth: Arc<RwLock<HashMap<String, String>>>,
     rate_limiter: Arc<RateLimiter>,
     app_handle: Arc<RwLock<Option<AppHandle>>>,
     speed_tracker: Arc<Mutex<HashMap<String, VecDeque<(Instant, u64)>>>>,
@@ -661,17 +889,14 @@ pub struct DownloadEngine {
 
 impl DownloadEngine {
     pub fn new() -> Arc<Self> {
-        let settings = Arc::new(RwLock::new(storage::load_settings()));
+        let loaded_settings = storage::load_settings();
+        let client = build_http_client(&loaded_settings.proxy_url, &loaded_settings.custom_user_agent)
+            .unwrap_or_else(|_| {
+                build_http_client("", "").expect("Failed to initialize default reqwest HTTP client")
+            });
+        let settings = Arc::new(RwLock::new(loaded_settings));
         let downloads = Arc::new(RwLock::new(storage::load_downloads()));
         let rate_limiter = Arc::new(RateLimiter::new(Arc::clone(&settings)));
-
-        let client = Client::builder()
-            .user_agent("HDM/1.1 (Hyper Download Manager)")
-            .connect_timeout(Duration::from_secs(20))
-            .pool_max_idle_per_host(32)
-            .redirect(safe_redirect_policy())
-            .build()
-            .expect("Failed to initialize reqwest HTTP client");
 
         let item_limits: HashMap<String, u64> = downloads
             .try_read()
@@ -686,7 +911,8 @@ impl DownloadEngine {
             downloads,
             settings,
             controls: Arc::new(Mutex::new(HashMap::new())),
-            client,
+            client: std::sync::RwLock::new(client),
+            ephemeral_auth: Arc::new(RwLock::new(HashMap::new())),
             rate_limiter,
             app_handle: Arc::new(RwLock::new(None)),
             speed_tracker: Arc::new(Mutex::new(HashMap::new())),
@@ -694,6 +920,30 @@ impl DownloadEngine {
             item_limits: Arc::new(std::sync::RwLock::new(item_limits)),
             item_buckets: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    fn http_client(&self) -> Client {
+        self.client
+            .read()
+            .expect("HTTP client lock poisoned")
+            .clone()
+    }
+
+    async fn headers_with_auth(
+        &self,
+        id: &str,
+        base: Option<&HashMap<String, String>>,
+    ) -> Option<HashMap<String, String>> {
+        let auth = self.ephemeral_auth.read().await.get(id).cloned();
+        match (base, auth) {
+            (Some(b), None) => Some(b.clone()),
+            (None, None) => None,
+            (maybe_b, Some(auth_val)) => {
+                let mut merged = maybe_b.cloned().unwrap_or_default();
+                merged.insert("Authorization".to_string(), auth_val);
+                Some(merged)
+            }
+        }
     }
 
     /// Global limit first, then the per-download override (both are enforced).
@@ -824,7 +1074,13 @@ impl DownloadEngine {
     }
 
     pub async fn persist_downloads(&self) {
-        let snapshot = self.downloads.read().await.clone();
+        let mut snapshot = self.downloads.read().await.clone();
+        // Security invariant: never persist Authorization credentials to state.json
+        for item in &mut snapshot {
+            if let Some(ref mut hdrs) = item.headers {
+                hdrs.retain(|k, _| !k.eq_ignore_ascii_case("authorization"));
+            }
+        }
         let _ = tokio::task::spawn_blocking(move || storage::save_downloads(&snapshot)).await;
     }
 
@@ -863,8 +1119,18 @@ impl DownloadEngine {
         ) {
             new_settings.scheduler.on_complete = "notify".to_string();
         }
+        new_settings.proxy_url = validate_proxy_url(&new_settings.proxy_url)?.unwrap_or_default();
+        if new_settings.custom_user_agent.chars().any(|c| c.is_control()) {
+            return Err("Invalid Custom User-Agent".to_string());
+        }
+        new_settings.custom_user_agent = new_settings.custom_user_agent.trim().to_string();
+        let rebuilt_client = build_http_client(&new_settings.proxy_url, &new_settings.custom_user_agent)?;
 
         storage::save_settings(&new_settings)?;
+        {
+            let mut c = self.client.write().expect("HTTP client lock poisoned");
+            *c = rebuilt_client;
+        }
         {
             let mut slot = self.settings.write().await;
             *slot = new_settings.clone();
@@ -879,9 +1145,10 @@ impl DownloadEngine {
         let parsed_url = validate_url(&req.url)?;
         let settings = self.settings.read().await.clone();
 
+        let client = self.http_client();
         // Resolve Google Drive share links to direct `drive.usercontent.google.com` URLs
         let (gdrive_direct, gdrive_name) =
-            match gdrive::resolve_gdrive_download(&self.client, parsed_url.as_str()).await {
+            match gdrive::resolve_gdrive_download(&client, parsed_url.as_str()).await {
                 Ok(Some((direct, name))) => (Some(direct), name),
                 _ => (None, None),
             };
@@ -976,8 +1243,29 @@ impl DownloadEngine {
             .map(|d| d.save_path.clone())
             .collect();
 
-        let (final_filename, save_path_buf) =
-            resolve_unique_save_path(&target_dir, &initial_filename, &existing_paths);
+        let (final_filename, save_path_buf) = match resolve_destination_path(
+            &target_dir,
+            &initial_filename,
+            &settings.duplicate_policy,
+            &existing_paths,
+        ) {
+            DestinationResolution::Write { filename, path, .. } => (filename, path),
+            DestinationResolution::Skip { filename, path } => {
+                return Err(format!(
+                    "Skipped duplicate file '{}' (already exists at {})",
+                    filename,
+                    path.display()
+                ));
+            }
+        };
+
+        let queue_name = req
+            .queue_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("main")
+            .to_string();
 
         let initial_status = if req.start_paused.unwrap_or(false) {
             "paused".to_string()
@@ -1020,7 +1308,20 @@ impl DownloadEngine {
             trim_start: req.trim_start,
             trim_end: req.trim_end,
             cookie_source: req.cookie_source,
+            embed_metadata: req.embed_metadata,
+            embed_thumbnail: req.embed_thumbnail,
+            sponsorblock: req.sponsorblock,
+            queue_name,
+            priority: 0,
+            retry_count: 0,
         };
+
+        let id = item.id.clone();
+        if let Some(user) = req.auth_username.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+            let pass = req.auth_password.as_deref().unwrap_or("");
+            let auth_val = encode_basic_auth(user, pass);
+            self.ephemeral_auth.write().await.insert(id.clone(), auth_val);
+        }
 
         {
             let mut list = self.downloads.write().await;
@@ -1206,17 +1507,24 @@ impl DownloadEngine {
 
             let mut slots = max_concurrent - active_count;
             let mut ids = Vec::new();
-            // Start oldest queued items first (iterating from back since newest is at index 0)
-            for item in list.iter_mut().rev() {
+            // Pick highest priority first; for equal priority, start oldest queued item (highest index).
+            let mut queued_candidates: Vec<(usize, i32)> = list
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| item.status == "queued")
+                .map(|(idx, item)| (idx, item.priority))
+                .collect();
+            queued_candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+
+            for (idx, _) in queued_candidates {
                 if slots == 0 {
                     break;
                 }
-                if item.status == "queued" {
-                    item.status = "downloading".to_string();
-                    item.error = None;
-                    ids.push(item.id.clone());
-                    slots -= 1;
-                }
+                let item = &mut list[idx];
+                item.status = "downloading".to_string();
+                item.error = None;
+                ids.push(item.id.clone());
+                slots -= 1;
             }
             ids
         };
@@ -1245,6 +1553,204 @@ impl DownloadEngine {
                 }
             }
         }
+    }
+
+    pub async fn find_duplicate_download(&self, url: &str) -> Option<DownloadItem> {
+        let target = url.trim();
+        if target.is_empty() {
+            return None;
+        }
+        let list = self.downloads.read().await;
+        list.iter().find(|d| d.url.trim() == target).cloned()
+    }
+
+    pub async fn start_queue(self: &Arc<Self>, queue_name: &str) -> Result<usize, String> {
+        let target_q = {
+            let trimmed = queue_name.trim();
+            if trimmed.is_empty() { "main" } else { trimmed }
+        };
+        let mut resumed_count = 0usize;
+        {
+            let mut list = self.downloads.write().await;
+            for item in list.iter_mut() {
+                let item_q = if item.queue_name.trim().is_empty() {
+                    "main"
+                } else {
+                    item.queue_name.trim()
+                };
+                if item_q.eq_ignore_ascii_case(target_q)
+                    && matches!(item.status.as_str(), "paused" | "error")
+                {
+                    item.status = "queued".to_string();
+                    item.error = None;
+                    resumed_count += 1;
+                }
+            }
+        }
+        if resumed_count > 0 {
+            self.persist_downloads().await;
+            self.emit_downloads().await;
+        }
+        self.schedule_queue().await;
+        Ok(resumed_count)
+    }
+
+    pub async fn stop_queue(self: &Arc<Self>, queue_name: &str) -> Result<usize, String> {
+        let target_q = {
+            let trimmed = queue_name.trim();
+            if trimmed.is_empty() { "main" } else { trimmed }
+        };
+        let mut active_ids = Vec::new();
+        let mut stopped_count = 0usize;
+        {
+            let mut list = self.downloads.write().await;
+            for item in list.iter_mut() {
+                let item_q = if item.queue_name.trim().is_empty() {
+                    "main"
+                } else {
+                    item.queue_name.trim()
+                };
+                if item_q.eq_ignore_ascii_case(target_q)
+                    && matches!(item.status.as_str(), "downloading" | "queued")
+                {
+                    if item.status == "downloading" {
+                        active_ids.push(item.id.clone());
+                    }
+                    item.status = "paused".to_string();
+                    item.speed_bytes_per_sec = 0;
+                    item.eta_seconds = None;
+                    stopped_count += 1;
+                }
+            }
+        }
+        if !active_ids.is_empty() {
+            let controls = self.controls.lock().await;
+            for id in &active_ids {
+                if let Some(tx) = controls.get(id) {
+                    let _ = tx.send(ControlSignal::Pause);
+                }
+            }
+        }
+        if stopped_count > 0 {
+            self.persist_downloads().await;
+            self.emit_downloads().await;
+        }
+        Ok(stopped_count)
+    }
+
+    pub async fn move_download_priority(
+        self: &Arc<Self>,
+        id: &str,
+        direction: &str,
+    ) -> Result<(), String> {
+        let dir = direction.trim().to_ascii_lowercase();
+        if dir != "up" && dir != "down" {
+            return Err(format!("Invalid priority direction '{}'", direction));
+        }
+        {
+            let mut list = self.downloads.write().await;
+            let idx = list
+                .iter()
+                .position(|d| d.id == id)
+                .ok_or_else(|| "Download not found".to_string())?;
+            if dir == "up" {
+                list[idx].priority = list[idx].priority.saturating_add(1);
+                if idx > 0 && list[idx - 1].status == "queued" {
+                    list.swap(idx, idx - 1);
+                }
+            } else {
+                list[idx].priority = list[idx].priority.saturating_sub(1);
+                if idx + 1 < list.len() && list[idx + 1].status == "queued" {
+                    list.swap(idx, idx + 1);
+                }
+            }
+        }
+        self.persist_downloads().await;
+        self.emit_downloads().await;
+        Ok(())
+    }
+
+    async fn increment_retry_count(&self, id: &str) {
+        let mut list = self.downloads.write().await;
+        if let Some(item) = list.iter_mut().find(|d| d.id == id) {
+            item.retry_count = item.retry_count.saturating_add(1);
+        }
+    }
+
+    pub async fn export_downloads_list(&self, path: String, format: String) -> Result<usize, String> {
+        let fmt = format.trim().to_ascii_lowercase();
+        if fmt != "txt" && fmt != "ef2" {
+            return Err(format!("Unsupported export format '{}': expected 'txt' or 'ef2'", format));
+        }
+        let trimmed_path = path.trim();
+        if trimmed_path.is_empty() {
+            return Err("Export path cannot be empty".to_string());
+        }
+        let out_path = PathBuf::from(trimmed_path);
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                tokio::fs::create_dir_all(parent)
+                    .await
+                    .map_err(|e| format!("Failed creating export directory: {}", e))?;
+            }
+        }
+
+        let urls: Vec<String> = {
+            let list = self.downloads.read().await;
+            list.iter().map(|d| d.url.clone()).collect()
+        };
+        let count = urls.len();
+        let content = if fmt == "ef2" {
+            let mut buf = String::new();
+            for u in &urls {
+                buf.push_str("<\n");
+                buf.push_str(u);
+                buf.push_str("\n>\n");
+            }
+            buf
+        } else {
+            let mut buf = urls.join("\n");
+            if !buf.is_empty() {
+                buf.push('\n');
+            }
+            buf
+        };
+
+        tokio::fs::write(&out_path, content.as_bytes())
+            .await
+            .map_err(|e| format!("Failed writing export file: {}", e))?;
+        Ok(count)
+    }
+
+    pub async fn parse_import_file(path: String) -> Result<Vec<String>, String> {
+        let canon = tokio::fs::canonicalize(path.trim())
+            .await
+            .map_err(|_| format!("Import file not found: {}", path))?;
+        let meta = tokio::fs::metadata(&canon)
+            .await
+            .map_err(|_| format!("Import file not found: {}", path))?;
+        if !meta.is_file() || meta.len() > 5 * 1024 * 1024 {
+            return Err("Invalid or oversized import file (max 5 MiB)".to_string());
+        }
+        let raw = tokio::fs::read_to_string(&canon)
+            .await
+            .map_err(|e| format!("Failed reading import file: {}", e))?;
+        Ok(parse_ef2_and_txt_urls(&raw))
+    }
+
+    /// Removes all `"completed"` items from memory and `state.json` without deleting files on disk.
+    pub async fn clear_completed_downloads(&self) -> Result<usize, String> {
+        let removed = {
+            let mut list = self.downloads.write().await;
+            let before = list.len();
+            list.retain(|d| d.status != "completed");
+            before - list.len()
+        };
+        if removed > 0 {
+            self.persist_downloads().await;
+            self.emit_downloads().await;
+        }
+        Ok(removed)
     }
 
     fn spawn_download_worker(
@@ -1403,6 +1909,13 @@ impl DownloadEngine {
                 trim_end: item.trim_end.clone(),
                 cookie_source: cookie,
                 ffmpeg_location: ytdlp::resolve_ffmpeg_path(&cfg.ffmpeg_path),
+                proxy_url: {
+                    let p = cfg.proxy_url.trim();
+                    if p.is_empty() { None } else { Some(p.to_string()) }
+                },
+                embed_metadata: item.embed_metadata.unwrap_or(cfg.embed_metadata),
+                embed_thumbnail: item.embed_thumbnail.unwrap_or(cfg.embed_thumbnail),
+                sponsorblock: item.sponsorblock.unwrap_or(cfg.sponsorblock),
             };
             (
                 item.url.clone(),
@@ -1785,8 +2298,9 @@ impl DownloadEngine {
 
         let header_map = build_header_map(snap.headers.as_ref());
         let hint = media_parser::manifest_kind_from_url(&snap.url);
+        let client = self.http_client();
         let plan =
-            media_parser::resolve_segment_plan(&self.client, &snap.url, &header_map, hint).await?;
+            media_parser::resolve_segment_plan(&client, &snap.url, &header_map, hint).await?;
         let urls = plan.all_urls();
         let total = urls.len();
         if urls.iter().any(|u| u.scheme() != "http" && u.scheme() != "https") {
@@ -1900,7 +2414,7 @@ impl DownloadEngine {
 
         let urls = Arc::new(urls);
         let hdrs = Arc::new(header_map);
-        let client = self.client.clone();
+        let client = self.http_client();
         let workers = 6usize;
 
         let mut stream = Box::pin(
@@ -1986,9 +2500,9 @@ impl DownloadEngine {
     ) -> Result<ProbeInfo, String> {
         let header_map = build_header_map(headers);
 
+        let client = self.http_client();
         // Step 1: Try HEAD request
-        let head_res = self
-            .client
+        let head_res = client
             .head(url)
             .headers(header_map.clone())
             .send()
@@ -2038,7 +2552,7 @@ impl DownloadEngine {
             let mut range_headers = header_map;
             range_headers.insert(RANGE, HeaderValue::from_static("bytes=0-0"));
 
-            if let Ok(resp) = self.client.get(url).headers(range_headers).send().await {
+            if let Ok(resp) = client.get(url).headers(range_headers).send().await {
                 let status = resp.status();
                 if status == reqwest::StatusCode::PARTIAL_CONTENT {
                     resumable = true;
@@ -2119,6 +2633,10 @@ impl DownloadEngine {
             return self.run_segmented_download(id, control_rx).await;
         }
 
+        let effective_headers = self
+            .headers_with_auth(id, item_snapshot.headers.as_ref())
+            .await;
+
         let (save_path, total_size, resumable, chunks) = if is_resuming {
             (
                 PathBuf::from(&item_snapshot.save_path),
@@ -2129,7 +2647,7 @@ impl DownloadEngine {
         } else {
             // Fresh probe
             let probe = self
-                .probe_url(&effective_url, item_snapshot.headers.as_ref())
+                .probe_url(&effective_url, effective_headers.as_ref())
                 .await?;
 
             if probe.manifest.is_some() {
@@ -2165,6 +2683,11 @@ impl DownloadEngine {
                 tokio::fs::create_dir_all(parent)
                     .await
                     .map_err(|e| format!("Failed to create directory {:?}: {}", parent, e))?;
+                if let Some(sz) = probe.total_size {
+                    if sz > 0 {
+                        check_free_disk_space(parent, sz)?;
+                    }
+                }
             }
 
             let new_chunks = match (probe.resumable, probe.total_size) {
@@ -2233,7 +2756,7 @@ impl DownloadEngine {
             self.run_multi_chunk_download(
                 id,
                 &effective_url,
-                item_snapshot.headers.as_ref(),
+                effective_headers.as_ref(),
                 &save_path,
                 chunks,
                 control_rx,
@@ -2243,7 +2766,7 @@ impl DownloadEngine {
             self.run_single_stream_download(
                 id,
                 &effective_url,
-                item_snapshot.headers.as_ref(),
+                effective_headers.as_ref(),
                 &save_path,
                 control_rx,
             )
@@ -2259,8 +2782,9 @@ impl DownloadEngine {
         headers: Option<&HashMap<String, String>>,
     ) -> Result<ProbeUrlResult, String> {
         let parsed = validate_url(url)?;
+        let client = self.http_client();
         let (target_url, gdrive_name) =
-            match gdrive::resolve_gdrive_download(&self.client, parsed.as_str()).await {
+            match gdrive::resolve_gdrive_download(&client, parsed.as_str()).await {
                 Ok(Some((direct, name))) => (direct, name),
                 _ => (parsed.to_string(), None),
             };
@@ -2447,12 +2971,16 @@ impl DownloadEngine {
         board: Arc<StealBoard>,
         mut control_rx: watch::Receiver<ControlSignal>,
     ) -> Result<(), String> {
+        let (max_retries, retry_delay_secs) = {
+            let s = self.settings.read().await;
+            (s.max_retries, s.retry_delay_secs)
+        };
         let chunk_id = chunk.id;
         let end_atom = board
             .end_handle(chunk_id)
             .unwrap_or_else(|| board.register(chunk_id, chunk.end));
 
-        for attempt in 0..=CHUNK_RETRY_LIMIT {
+        for attempt in 0..=max_retries {
             if *control_rx.borrow() != ControlSignal::Run {
                 return Ok(());
             }
@@ -2477,7 +3005,8 @@ impl DownloadEngine {
                     .map_err(|e| format!("Invalid range header: {}", e))?,
             );
 
-            let resp = match self.client.get(url).headers(hdr_map).send().await {
+            let client = self.http_client();
+            let resp = match client.get(url).headers(hdr_map).send().await {
                 Ok(r) if r.status() == reqwest::StatusCode::PARTIAL_CONTENT => r,
                 Ok(r) if current_pos == 0 && r.status().is_success() => r,
                 Ok(r) if current_pos > 0 && r.status().is_success() => {
@@ -2490,9 +3019,22 @@ impl DownloadEngine {
                     return Err(msg);
                 }
                 Ok(r) => {
-                    let msg = format!("Chunk {} HTTP error {}", chunk_id, r.status());
-                    if attempt < CHUNK_RETRY_LIMIT {
-                        tokio::time::sleep(Duration::from_millis(400 * (attempt as u64 + 1))).await;
+                    let status = r.status();
+                    let msg = format!("Chunk {} HTTP error {}", chunk_id, status);
+                    if is_retryable_http_status(status) && attempt < max_retries {
+                        self.increment_retry_count(download_id).await;
+                        let delay = Duration::from_millis(compute_retry_backoff_ms(
+                            retry_delay_secs,
+                            attempt,
+                        ));
+                        tokio::select! {
+                            _ = tokio::time::sleep(delay) => {}
+                            changed = control_rx.changed() => {
+                                if changed.is_ok() && *control_rx.borrow() != ControlSignal::Run {
+                                    return Ok(());
+                                }
+                            }
+                        }
                         continue;
                     }
                     self.update_chunk_state(download_id, chunk_id, chunk.downloaded, "error")
@@ -2500,8 +3042,20 @@ impl DownloadEngine {
                     return Err(msg);
                 }
                 Err(e) => {
-                    if attempt < CHUNK_RETRY_LIMIT {
-                        tokio::time::sleep(Duration::from_millis(400 * (attempt as u64 + 1))).await;
+                    if attempt < max_retries {
+                        self.increment_retry_count(download_id).await;
+                        let delay = Duration::from_millis(compute_retry_backoff_ms(
+                            retry_delay_secs,
+                            attempt,
+                        ));
+                        tokio::select! {
+                            _ = tokio::time::sleep(delay) => {}
+                            changed = control_rx.changed() => {
+                                if changed.is_ok() && *control_rx.borrow() != ControlSignal::Run {
+                                    return Ok(());
+                                }
+                            }
+                        }
                         continue;
                     }
                     self.update_chunk_state(download_id, chunk_id, chunk.downloaded, "error")
@@ -2584,8 +3138,20 @@ impl DownloadEngine {
             }
 
             if let Some(err) = stream_err {
-                if attempt < CHUNK_RETRY_LIMIT {
-                    tokio::time::sleep(Duration::from_millis(500 * (attempt as u64 + 1))).await;
+                if attempt < max_retries {
+                    self.increment_retry_count(download_id).await;
+                    let delay = Duration::from_millis(compute_retry_backoff_ms(
+                        retry_delay_secs,
+                        attempt,
+                    ));
+                    tokio::select! {
+                        _ = tokio::time::sleep(delay) => {}
+                        changed = control_rx.changed() => {
+                            if changed.is_ok() && *control_rx.borrow() != ControlSignal::Run {
+                                return Ok(());
+                            }
+                        }
+                    }
                     continue;
                 }
                 self.update_chunk_state(download_id, chunk_id, chunk.downloaded, "error")
@@ -2594,8 +3160,20 @@ impl DownloadEngine {
             }
 
             // Stream ended early without error: retry remaining range if attempts remain
-            if attempt < CHUNK_RETRY_LIMIT {
-                tokio::time::sleep(Duration::from_millis(300)).await;
+            if attempt < max_retries {
+                self.increment_retry_count(download_id).await;
+                let delay = Duration::from_millis(compute_retry_backoff_ms(
+                    retry_delay_secs,
+                    attempt,
+                ));
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    changed = control_rx.changed() => {
+                        if changed.is_ok() && *control_rx.borrow() != ControlSignal::Run {
+                            return Ok(());
+                        }
+                    }
+                }
                 continue;
             }
             self.update_chunk_state(download_id, chunk_id, chunk.downloaded, "error")
@@ -2621,7 +3199,7 @@ impl DownloadEngine {
 
         let hdr_map = build_header_map(headers);
         let resp = self
-            .client
+            .http_client()
             .get(url)
             .headers(hdr_map)
             .send()
@@ -4066,5 +4644,266 @@ mod tests {
         assert_eq!(effective_limit_kbps(1000, Some(0)), 1000);
         assert_eq!(effective_limit_kbps(1000, Some(250)), 250);
         assert_eq!(effective_limit_kbps(250, Some(1000)), 250);
+    }
+
+    #[test]
+    fn test_retry_classification_and_exponential_backoff() {
+        assert!(is_retryable_http_status(reqwest::StatusCode::TOO_MANY_REQUESTS));
+        assert!(is_retryable_http_status(reqwest::StatusCode::INTERNAL_SERVER_ERROR));
+        assert!(is_retryable_http_status(reqwest::StatusCode::BAD_GATEWAY));
+        assert!(is_retryable_http_status(reqwest::StatusCode::SERVICE_UNAVAILABLE));
+        assert!(is_retryable_http_status(reqwest::StatusCode::GATEWAY_TIMEOUT));
+        assert!(!is_retryable_http_status(reqwest::StatusCode::NOT_FOUND));
+        assert!(!is_retryable_http_status(reqwest::StatusCode::FORBIDDEN));
+        assert!(!is_retryable_http_status(reqwest::StatusCode::UNAUTHORIZED));
+
+        assert_eq!(compute_retry_backoff_ms(3, 0), 3000);
+        assert_eq!(compute_retry_backoff_ms(3, 1), 6000);
+        assert_eq!(compute_retry_backoff_ms(3, 2), 12000);
+        assert_eq!(compute_retry_backoff_ms(3, 5), 96000);
+        // Clamped exponent at 5
+        assert_eq!(compute_retry_backoff_ms(3, 10), 96000);
+    }
+
+    #[test]
+    fn test_check_free_disk_space() {
+        let dir = std::env::temp_dir();
+        assert!(check_free_disk_space(&dir, 1024).is_ok());
+        #[cfg(target_os = "windows")]
+        {
+            let err = check_free_disk_space(&dir, u64::MAX).unwrap_err();
+            assert!(err.contains("Insufficient disk space"));
+        }
+    }
+
+    #[test]
+    fn test_resolve_destination_path_policies() {
+        let dir = std::env::temp_dir().join(format!("hdm_dup_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing = dir.join("report.pdf");
+        std::fs::write(&existing, b"data").unwrap();
+
+        assert_eq!(
+            resolve_destination_path(&dir, "report.pdf", "rename", &[]),
+            DestinationResolution::Write {
+                filename: "report (1).pdf".to_string(),
+                path: dir.join("report (1).pdf"),
+                overwrite: false,
+            }
+        );
+        assert_eq!(
+            resolve_destination_path(&dir, "report.pdf", "overwrite", &[]),
+            DestinationResolution::Write {
+                filename: "report.pdf".to_string(),
+                path: existing.clone(),
+                overwrite: true,
+            }
+        );
+        assert_eq!(
+            resolve_destination_path(&dir, "report.pdf", "skip", &[]),
+            DestinationResolution::Skip {
+                filename: "report.pdf".to_string(),
+                path: existing,
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_queue_start_stop_and_priority_reorder() {
+        let dir = std::env::temp_dir().join(format!("hdm_q_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = DownloadEngine::new();
+
+        let first = engine
+            .add_download(AddDownloadRequest {
+                url: "http://127.0.0.1:9/a.bin".to_string(),
+                filename: Some("a.bin".to_string()),
+                save_dir: Some(dir.to_string_lossy().to_string()),
+                start_paused: Some(true),
+                queue_name: Some("vip".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let second = engine
+            .add_download(AddDownloadRequest {
+                url: "http://127.0.0.1:9/b.bin".to_string(),
+                filename: Some("b.bin".to_string()),
+                save_dir: Some(dir.to_string_lossy().to_string()),
+                start_paused: Some(true),
+                queue_name: Some("vip".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        assert!(engine
+            .find_duplicate_download("http://127.0.0.1:9/a.bin")
+            .await
+            .is_some());
+        assert!(engine
+            .find_duplicate_download("http://127.0.0.1:9/missing.bin")
+            .await
+            .is_none());
+
+        engine
+            .move_download_priority(&first.id, "up")
+            .await
+            .unwrap();
+        let items = engine.get_downloads().await;
+        let bumped = items.iter().find(|d| d.id == first.id).unwrap();
+        assert_eq!(bumped.priority, 1);
+
+        let started = engine.start_queue("vip").await.unwrap();
+        assert_eq!(started, 2);
+
+        let stopped = engine.stop_queue("vip").await.unwrap();
+        assert_eq!(stopped, 2);
+        let after_stop = engine.get_downloads().await;
+        assert!(after_stop
+            .iter()
+            .filter(|d| d.queue_name == "vip")
+            .all(|d| d.status == "paused"));
+
+        let _ = engine.cancel_download(&first.id, true).await;
+        let _ = engine.cancel_download(&second.id, true).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_validate_proxy_url() {
+        assert_eq!(validate_proxy_url("").unwrap(), None);
+        assert_eq!(validate_proxy_url("   ").unwrap(), None);
+        assert_eq!(
+            validate_proxy_url("http://127.0.0.1:7890").unwrap(),
+            Some("http://127.0.0.1:7890".to_string())
+        );
+        assert_eq!(
+            validate_proxy_url("socks5://127.0.0.1:1080").unwrap(),
+            Some("socks5://127.0.0.1:1080".to_string())
+        );
+        assert_eq!(
+            validate_proxy_url("socks5h://user:pass@proxy.local:1080").unwrap(),
+            Some("socks5h://user:pass@proxy.local:1080".to_string())
+        );
+        assert!(validate_proxy_url("--proxy=evil").is_err());
+        assert!(validate_proxy_url("ftp://127.0.0.1:21").is_err());
+        assert!(validate_proxy_url("http://127.0.0.1\n").is_err());
+    }
+
+    #[test]
+    fn test_parse_ef2_and_txt_urls() {
+        let ef2 = r#"# IDM export
+<
+https://example.com/file1.zip
+cookie: secret=1
+>
+<
+http://cdn.example.org/app.exe
+>
+https://example.com/file1.zip
+ftp://ignored.example.com/x
+https://example.com/file2.iso
+"#;
+        let urls = parse_ef2_and_txt_urls(ef2);
+        assert_eq!(
+            urls,
+            vec![
+                "https://example.com/file1.zip",
+                "http://cdn.example.org/app.exe",
+                "https://example.com/file2.iso",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_basic_auth_header_encoding_and_non_persistence() {
+        assert_eq!(encode_basic_auth("Aladdin", "open sesame"), "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==");
+
+        let dir = std::env::temp_dir().join(format!("hdm_auth_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = DownloadEngine::new();
+        let item = engine
+            .add_download(AddDownloadRequest {
+                url: "http://127.0.0.1:9/protected.bin".to_string(),
+                filename: Some("protected.bin".to_string()),
+                save_dir: Some(dir.to_string_lossy().to_string()),
+                start_paused: Some(true),
+                auth_username: Some("alice".to_string()),
+                auth_password: Some("s3cr3t".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Authorization must NEVER be stored on DownloadItem / state.json
+        assert!(item.headers.is_none());
+        let json = serde_json::to_string(&item).unwrap();
+        assert!(!json.contains("s3cr3t"));
+        assert!(!json.contains("YWxpY2U"));
+
+        // Ephemeral auth map holds it in memory for the HTTP worker
+        let hdrs = engine.headers_with_auth(&item.id, item.headers.as_ref()).await.unwrap();
+        assert_eq!(
+            hdrs.get("Authorization").map(String::as_str),
+            Some("Basic YWxpY2U6czNjcjN0")
+        );
+
+        let _ = engine.cancel_download(&item.id, true).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_clear_completed_downloads() {
+        let dir = std::env::temp_dir().join(format!("hdm_clear_done_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let disk_file = dir.join("finished.bin");
+        std::fs::write(&disk_file, b"keep me on disk").unwrap();
+
+        let engine = DownloadEngine::new();
+        let paused_item = engine
+            .add_download(AddDownloadRequest {
+                url: "http://127.0.0.1:9/active.bin".to_string(),
+                filename: Some("active.bin".to_string()),
+                save_dir: Some(dir.to_string_lossy().to_string()),
+                start_paused: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let completed_item = engine
+            .add_download(AddDownloadRequest {
+                url: "http://127.0.0.1:9/finished.bin".to_string(),
+                filename: Some("finished_entry.bin".to_string()),
+                save_dir: Some(dir.to_string_lossy().to_string()),
+                start_paused: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        {
+            let mut list = engine.downloads.write().await;
+            if let Some(it) = list.iter_mut().find(|d| d.id == completed_item.id) {
+                it.status = "completed".to_string();
+                it.save_path = disk_file.to_string_lossy().to_string();
+            }
+        }
+
+        let removed = engine.clear_completed_downloads().await.unwrap();
+        assert_eq!(removed, 1);
+
+        let remaining = engine.get_downloads().await;
+        assert!(remaining.iter().any(|d| d.id == paused_item.id));
+        assert!(!remaining.iter().any(|d| d.id == completed_item.id));
+        // File on disk must remain untouched!
+        assert!(disk_file.exists());
+        assert_eq!(std::fs::read(&disk_file).unwrap(), b"keep me on disk");
+
+        let _ = engine.cancel_download(&paused_item.id, true).await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

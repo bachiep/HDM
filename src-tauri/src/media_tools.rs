@@ -6,8 +6,8 @@
 
 use crate::engine::validate_url;
 use crate::ytdlp::{
-    apply_common_ytdlp_flags, apply_cookie_arg, resolve_ffmpeg_path, validate_media_target,
-    validate_subtitle_lang, validate_trim_timestamp,
+    apply_common_ytdlp_flags, apply_cookie_arg, resolve_ffmpeg_path, resolve_ytdlp_path,
+    validate_media_target, validate_subtitle_lang, validate_trim_timestamp,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -307,7 +307,7 @@ pub async fn download_subtitle_only(
     let started = SystemTime::now();
     let template = dir.join("%(title).120B.%(ext)s").to_string_lossy().to_string();
 
-    let mut cmd = Command::new("yt-dlp");
+    let mut cmd = Command::new(resolve_ytdlp_path());
     cmd.arg("--skip-download")
         .arg("--no-warnings")
         .arg("--no-playlist")
@@ -1047,6 +1047,86 @@ pub async fn burn_subtitles(
     run_ffmpeg_to_output(&ffmpeg_exe, &args, &out_path, 900, "FFmpeg subtitle burn").await
 }
 
+pub fn build_transform_filters(
+    speed: Option<f32>,
+    rotate: Option<&str>,
+    crop_vertical: Option<bool>,
+) -> Result<(Option<String>, Option<String>), String> {
+    let mut vf_parts: Vec<String> = Vec::new();
+    let mut af_part: Option<String> = None;
+
+    if let Some(spd) = speed {
+        if !spd.is_finite() || !(0.5..=2.0).contains(&spd) {
+            return Err("Speed must be between 0.5x and 2.0x".to_string());
+        }
+        if (spd - 1.0).abs() > 0.01 {
+            vf_parts.push(format!("setpts={:.4}*PTS", 1.0 / spd));
+            af_part = Some(format!("atempo={:.3}", spd));
+        }
+    }
+
+    if let Some(rot_raw) = rotate {
+        let rot = rot_raw.trim().to_ascii_lowercase();
+        match rot.as_str() {
+            "" | "none" => {}
+            "90cw" => vf_parts.push("transpose=1".to_string()),
+            "90ccw" => vf_parts.push("transpose=2".to_string()),
+            "180" => vf_parts.push("transpose=1,transpose=1".to_string()),
+            "hflip" => vf_parts.push("hflip".to_string()),
+            _ => return Err(format!("Unsupported rotation '{}'", rot_raw)),
+        }
+    }
+
+    if crop_vertical == Some(true) {
+        vf_parts.push(r"crop=min(iw\,ih*9/16):ih".to_string());
+    }
+
+    if vf_parts.is_empty() && af_part.is_none() {
+        return Err("Select at least one transform option (speed, rotate, or 9:16 crop)".to_string());
+    }
+
+    let vf = if vf_parts.is_empty() {
+        None
+    } else {
+        Some(vf_parts.join(","))
+    };
+    Ok((vf, af_part))
+}
+
+/// Transforms a local video: speed (0.5x..2.0x), rotate/flip, and/or 9:16 Shorts vertical crop.
+pub async fn transform_video(
+    input_path: String,
+    speed: Option<f32>,
+    rotate: Option<String>,
+    crop_vertical: Option<bool>,
+    configured_ffmpeg: &str,
+) -> Result<String, String> {
+    let ffmpeg_exe = require_ffmpeg(configured_ffmpeg)?;
+    let (vid, _) = canonicalize_nonempty_file(&input_path, "Video").await?;
+    let (vf, af) = build_transform_filters(speed, rotate.as_deref(), crop_vertical)?;
+
+    let out_path = unique_sibling_path(&vid, Some("_transformed"), "mp4");
+    let mut args = vec![
+        "-y".to_string(),
+        "-i".to_string(),
+        strip_windows_unc_prefix(&vid),
+    ];
+    if let Some(v) = vf {
+        args.push("-vf".to_string());
+        args.push(v);
+    }
+    if let Some(a) = af {
+        args.push("-af".to_string());
+        args.push(a);
+        args.extend(["-c:a".to_string(), "aac".to_string()]);
+    } else {
+        args.extend(["-c:a".to_string(), "copy".to_string()]);
+    }
+    args.push(strip_windows_unc_prefix(&out_path));
+
+    run_ffmpeg_to_output(&ffmpeg_exe, &args, &out_path, 900, "FFmpeg transform").await
+}
+
 /// Extracts a single crisp frame at `timestamp` as `.png` or `.jpg`.
 pub async fn extract_video_frame(
     video_path: String,
@@ -1608,5 +1688,20 @@ mod tests {
             .await
             .unwrap_err();
         assert!(!err_mux.is_empty());
+    }
+
+    #[test]
+    fn test_build_transform_filters() {
+        let (vf, af) = build_transform_filters(Some(1.5), Some("90cw"), Some(true)).unwrap();
+        let vf_str = vf.unwrap();
+        assert!(vf_str.contains("setpts=0.6667*PTS"));
+        assert!(vf_str.contains("transpose=1"));
+        assert!(vf_str.contains(r"crop=min(iw\,ih*9/16):ih"));
+        assert_eq!(af.as_deref(), Some("atempo=1.500"));
+
+        assert!(build_transform_filters(Some(0.2), None, None).is_err());
+        assert!(build_transform_filters(Some(3.0), None, None).is_err());
+        assert!(build_transform_filters(None, Some("flip_bad"), None).is_err());
+        assert!(build_transform_filters(Some(1.0), Some(""), Some(false)).is_err());
     }
 }

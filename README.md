@@ -3,12 +3,19 @@
 </p>
 
 <p align="center">
-  <strong>Hyper Download Manager (HDM) v2.4.0</strong> — A modern, open-source, high-speed multi-connection download manager and adaptive small-file transfer accelerator built with <strong>Rust</strong>, <strong>Tauri v2</strong>, and <strong>React + TypeScript</strong>.
+  <strong>Hyper Download Manager (HDM) v2.5.0</strong> — A modern, open-source, high-speed multi-connection download manager and adaptive small-file transfer accelerator built with <strong>Rust</strong>, <strong>Tauri v2</strong>, and <strong>React + TypeScript</strong>.
 </p>
 
 ---
 
-## Highlights (v2.4.0)
+## Highlights (v2.5.0)
+
+- **IDM Core Engine & Power-User Parity (Rounds 1–4)**:
+  - **Per-Chunk Auto-Retry & Windows Disk-Space Pre-Check (`engine.rs`)**: Automatically retries transient network drops and HTTP `429/500/502/503/504` from exact byte offsets (`Range: bytes=<offset>-<end>`) with exponential backoff (`max_retries`, `retry_delay_secs`), and checks volume free space via `GetDiskFreeSpaceExW` before pre-allocating files.
+  - **Duplicate Conflict Policy, Queues & Priority**: Configurable `duplicate_policy` (`rename`, `overwrite`, `skip`), `find_duplicate_download` notice in `Download File Info`, `Start Queue` / `Stop Queue`, `Move Up` / `Move Down` priority reordering, and `Delete All Completed` (`clear_completed_downloads`).
+  - **Proxy / SOCKS5, Ephemeral Basic Auth, Custom User-Agent & Export/Import (`.txt` / `.ef2`)**: Validates `http://`, `https://`, `socks5://`, `socks5h://` proxies for both `reqwest` (`socks`) and `yt-dlp --proxy`, keeps `Authorization: Basic` credentials strictly in memory (never written to `state.json`), and exports/imports plain `.txt` and IDM `.ef2` lists.
+  - **Wildcard Batch `[01-24]` / `[a-z]`, Search/Sort, Shortcuts & Properties Verifier**: Expands template sequences up to 200 URLs, adds sortable columns + instant search + keyboard shortcuts (`Ctrl+N`, `Ctrl+F`, `Delete`, `Space`, `Enter`), and right-click **Properties / Hash** (`DownloadPropertiesModal.tsx`).
+  - **XGetter Video Depth**: Optional `--embed-metadata --embed-chapters`, `--embed-thumbnail`, `--sponsorblock-remove sponsor`, 1-click **Update yt-dlp** (`update_ytdlp_tool`), and **Video Transform / 9:16 Vertical Shorts Crop** (`transform_video`).
 
 - **6-Tab Pro Media Studio (`MediaToolsPanel.tsx`, `MediaStudioExtraTabs.tsx`, `media_tools.rs`)**: Dedicated sidebar **TOOLS → Media Tools** workspace powered by local FFmpeg, `yt-dlp`, Windows SAPI, and pure Rust (every output has 1-click **Open Folder**):
   - **Convert**: Single or batch multi-file converter (`MP4/MKV/WEBM/MOV/AVI/MP3/M4A/WAV/FLAC/OGG/OPUS/GIF`), Resolution (`Original/4K/1080p/720p/480p`), Quality (`High/Balanced/Small`), live Encoder detection (`h264_nvenc`, `h264_qsv`, `h264_amf`, `libx264`), palette-optimized GIFs (`palettegen,paletteuse`), Audio Bitrate, and lossless `-c copy` Trim.
@@ -31,7 +38,7 @@
 - **Download Scheduler + System Tray + Windows Clipboard Watcher**: Local `HH:MM` active-window scheduler with post-completion actions (`notify`, `none`, `sleep`, `shutdown`), single-instance system tray (`Show HDM`, `Pause All`, `Resume All`, `Quit`, minimize-to-tray), and live clipboard URL detection banner.
 - **HDM TurboCopy (AIMD Adaptive Multi-Thread Small-File Transfer)**: Decoupled multi-reader RAM-buffered pipeline (`auto` with Win32 `GetDriveTypeW` + `GetVolumeInformationW` FAT32/exFAT/NTFS detection and AIMD writer tuning `2..=12`, `ssd`, `removable`, and `burst_tar` POSIX USTAR 0%-store sequential archiver) + Windows Explorer HKCU context menu (`Transfer with HDM TurboCopy`).
 - **Built-in Cryptographic Integrity Verification**: Single-pass streaming SHA-256 & MD5 hashing with instant match/mismatch badges against expected checksums.
-- **Chrome & Edge Manifest V3 Extension (v2.4.0)**: Zero-error Native Messaging ping check when HDM is closed, pause-while-waking auto-interception with Chromium history-replay (`state === "in_progress"`, `< 15s`) and 3s duplicate guards, Google Drive auto-interception & right-click download support, context menus (`Download video / playlist with HDM`), per-tab HLS/DASH/video/audio media sniffer, and **Send All Page Media**.
+- **Chrome & Edge Manifest V3 Extension (v2.5.0)**: Zero-error Native Messaging ping check when HDM is closed, pause-while-waking auto-interception with Chromium history-replay (`state === "in_progress"`, `< 15s`), `excludedDomains` (`localhost`, `127.0.0.1`), and 3s duplicate guards, Google Drive auto-interception & right-click download support, context menus (`Download video / playlist with HDM`), per-tab HLS/DASH/video/audio media sniffer, and **Send All Page Media**.
 - **Apple HIG Liquid Glass UI + 8 Languages**: Dark & Light themes, 60-tick throughput sparkline, per-chunk visual progress bars, tabular numerals (`tnum`), and live-switchable **English (`en`)**, **Vietnamese (`vi`)**, **Japanese (`ja`)**, **Simplified Chinese (`zh`)**, **Korean (`ko`)**, **Spanish (`es`)**, **French (`fr`)**, and **German (`de`)**.
 
 ---
@@ -60,25 +67,25 @@
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────┐
-│                    HDM Desktop App v2.4.0 (Tauri v2)                    │
+│                    HDM Desktop App v2.5.0 (Tauri v2)                    │
 ├───────────────────────────────────┬─────────────────────────────────────┤
 │   Frontend (React + TypeScript)   │      Backend (Rust + Tokio)         │
-│  • Liquid Glass UI & Dark/Light   │  • engine.rs: HTTP Range + Scheduler│
-│  • 60-tick SVG Speed Sparkline    │  • gdrive.rs: Drive Direct Resolver │
-│  • Site Grabber & Refresh Link    │  • media_parser.rs: Native HLS/DASH │
-│  • 6-Tab Pro Media Studio         │  • media_tools.rs: Mux/Compress/TTS │
+│  • Liquid Glass UI & Dark/Light   │  • engine.rs: Range/Retry/Queue/EF2 │
+│  • Sortable Table + Properties    │  • gdrive.rs: Drive Direct Resolver │
+│  • Wildcard [01-24] + Refresh Link│  • media_parser.rs: Native HLS/DASH │
+│  • 6-Tab Pro Media Studio + Shorts│  • media_tools.rs: Mux/Compress/TTS │
 │  • TurboCopy Panel & Benchmark    │  • grabber.rs: Same-host crawler    │
-│  • Clipboard Prompt + Cookie Test │  • ytdlp.rs: Safe-mux + EJS node    │
+│  • Clipboard Prompt + Cookie Test │  • ytdlp.rs: Safe-mux/EJS/Updater   │
 │  • 8-Language i18n                │  • clipboard.rs & shell_ext.rs      │
 │                                   │  • hasher.rs & turbocopy.rs         │
 │           Tauri v2 IPC            │  • storage.rs: Atomic JSON state    │
-│    (45 commands + 7 events) ◄────►│  • ws_bridge.rs: 127.0.0.1 WS       │
+│    (54 commands + 7 events) ◄────►│  • ws_bridge.rs: 127.0.0.1 WS       │
 └───────────────────────────────────┴──────────────────▲──────────────────┘
                                                        │ ws://127.0.0.1:45890
                                                        │ Origin Check + 64-hex Auth
                                     ┌──────────────────┴──────────────────┐
-                                    │ Chrome / Edge MV3 Extension v2.4.0  │
-                                    │ • Auto-intercept + GDrive links     │
+                                    │ Chrome / Edge MV3 Extension v2.5.0  │
+                                    │ • Auto-intercept + Site Exclusions  │
                                     │ • Context menus + Send All Media    │
                                     │ • HLS/DASH/Video/Audio sniffer      │
                                     └─────────────────────────────────────┘
@@ -142,7 +149,7 @@ npm run tauri build
 
 Artifacts produced:
 - Standalone executable: `src-tauri/target/release/hdm.exe`
-- Windows NSIS installer: `src-tauri/target/release/bundle/nsis/HDM_2.4.0_x64-setup.exe`
+- Windows NSIS installer: `src-tauri/target/release/bundle/nsis/HDM_2.5.0_x64-setup.exe`
 
 ---
 

@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
-import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import type {
   AddDownloadRequest,
@@ -332,6 +332,62 @@ export async function resumeAllDownloads(): Promise<void> {
       ? { ...d, status: "downloading", speedBytesPerSec: 18_200_000 }
       : d
   );
+  emitMockDownloads();
+}
+
+export async function findDuplicateDownload(
+  url: string
+): Promise<DownloadItem | null> {
+  if (isTauriRuntime()) {
+    return invoke<DownloadItem | null>("find_duplicate_download", { url });
+  }
+  return mockDownloads.find((d) => d.url === url.trim()) ?? null;
+}
+
+export async function startQueue(queueName = "main"): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke("start_queue", { queueName });
+    return;
+  }
+  mockDownloads = mockDownloads.map((d) =>
+    (d.queueName ?? "main") === queueName &&
+    (d.status === "queued" || d.status === "paused")
+      ? { ...d, status: "downloading", speedBytesPerSec: 18_200_000 }
+      : d
+  );
+  emitMockDownloads();
+}
+
+export async function stopQueue(queueName = "main"): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke("stop_queue", { queueName });
+    return;
+  }
+  mockDownloads = mockDownloads.map((d) =>
+    (d.queueName ?? "main") === queueName &&
+    (d.status === "downloading" || d.status === "queued")
+      ? { ...d, status: "paused", speedBytesPerSec: 0, etaSeconds: null }
+      : d
+  );
+  emitMockDownloads();
+}
+
+export async function moveDownloadPriority(
+  id: string,
+  direction: "up" | "down"
+): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke("move_download_priority", { id, direction });
+    return;
+  }
+  const idx = mockDownloads.findIndex((d) => d.id === id);
+  if (idx < 0) return;
+  const targetIdx = direction === "up" ? idx - 1 : idx + 1;
+  if (targetIdx < 0 || targetIdx >= mockDownloads.length) return;
+  const copy = [...mockDownloads];
+  const [moved] = copy.splice(idx, 1);
+  copy.splice(targetIdx, 0, moved);
+  mockDownloads = copy;
   emitMockDownloads();
 }
 
@@ -872,6 +928,32 @@ export async function getAvailableEncoders(): Promise<string[]> {
   return ["libx264"];
 }
 
+export async function updateYtdlpTool(): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>("update_ytdlp_tool");
+  }
+  await new Promise((r) => window.setTimeout(r, 700));
+  return "2025.03.14";
+}
+
+export async function transformVideo(req: {
+  inputPath: string;
+  speed?: number;
+  rotate?: string;
+  cropVertical?: boolean;
+}): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>("transform_video", {
+      inputPath: req.inputPath,
+      speed: req.speed ?? null,
+      rotate: req.rotate?.trim() || null,
+      cropVertical: req.cropVertical ?? null,
+    });
+  }
+  await new Promise((r) => window.setTimeout(r, 600));
+  return req.inputPath.replace(/\.[^.]+$/, "_transformed.mp4");
+}
+
 export async function checkMediaTools(): Promise<MediaToolsStatus> {
   if (isTauriRuntime()) {
     return invoke<MediaToolsStatus>("check_media_tools");
@@ -899,6 +981,17 @@ export async function cancelDownload(id: string, deleteFile: boolean): Promise<v
   }
   mockDownloads = mockDownloads.filter((d) => d.id !== id);
   emitMockDownloads();
+}
+
+export async function clearCompletedDownloads(): Promise<number> {
+  if (isTauriRuntime()) {
+    return invoke<number>("clear_completed_downloads");
+  }
+  const before = mockDownloads.length;
+  mockDownloads = mockDownloads.filter((d) => d.status !== "completed");
+  const removed = before - mockDownloads.length;
+  if (removed > 0) emitMockDownloads();
+  return removed;
 }
 
 export async function verifyFileHash(id: string): Promise<HashResult> {
@@ -1008,6 +1101,37 @@ export async function pickMultipleFiles(
     return [selected];
   }
   return [];
+}
+
+export async function saveFileDialog(
+  defaultName: string,
+  filters?: { name: string; extensions: string[] }[]
+): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    return `C:\\Users\\Downloads\\${defaultName}`;
+  }
+  const selected = await saveDialog({
+    defaultPath: defaultName,
+    filters,
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+export async function exportDownloadsList(
+  path: string,
+  format: "txt" | "ef2"
+): Promise<number> {
+  if (isTauriRuntime()) {
+    return invoke<number>("export_downloads_list", { path, format });
+  }
+  return mockDownloads.length;
+}
+
+export async function parseImportFile(path: string): Promise<string[]> {
+  if (isTauriRuntime()) {
+    return invoke<string[]>("parse_import_file", { path });
+  }
+  return mockDownloads.map((d) => d.url);
 }
 
 export async function openFileFolder(filePath: string): Promise<void> {

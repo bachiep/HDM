@@ -11,6 +11,7 @@ import {
   Loader2,
   Minimize2,
   Plus,
+  RotateCw,
   Scissors,
   Subtitles,
   Trash2,
@@ -28,6 +29,7 @@ import {
   muxVideoAudio,
   pickFile,
   pickMultipleFiles,
+  transformVideo,
 } from "../lib/tauri";
 import {
   AudioTtsTab,
@@ -147,6 +149,15 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
   const [compressing, setCompressing] = useState(false);
   const [compressOutput, setCompressOutput] = useState<string | null>(null);
   const [compressError, setCompressError] = useState<string | null>(null);
+
+  // Tab 2D: Transform / 9:16 Shorts
+  const [transformInput, setTransformInput] = useState("");
+  const [transformSpeed, setTransformSpeed] = useState<number>(1.0);
+  const [transformRotate, setTransformRotate] = useState<string>("");
+  const [transformCropVertical, setTransformCropVertical] = useState<boolean>(false);
+  const [transforming, setTransforming] = useState(false);
+  const [transformOutput, setTransformOutput] = useState<string | null>(null);
+  const [transformError, setTransformError] = useState<string | null>(null);
 
   useEffect(() => {
     void checkMediaTools()
@@ -289,6 +300,31 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
       setCompressError(err instanceof Error ? err.message : String(err));
     } finally {
       setCompressing(false);
+    }
+  };
+
+  const handleTransform = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!transformInput.trim()) {
+      setTransformError("Please select a video file to transform.");
+      return;
+    }
+    setTransforming(true);
+    setTransformError(null);
+    setTransformOutput(null);
+    try {
+      const out = await transformVideo({
+        inputPath: transformInput.trim(),
+        speed: transformSpeed !== 1.0 ? transformSpeed : undefined,
+        rotate: transformRotate || undefined,
+        cropVertical: transformCropVertical || undefined,
+      });
+      setTransformOutput(out);
+      onNotify("Video transform completed", "success");
+    } catch (err) {
+      setTransformError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTransforming(false);
     }
   };
 
@@ -866,6 +902,95 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
 
               {compressError && <div className="dl-error-banner">{compressError}</div>}
               {compressOutput && <OutputFileBanner path={compressOutput} />}
+            </form>
+
+            {/* 2D: Transform / 9:16 Shorts */}
+            <form className="media-tool-card" onSubmit={handleTransform}>
+              <div className="media-tool-card-title">
+                <RotateCw size={14} />
+                <span>Video Transform &amp; 9:16 Vertical Shorts Crop</span>
+              </div>
+
+              <div className="input-with-btn">
+                <input
+                  type="text"
+                  className="idm-standalone-input"
+                  value={transformInput}
+                  onChange={(e) => setTransformInput(e.target.value)}
+                  placeholder="Pick a video to change speed, rotate, or crop 9:16…"
+                />
+                <button
+                  type="button"
+                  className="idm-mini-btn"
+                  onClick={async () => {
+                    const p = await pickFile(VIDEO_FILTERS);
+                    if (p) setTransformInput(p);
+                  }}
+                >
+                  <FolderOpen size={13} /> Browse
+                </button>
+              </div>
+
+              <div className="idm-media-inline-row">
+                <div className="idm-trim-group">
+                  <span className="idm-confirm-label">Speed</span>
+                  <select
+                    className="idm-standalone-input tnum"
+                    style={{ width: 78 }}
+                    value={transformSpeed}
+                    onChange={(e) => setTransformSpeed(Number(e.target.value))}
+                  >
+                    <option value={0.5}>0.5x</option>
+                    <option value={0.75}>0.75x</option>
+                    <option value={1.0}>1.0x</option>
+                    <option value={1.25}>1.25x</option>
+                    <option value={1.5}>1.5x</option>
+                    <option value={2.0}>2.0x</option>
+                  </select>
+
+                  <span className="idm-confirm-label" style={{ marginLeft: 6 }}>
+                    Rotate
+                  </span>
+                  <select
+                    className="idm-standalone-input"
+                    style={{ width: 108 }}
+                    value={transformRotate}
+                    onChange={(e) => setTransformRotate(e.target.value)}
+                  >
+                    <option value="">None</option>
+                    <option value="90cw">90° CW</option>
+                    <option value="90ccw">90° CCW</option>
+                    <option value="180">180°</option>
+                    <option value="hflip">Flip H</option>
+                  </select>
+
+                  <label className="idm-check-row" style={{ marginLeft: 6 }}>
+                    <input
+                      type="checkbox"
+                      checked={transformCropVertical}
+                      onChange={(e) => setTransformCropVertical(e.target.checked)}
+                    />
+                    <span>Crop 9:16 Shorts</span>
+                  </label>
+                </div>
+
+                <button
+                  type="submit"
+                  className="idm-mini-btn primary"
+                  disabled={transforming || !transformInput.trim()}
+                >
+                  {transforming ? (
+                    <>
+                      <Loader2 size={13} className="spin" /> Transforming…
+                    </>
+                  ) : (
+                    <span>Apply Transform</span>
+                  )}
+                </button>
+              </div>
+
+              {transformError && <div className="dl-error-banner">{transformError}</div>}
+              {transformOutput && <OutputFileBanner path={transformOutput} />}
             </form>
           </div>
         )}

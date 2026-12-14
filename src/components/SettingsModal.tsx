@@ -3,6 +3,7 @@ import {
   CheckCircle2,
   FolderOpen,
   Loader2,
+  RefreshCw,
   Settings,
   Wrench,
   X,
@@ -26,6 +27,7 @@ import {
   pickFile,
   setExplorerContextMenu,
   testCookieSource,
+  updateYtdlpTool,
 } from "../lib/tauri";
 
 interface SettingsModalProps {
@@ -54,6 +56,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [capabilities, setCapabilities] = useState<ToolCapabilities | null>(null);
   const [mediaTools, setMediaTools] = useState<MediaToolsStatus | null>(null);
   const [installingFfmpeg, setInstallingFfmpeg] = useState(false);
+  const [updatingYtdlp, setUpdatingYtdlp] = useState(false);
   const [updatingExplorer, setUpdatingExplorer] = useState(false);
   const [testingCookie, setTestingCookie] = useState(false);
   const [cookieTestResult, setCookieTestResult] = useState<{
@@ -133,6 +136,31 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       onNotify?.(err instanceof Error ? err.message : String(err), "error");
     } finally {
       setInstallingFfmpeg(false);
+    }
+  };
+
+  const handleUpdateYtdlp = async () => {
+    setUpdatingYtdlp(true);
+    try {
+      const version = await updateYtdlpTool();
+      setMediaTools((prev) =>
+        prev
+          ? { ...prev, ytdlpAvailable: true, ytdlpVersion: version }
+          : {
+              ytdlpAvailable: true,
+              ytdlpVersion: version,
+              ffmpegAvailable: Boolean(capabilities?.ffmpegAvailable),
+              ffmpegPath: null,
+            }
+      );
+      setCapabilities((prev) =>
+        prev ? { ...prev, ytdlpAvailable: true } : prev
+      );
+      onNotify?.(`yt-dlp updated to ${version}`, "success");
+    } catch (err) {
+      onNotify?.(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setUpdatingYtdlp(false);
     }
   };
 
@@ -307,24 +335,120 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 </div>
 
-                <div className="form-field">
-                  <label className="form-label" htmlFor="set-speedlimit">
-                    {t("speedLimitKbps")}
-                  </label>
-                  <input
-                    id="set-speedlimit"
-                    type="number"
-                    min={0}
-                    step={128}
-                    className="form-input tnum"
-                    value={draft.speedLimitKbps}
-                    onChange={(e) =>
-                      setDraft((p) => ({
-                        ...p,
-                        speedLimitKbps: Math.max(0, Number(e.target.value) || 0),
-                      }))
-                    }
-                  />
+                <div className="form-row-2">
+                  <div className="form-field">
+                    <label className="form-label" htmlFor="set-speedlimit">
+                      {t("speedLimitKbps")}
+                    </label>
+                    <input
+                      id="set-speedlimit"
+                      type="number"
+                      min={0}
+                      step={128}
+                      className="form-input tnum"
+                      value={draft.speedLimitKbps}
+                      onChange={(e) =>
+                        setDraft((p) => ({
+                          ...p,
+                          speedLimitKbps: Math.max(0, Number(e.target.value) || 0),
+                        }))
+                      }
+                    />
+                  </div>
+
+                  <div className="form-field">
+                    <label className="form-label" htmlFor="set-dup-policy">
+                      If file exists
+                    </label>
+                    <select
+                      id="set-dup-policy"
+                      className="form-select"
+                      value={draft.duplicatePolicy ?? "rename"}
+                      onChange={(e) =>
+                        setDraft((p) => ({ ...p, duplicatePolicy: e.target.value }))
+                      }
+                    >
+                      <option value="rename">Auto-rename (file (1).ext)</option>
+                      <option value="overwrite">Overwrite existing</option>
+                      <option value="skip">Skip download</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="form-row-2">
+                  <div className="form-field">
+                    <label className="form-label" htmlFor="set-max-retries">
+                      Auto-Retry (Max retries)
+                    </label>
+                    <input
+                      id="set-max-retries"
+                      type="number"
+                      min={0}
+                      max={20}
+                      className="form-input tnum"
+                      value={draft.maxRetries ?? 5}
+                      onChange={(e) =>
+                        setDraft((p) => ({
+                          ...p,
+                          maxRetries: Math.max(0, Math.min(20, Number(e.target.value) || 0)),
+                        }))
+                      }
+                    />
+                  </div>
+
+                  <div className="form-field">
+                    <label className="form-label" htmlFor="set-retry-delay">
+                      Retry Delay (s)
+                    </label>
+                    <input
+                      id="set-retry-delay"
+                      type="number"
+                      min={1}
+                      max={60}
+                      className="form-input tnum"
+                      value={draft.retryDelaySecs ?? 3}
+                      onChange={(e) =>
+                        setDraft((p) => ({
+                          ...p,
+                          retryDelaySecs: Math.max(1, Math.min(60, Number(e.target.value) || 3)),
+                        }))
+                      }
+                    />
+                  </div>
+                </div>
+
+                <div className="form-row-2">
+                  <div className="form-field">
+                    <label className="form-label" htmlFor="set-proxy-url">
+                      Proxy URL (HTTP / SOCKS5)
+                    </label>
+                    <input
+                      id="set-proxy-url"
+                      type="text"
+                      className="form-input kv-mono"
+                      value={draft.proxyUrl ?? ""}
+                      onChange={(e) =>
+                        setDraft((p) => ({ ...p, proxyUrl: e.target.value }))
+                      }
+                      placeholder="http://127.0.0.1:7890 or socks5://127.0.0.1:1080"
+                    />
+                  </div>
+
+                  <div className="form-field">
+                    <label className="form-label" htmlFor="set-custom-ua">
+                      Custom User-Agent
+                    </label>
+                    <input
+                      id="set-custom-ua"
+                      type="text"
+                      className="form-input"
+                      value={draft.customUserAgent ?? ""}
+                      onChange={(e) =>
+                        setDraft((p) => ({ ...p, customUserAgent: e.target.value }))
+                      }
+                      placeholder="Leave blank for default"
+                    />
+                  </div>
                 </div>
 
                 <div className="form-field">
@@ -418,6 +542,57 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   >
                     <span className="switch-knob" />
                   </button>
+                </div>
+
+                <div className="form-row-2">
+                  <div className="toggle-card">
+                    <div className="toggle-info">
+                      <span className="toggle-title">Embed Metadata &amp; Thumbnail</span>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={
+                        Boolean(draft.embedMetadata ?? true) &&
+                        Boolean(draft.embedThumbnail ?? true)
+                      }
+                      className={`switch ${
+                        (draft.embedMetadata ?? true) && (draft.embedThumbnail ?? true)
+                          ? "on"
+                          : ""
+                      }`}
+                      onClick={() => {
+                        const next = !(
+                          (draft.embedMetadata ?? true) &&
+                          (draft.embedThumbnail ?? true)
+                        );
+                        setDraft((p) => ({
+                          ...p,
+                          embedMetadata: next,
+                          embedThumbnail: next,
+                        }));
+                      }}
+                    >
+                      <span className="switch-knob" />
+                    </button>
+                  </div>
+
+                  <div className="toggle-card">
+                    <div className="toggle-info">
+                      <span className="toggle-title">SponsorBlock (Skip Sponsors)</span>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={Boolean(draft.sponsorblock ?? false)}
+                      className={`switch ${draft.sponsorblock ? "on" : ""}`}
+                      onClick={() =>
+                        setDraft((p) => ({ ...p, sponsorblock: !p.sponsorblock }))
+                      }
+                    >
+                      <span className="switch-knob" />
+                    </button>
+                  </div>
                 </div>
               </div>
             )}
@@ -654,6 +829,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           {mediaTools?.ytdlpVersion ? ` ${mediaTools.ytdlpVersion}` : ""}
                         </span>
                       </span>
+                      <button
+                        type="button"
+                        className="idm-mini-btn"
+                        disabled={updatingYtdlp}
+                        onClick={() => void handleUpdateYtdlp()}
+                        title="Download latest official yt-dlp.exe"
+                      >
+                        {updatingYtdlp ? (
+                          <>
+                            <Loader2 size={12} className="spin" /> Updating…
+                          </>
+                        ) : (
+                          <>
+                            <RefreshCw size={12} /> Update yt-dlp
+                          </>
+                        )}
+                      </button>
                       <span
                         className={`mini-pill ${
                           (mediaTools?.ffmpegAvailable ?? capabilities?.ffmpegAvailable)

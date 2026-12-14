@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, SystemTime};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::watch;
 
@@ -42,6 +42,10 @@ pub struct YtdlpOptions {
     pub trim_end: Option<String>,
     pub cookie_source: Option<String>,
     pub ffmpeg_location: Option<PathBuf>,
+    pub proxy_url: Option<String>,
+    pub embed_metadata: bool,
+    pub embed_thumbnail: bool,
+    pub sponsorblock: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -209,7 +213,7 @@ pub async fn test_cookie_source(cookie_source: &str) -> Result<String, String> {
             Ok(format!("Valid cookies.txt ({} cookie entries)", count))
         }
         Some(CookieArg::Browser(browser)) => {
-            let mut cmd = Command::new("yt-dlp");
+            let mut cmd = Command::new(resolve_ytdlp_path());
             cmd.arg("--cookies-from-browser")
                 .arg(&browser)
                 .arg("--simulate")
@@ -398,8 +402,22 @@ pub fn resolve_ffmpeg_path(configured: &str) -> Option<PathBuf> {
     None
 }
 
+/// Resolves `%LOCALAPPDATA%\HDM\bin\yt-dlp.exe` first, falling back to `"yt-dlp"` on `PATH`.
+pub fn resolve_ytdlp_path() -> PathBuf {
+    let exe_name = if cfg!(target_os = "windows") {
+        "yt-dlp.exe"
+    } else {
+        "yt-dlp"
+    };
+    let local = hdm_bin_dir().join(exe_name);
+    if local.is_file() {
+        return local;
+    }
+    PathBuf::from("yt-dlp")
+}
+
 pub fn get_ytdlp_version() -> Option<String> {
-    let mut cmd = std::process::Command::new("yt-dlp");
+    let mut cmd = std::process::Command::new(resolve_ytdlp_path());
     cmd.arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -419,6 +437,122 @@ pub fn get_ytdlp_version() -> Option<String> {
     } else {
         Some(ver)
     }
+}
+
+/// Downloads the latest official `yt-dlp` binary into `%LOCALAPPDATA%\HDM\bin\`,
+/// verifies `--version` exits 0, and returns the installed version string.
+pub async fn update_ytdlp_tool() -> Result<String, String> {
+    let bin_dir = hdm_bin_dir();
+    tokio::fs::create_dir_all(&bin_dir)
+        .await
+        .map_err(|e| format!("Failed creating HDM bin dir {:?}: {}", bin_dir, e))?;
+
+    let (url, exe_name) = if cfg!(target_os = "windows") {
+        (
+            "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe",
+            "yt-dlp.exe",
+        )
+    } else {
+        (
+            "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp",
+            "yt-dlp",
+        )
+    };
+
+    let client = reqwest::Client::builder()
+        .user_agent("HDM/2.4 (yt-dlp Updater)")
+        .connect_timeout(Duration::from_secs(20))
+        .redirect(safe_redirect_policy())
+        .build()
+        .map_err(|e| format!("Failed initializing HTTP client: {}", e))?;
+
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("Failed downloading yt-dlp: {}", e))?;
+    if !resp.status().is_success() {
+        return Err(format!("yt-dlp release server returned HTTP {}", resp.status()));
+    }
+
+    let tmp_path = bin_dir.join(format!("{}.tmp", exe_name));
+    let final_path = bin_dir.join(exe_name);
+    {
+        let mut out = tokio::fs::File::create(&tmp_path)
+            .await
+            .map_err(|e| format!("Failed creating temp yt-dlp file: {}", e))?;
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let bytes = match chunk {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    return Err(format!("Failed reading yt-dlp download stream: {}", e));
+                }
+            };
+            if let Err(e) = out.write_all(&bytes).await {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return Err(format!("Failed writing temp yt-dlp file: {}", e));
+            }
+        }
+        if let Err(e) = out.flush().await {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(format!("Failed flushing temp yt-dlp file: {}", e));
+        }
+    }
+
+    let meta = tokio::fs::metadata(&tmp_path)
+        .await
+        .map_err(|_| "Downloaded yt-dlp file missing".to_string())?;
+    if !meta.is_file() || meta.len() == 0 {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err("Downloaded yt-dlp file is empty".to_string());
+    }
+
+    let mut ver_cmd = Command::new(&tmp_path);
+    ver_cmd
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        ver_cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let ver_out = tokio::time::timeout(Duration::from_secs(15), ver_cmd.output())
+        .await
+        .map_err(|_| {
+            let _ = std::fs::remove_file(&tmp_path);
+            "yt-dlp --version verification timed out".to_string()
+        })?
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            format!("Failed executing downloaded yt-dlp: {}", e)
+        })?;
+
+    if !ver_out.status.success() {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(format!(
+            "Downloaded yt-dlp verification failed: {}",
+            String::from_utf8_lossy(&ver_out.stderr).trim()
+        ));
+    }
+
+    let version = String::from_utf8_lossy(&ver_out.stdout).trim().to_string();
+    if version.is_empty() {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err("Downloaded yt-dlp returned empty version".to_string());
+    }
+
+    if let Err(e) = tokio::fs::rename(&tmp_path, &final_path).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(format!("Failed installing yt-dlp binary: {}", e));
+    }
+
+    Ok(version)
 }
 
 /// Downloads official Windows FFmpeg static build over HTTPS and extracts `ffmpeg.exe` + `ffprobe.exe`
@@ -798,7 +932,7 @@ pub async fn resolve_direct_stream(
     let validated_url = validate_url(url)?;
     validate_media_target(&validated_url)?;
 
-    let mut cmd = Command::new("yt-dlp");
+    let mut cmd = Command::new(resolve_ytdlp_path());
     cmd.arg("--dump-single-json")
         .arg("--no-warnings")
         .arg("--no-playlist")
@@ -1065,7 +1199,7 @@ pub async fn probe_media_info(
     let validated_url = validate_url(url)?;
     validate_media_target(&validated_url)?;
 
-    let mut cmd = Command::new("yt-dlp");
+    let mut cmd = Command::new(resolve_ytdlp_path());
     cmd.arg("--dump-single-json")
         .arg("--no-warnings")
         .arg("--no-playlist");
@@ -1173,7 +1307,7 @@ pub async fn probe_playlist(
     validate_media_target(&validated_url)?;
 
     let (p_start, p_end) = build_playlist_range_args(start, end);
-    let mut cmd = Command::new("yt-dlp");
+    let mut cmd = Command::new(resolve_ytdlp_path());
     cmd.arg("--flat-playlist")
         .arg("--dump-single-json")
         .arg("--no-warnings")
@@ -1225,6 +1359,22 @@ pub fn format_ytdlp_output_template(save_dir: &Path, desired_filename: Option<&s
     }
 }
 
+pub fn build_ytdlp_embed_args(options: &YtdlpOptions, has_ffmpeg: bool) -> Vec<String> {
+    let mut args = Vec::new();
+    if options.embed_metadata {
+        args.push("--embed-metadata".to_string());
+        args.push("--embed-chapters".to_string());
+    }
+    if options.embed_thumbnail && has_ffmpeg {
+        args.push("--embed-thumbnail".to_string());
+    }
+    if options.sponsorblock {
+        args.push("--sponsorblock-remove".to_string());
+        args.push("sponsor".to_string());
+    }
+    args
+}
+
 /// Safely runs `yt-dlp` directly (no shell) with `--` separating options from the URL.
 pub async fn run_ytdlp_download<F>(
     url: &str,
@@ -1250,7 +1400,7 @@ where
 
     let output_template = format_ytdlp_output_template(save_dir, desired_filename);
 
-    let mut cmd = Command::new("yt-dlp");
+    let mut cmd = Command::new(resolve_ytdlp_path());
     cmd.arg("--newline")
         .arg("--no-colors")
         .arg("--no-playlist")
@@ -1269,6 +1419,12 @@ where
     if let Some(ref ff) = options.ffmpeg_location {
         let loc = ff.parent().unwrap_or(ff);
         cmd.arg("--ffmpeg-location").arg(loc);
+    }
+    if let Some(ref proxy) = options.proxy_url {
+        let trimmed = proxy.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with('-') {
+            cmd.arg("--proxy").arg(trimmed);
+        }
     }
 
     let has_ffmpeg = options.ffmpeg_location.is_some();
@@ -1327,6 +1483,7 @@ where
     }
 
     apply_cookie_arg(&mut cmd, options.cookie_source.as_deref());
+    cmd.args(build_ytdlp_embed_args(&options, has_ffmpeg));
 
     if speed_limit_kbps > 0 {
         cmd.arg("--limit-rate").arg(format!("{}K", speed_limit_kbps));
@@ -1735,5 +1892,40 @@ mod tests {
         // Rejects missing URL
         let no_url = r#"{"title":"NoURL","ext":"mp4"}"#;
         assert!(parse_dump_single_json(no_url).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_resolve_ytdlp_path_and_embed_args() {
+        let p = resolve_ytdlp_path();
+        assert!(!p.as_os_str().is_empty());
+
+        let opts = YtdlpOptions {
+            embed_metadata: true,
+            embed_thumbnail: true,
+            sponsorblock: true,
+            ..Default::default()
+        };
+        let with_ff = build_ytdlp_embed_args(&opts, true);
+        assert_eq!(
+            with_ff,
+            vec![
+                "--embed-metadata",
+                "--embed-chapters",
+                "--embed-thumbnail",
+                "--sponsorblock-remove",
+                "sponsor",
+            ]
+        );
+
+        let without_ff = build_ytdlp_embed_args(&opts, false);
+        assert_eq!(
+            without_ff,
+            vec![
+                "--embed-metadata",
+                "--embed-chapters",
+                "--sponsorblock-remove",
+                "sponsor",
+            ]
+        );
     }
 }

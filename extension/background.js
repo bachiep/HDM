@@ -8,6 +8,7 @@ const DEFAULT_CONFIG = {
   wsToken: "",
   autoIntercept: true,
   interceptExtensions: DEFAULT_EXTENSIONS,
+  excludedDomains: ["localhost", "127.0.0.1"],
   language:
     typeof chrome !== "undefined" &&
     chrome.i18n &&
@@ -775,6 +776,36 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   }
 });
 
+function normalizeExcludedDomains(raw) {
+  const list = Array.isArray(raw)
+    ? raw
+    : typeof raw === "string"
+      ? raw.split(/[\s,;]+/)
+      : [];
+  const out = [];
+  for (const item of list) {
+    const clean = String(item || "")
+      .trim()
+      .toLowerCase()
+      .replace(/^\.+/, "");
+    if (clean && !out.includes(clean)) {
+      out.push(clean);
+    }
+  }
+  return out;
+}
+
+function isExcludedDomain(rawUrl, excludedList = config.excludedDomains) {
+  const domains = normalizeExcludedDomains(excludedList);
+  if (domains.length === 0) return false;
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    return domains.some((d) => host === d || host.endsWith(`.${d}`));
+  } catch {
+    return false;
+  }
+}
+
 const interceptedDownloadIds = new Set();
 const recentInterceptedUrls = new Map();
 
@@ -796,6 +827,7 @@ function tryInterceptBrowserDownload(downloadItem, resolvedFilename) {
 
   const targetUrl = downloadItem.finalUrl || downloadItem.url;
   if (!isValidHttpUrl(targetUrl)) return false;
+  if (isExcludedDomain(targetUrl, config.excludedDomains)) return false;
 
   const filename = (
     resolvedFilename ||
@@ -1024,6 +1056,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       autoIntercept: Boolean(patch.autoIntercept ?? config.autoIntercept),
       interceptExtensions: String(
         patch.interceptExtensions ?? config.interceptExtensions
+      ),
+      excludedDomains: normalizeExcludedDomains(
+        patch.excludedDomains ?? config.excludedDomains
       ),
       language: (patch.language ?? config.language) === "vi" ? "vi" : "en",
     };

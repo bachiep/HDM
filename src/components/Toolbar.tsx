@@ -4,9 +4,11 @@ import {
   Pause,
   Play,
   Plus,
+  Search,
   Settings,
   Square,
   Trash2,
+  X,
 } from "lucide-react";
 import type { ActiveView, DownloadItem, Language, ThemeMode } from "../types";
 import type { TranslationKey } from "../i18n";
@@ -23,15 +25,24 @@ interface ToolbarProps {
   onOpenAdd: () => void;
   onOpenMedia: () => void;
   onOpenBatch: () => void;
+  onImportFromFile: () => void;
+  onExportList: (format: "txt" | "ef2") => void;
   onOpenSiteGrabber: () => void;
   onOpenSettings: () => void;
   onResumeSelected: () => void;
   onPauseSelected: () => void;
   onPauseAll: () => void;
   onResumeAll: () => void;
+  onStartQueue: () => void;
+  onStopQueue: () => void;
+  onClearCompleted: () => void;
   onDeleteSelected: () => void;
+  searchQuery: string;
+  onSearchChange: (q: string) => void;
+  searchInputRef: React.RefObject<HTMLInputElement>;
   hasActiveDownloads: boolean;
   hasPausedDownloads: boolean;
+  hasCompletedDownloads: boolean;
   t: (key: TranslationKey) => string;
 }
 
@@ -48,15 +59,24 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   onOpenAdd,
   onOpenMedia,
   onOpenBatch,
+  onImportFromFile,
+  onExportList,
   onOpenSiteGrabber,
   onOpenSettings,
   onResumeSelected,
   onPauseSelected,
   onPauseAll,
   onResumeAll,
+  onStartQueue,
+  onStopQueue,
+  onClearCompleted,
   onDeleteSelected,
+  searchQuery,
+  onSearchChange,
+  searchInputRef,
   hasActiveDownloads,
   hasPausedDownloads,
+  hasCompletedDownloads,
   t,
 }) => {
   const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
@@ -105,6 +125,16 @@ export const Toolbar: React.FC<ToolbarProps> = ({
               <button type="button" onClick={() => runAndClose(onOpenSiteGrabber)}>
                 {t("siteGrabber")}…
               </button>
+              <div className="idm-ctx-sep" />
+              <button type="button" onClick={() => runAndClose(onImportFromFile)}>
+                Import from file (.txt / .ef2)…
+              </button>
+              <button type="button" onClick={() => runAndClose(() => onExportList("txt"))}>
+                Export list (.txt)…
+              </button>
+              <button type="button" onClick={() => runAndClose(() => onExportList("ef2"))}>
+                Export list (.ef2)…
+              </button>
             </div>
           )}
         </div>
@@ -147,6 +177,20 @@ export const Toolbar: React.FC<ToolbarProps> = ({
                 onClick={() => runAndClose(onPauseAll)}
               >
                 {t("pauseAll")}
+              </button>
+              <div className="idm-ctx-sep" />
+              <button type="button" onClick={() => runAndClose(onStartQueue)}>
+                Start Queue
+              </button>
+              <button type="button" onClick={() => runAndClose(onStopQueue)}>
+                Stop Queue
+              </button>
+              <button
+                type="button"
+                disabled={!hasCompletedDownloads}
+                onClick={() => runAndClose(onClearCompleted)}
+              >
+                Delete All Completed
               </button>
               <div className="idm-ctx-sep" />
               <button type="button" onClick={() => runAndClose(onOpenSettings)}>
@@ -280,6 +324,30 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             <Globe size={19} className="ico-accent" />
             <span>{t("siteGrabber")}</span>
           </button>
+        </div>
+
+        <div className="idm-toolbar-right">
+          <div className="idm-search-box">
+            <Search size={13} />
+            <input
+              ref={searchInputRef}
+              type="text"
+              value={searchQuery}
+              onChange={(e) => onSearchChange(e.target.value)}
+              placeholder={t("searchPlaceholder")}
+              aria-label={t("searchPlaceholder")}
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                className="idm-prog-close"
+                onClick={() => onSearchChange("")}
+                aria-label="Clear search"
+              >
+                <X size={12} />
+              </button>
+            )}
+          </div>
         </div>
       </header>
     </div>

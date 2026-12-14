@@ -1,6 +1,8 @@
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import {
   Archive,
+  ArrowDown,
+  ArrowUp,
   CheckCircle2,
   Copy,
   File,
@@ -39,6 +41,8 @@ interface DownloadTableProps {
   onOpenFolder: (id: string) => void;
   onVerifyHash: (id: string) => void;
   onCopyUrl: (url: string) => void;
+  onMovePriority: (id: string, direction: "up" | "down") => void;
+  onOpenProperties: (item: DownloadItem) => void;
   onRequestRefreshLink: (item: DownloadItem) => void;
   onRequestDelete: (item: DownloadItem) => void;
   t: (key: TranslationKey) => string;
@@ -91,12 +95,54 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
   onOpenFolder,
   onVerifyHash,
   onCopyUrl,
+  onMovePriority,
+  onOpenProperties,
   onRequestRefreshLink,
   onRequestDelete,
   t,
 }) => {
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
-  const selectedItem = items.find((i) => i.id === selectedId) ?? null;
+  const [sortCol, setSortCol] = useState<
+    "filename" | "totalSize" | "status" | "eta" | "speed" | "createdAt"
+  >("createdAt");
+  const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
+
+  const toggleSort = (
+    col: "filename" | "totalSize" | "status" | "eta" | "speed" | "createdAt"
+  ) => {
+    if (sortCol === col) {
+      setSortDir((prev) => (prev === "asc" ? "desc" : "asc"));
+    } else {
+      setSortCol(col);
+      setSortDir(col === "filename" || col === "status" ? "asc" : "desc");
+    }
+  };
+
+  const sortedItems = useMemo(() => {
+    const dir = sortDir === "asc" ? 1 : -1;
+    return [...items].sort((a, b) => {
+      switch (sortCol) {
+        case "filename":
+          return a.filename.localeCompare(b.filename) * dir;
+        case "totalSize":
+          return ((a.totalSize ?? a.downloadedSize) - (b.totalSize ?? b.downloadedSize)) * dir;
+        case "status":
+          return a.status.localeCompare(b.status) * dir;
+        case "eta":
+          return ((a.etaSeconds ?? Number.MAX_SAFE_INTEGER) - (b.etaSeconds ?? Number.MAX_SAFE_INTEGER)) * dir;
+        case "speed":
+          return (a.speedBytesPerSec - b.speedBytesPerSec) * dir;
+        case "createdAt":
+        default:
+          return a.createdAt.localeCompare(b.createdAt) * dir;
+      }
+    });
+  }, [items, sortCol, sortDir]);
+
+  const sortArrow = (col: typeof sortCol) =>
+    sortCol === col ? (sortDir === "asc" ? " ▲" : " ▼") : "";
+
+  const selectedItem = sortedItems.find((i) => i.id === selectedId) ?? null;
   const showStrip =
     selectedItem !== null &&
     (selectedItem.status === "downloading" || selectedItem.status === "verifying");
@@ -132,16 +178,28 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
         <table className="idm-table">
           <thead>
             <tr>
-              <th className="col-name">File</th>
-              <th className="col-size">{t("chunkColDownloaded")}</th>
-              <th className="col-status">{t("chunkColStatus")}</th>
-              <th className="col-eta">{t("etaLabel")}</th>
-              <th className="col-speed">{t("currentSpeed")}</th>
-              <th className="col-date">{t("fieldCreatedAt")}</th>
+              <th className="col-name idm-sortable-th" onClick={() => toggleSort("filename")}>
+                File{sortArrow("filename")}
+              </th>
+              <th className="col-size idm-sortable-th" onClick={() => toggleSort("totalSize")}>
+                {t("chunkColDownloaded")}{sortArrow("totalSize")}
+              </th>
+              <th className="col-status idm-sortable-th" onClick={() => toggleSort("status")}>
+                {t("chunkColStatus")}{sortArrow("status")}
+              </th>
+              <th className="col-eta idm-sortable-th" onClick={() => toggleSort("eta")}>
+                {t("etaLabel")}{sortArrow("eta")}
+              </th>
+              <th className="col-speed idm-sortable-th" onClick={() => toggleSort("speed")}>
+                {t("currentSpeed")}{sortArrow("speed")}
+              </th>
+              <th className="col-date idm-sortable-th" onClick={() => toggleSort("createdAt")}>
+                {t("fieldCreatedAt")}{sortArrow("createdAt")}
+              </th>
             </tr>
           </thead>
           <tbody>
-            {items.length === 0 ? (
+            {sortedItems.length === 0 ? (
               <tr className="idm-empty-row">
                 <td colSpan={6}>
                   <div className="idm-empty-box">
@@ -151,7 +209,7 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
                 </td>
               </tr>
             ) : (
-              items.map((item) => {
+              sortedItems.map((item) => {
                 const isSelected = item.id === selectedId;
                 const pct = getItemProgressPercent(item);
                 const cat = normalizeCategory(item.category);
@@ -380,6 +438,29 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
             <FolderOpen size={14} /> {t("actionOpenFolder")}
           </button>
 
+          {ctxMenu.item.status === "queued" && (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  onMovePriority(ctxMenu.item.id, "up");
+                  setCtxMenu(null);
+                }}
+              >
+                <ArrowUp size={14} /> Move Up
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onMovePriority(ctxMenu.item.id, "down");
+                  setCtxMenu(null);
+                }}
+              >
+                <ArrowDown size={14} /> Move Down
+              </button>
+            </>
+          )}
+
           {(ctxMenu.item.status === "paused" || ctxMenu.item.status === "error") && (
             <button
               type="button"
@@ -412,6 +493,16 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
             }}
           >
             <FileText size={14} /> {t("actionInspect")}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              onOpenProperties(ctxMenu.item);
+              setCtxMenu(null);
+            }}
+          >
+            <ShieldCheck size={14} /> Properties / Hash
           </button>
 
           <button

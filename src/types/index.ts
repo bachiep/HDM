@@ -63,6 +63,12 @@ export interface DownloadItem {
   trimStart?: string | null;
   trimEnd?: string | null;
   cookieSource?: string | null;
+  queueName?: string;
+  priority?: number;
+  retryCount?: number;
+  embedMetadata?: boolean | null;
+  embedThumbnail?: boolean | null;
+  sponsorblock?: boolean | null;
 }
 
 export interface AddDownloadRequest {
@@ -82,6 +88,12 @@ export interface AddDownloadRequest {
   trimStart?: string;
   trimEnd?: string;
   cookieSource?: string;
+  queueName?: string;
+  authUsername?: string;
+  authPassword?: string;
+  embedMetadata?: boolean;
+  embedThumbnail?: boolean;
+  sponsorblock?: boolean;
 }
 
 export interface MediaFormatOption {
@@ -184,6 +196,14 @@ export interface AppSettings {
   minimizeToTray?: boolean;
   cookieSource?: string;
   ffmpegPath?: string;
+  maxRetries?: number;
+  retryDelaySecs?: number;
+  duplicatePolicy?: "rename" | "overwrite" | "skip" | string;
+  proxyUrl?: string;
+  customUserAgent?: string;
+  embedMetadata?: boolean;
+  embedThumbnail?: boolean;
+  sponsorblock?: boolean;
 }
 
 export interface ToolCapabilities {

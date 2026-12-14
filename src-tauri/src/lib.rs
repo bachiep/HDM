@@ -195,6 +195,52 @@ async fn set_download_speed_limit(
 }
 
 #[tauri::command]
+async fn find_duplicate_download(
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<Option<models::DownloadItem>, String> {
+    Ok(state.engine.find_duplicate_download(&url).await)
+}
+
+#[tauri::command]
+async fn start_queue(state: State<'_, AppState>, queue_name: String) -> Result<usize, String> {
+    state.engine.start_queue(&queue_name).await
+}
+
+#[tauri::command]
+async fn stop_queue(state: State<'_, AppState>, queue_name: String) -> Result<usize, String> {
+    state.engine.stop_queue(&queue_name).await
+}
+
+#[tauri::command]
+async fn move_download_priority(
+    state: State<'_, AppState>,
+    id: String,
+    direction: String,
+) -> Result<(), String> {
+    state.engine.move_download_priority(&id, &direction).await
+}
+
+#[tauri::command]
+async fn export_downloads_list(
+    state: State<'_, AppState>,
+    path: String,
+    format: String,
+) -> Result<usize, String> {
+    state.engine.export_downloads_list(path, format).await
+}
+
+#[tauri::command]
+async fn parse_import_file(path: String) -> Result<Vec<String>, String> {
+    engine::DownloadEngine::parse_import_file(path).await
+}
+
+#[tauri::command]
+async fn clear_completed_downloads(state: State<'_, AppState>) -> Result<usize, String> {
+    state.engine.clear_completed_downloads().await
+}
+
+#[tauri::command]
 async fn probe_media_info(
     state: State<'_, AppState>,
     url: String,
@@ -404,6 +450,23 @@ async fn text_to_speech_file(
         &settings.ffmpeg_path,
     )
     .await
+}
+
+#[tauri::command]
+async fn update_ytdlp_tool() -> Result<String, String> {
+    ytdlp::update_ytdlp_tool().await
+}
+
+#[tauri::command]
+async fn transform_video(
+    state: State<'_, AppState>,
+    input_path: String,
+    speed: Option<f32>,
+    rotate: Option<String>,
+    crop_vertical: Option<bool>,
+) -> Result<String, String> {
+    let ffmpeg_path = state.engine.get_settings().await.ffmpeg_path;
+    media_tools::transform_video(input_path, speed, rotate, crop_vertical, &ffmpeg_path).await
 }
 
 #[tauri::command]
@@ -870,6 +933,13 @@ pub fn run() {
             open_confirm_window,
             open_progress_window,
             set_download_speed_limit,
+            find_duplicate_download,
+            start_queue,
+            stop_queue,
+            move_download_priority,
+            export_downloads_list,
+            parse_import_file,
+            clear_completed_downloads,
             probe_media_info,
             probe_playlist,
             check_media_tools,
@@ -886,6 +956,8 @@ pub fn run() {
             inspect_local_media,
             list_tts_voices,
             text_to_speech_file,
+            update_ytdlp_tool,
+            transform_video,
             test_cookie_source,
             get_available_encoders
         ])

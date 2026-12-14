@@ -17,6 +17,7 @@ import {
 import type {
   AppSettings,
   DownloadCategory,
+  DownloadItem,
   IncomingBrowserDownload,
   Language,
   MediaFormatOption,
@@ -36,6 +37,7 @@ import {
 import {
   addDownload,
   closeCurrentWindow,
+  findDuplicateDownload,
   getPendingPrompt,
   getSettings,
   installFfmpegLocal,
@@ -121,6 +123,7 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
 
   const [probing, setProbing] = useState(false);
   const [probe, setProbe] = useState<ProbeUrlResult | null>(null);
+  const [duplicateItem, setDuplicateItem] = useState<DownloadItem | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -181,6 +184,12 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
         setPrompt(loadedPrompt);
         setSaveDir(loadedSettings.defaultSaveDir || "");
         setConnections(loadedSettings.defaultConnections || 8);
+
+        void findDuplicateDownload(loadedPrompt.url)
+          .then((dup) => {
+            if (alive) setDuplicateItem(dup);
+          })
+          .catch(() => {});
 
         const fallbackName =
           (loadedPrompt.filename || "").trim() ||
@@ -442,6 +451,13 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
           <div className="idm-confirm-grid">
             {/* Left Column: Classic IDM Fields */}
             <div className="idm-confirm-left">
+              {duplicateItem && (
+                <div className="idm-dup-notice" title={duplicateItem.filename}>
+                  Already in list: <strong>{duplicateItem.filename}</strong> (
+                  {duplicateItem.status})
+                </div>
+              )}
+
               <div className="idm-confirm-field">
                 <label className="idm-confirm-flabel">URL</label>
                 <div className="idm-prog-url" title={prompt?.url ?? ""}>

@@ -21,6 +21,8 @@ import {
   addDownload,
   cancelDownload,
   cancelTurboCopy,
+  clearCompletedDownloads,
+  exportDownloadsList,
   getBridgeStatus,
   getDownloads,
   getSettings,
@@ -32,16 +34,22 @@ import {
   listenOpenTurboCopyDir,
   listenSchedulerEvent,
   listenTurboCopyUpdated,
+  moveDownloadPriority,
   openDownloadedFile,
   openDownloadFolder,
   openProgressWindow,
+  parseImportFile,
   pauseAllDownloads,
   pauseDownload,
+  pickFile,
   refreshDownloadUrl,
   resumeAllDownloads,
   resumeDownload,
   runTurboBenchmark,
+  saveFileDialog,
+  startQueue,
   startTurboCopy,
+  stopQueue,
   updateSettings,
   verifyFileHash,
 } from "./lib/tauri";
@@ -52,6 +60,7 @@ import { AddDownloadModal } from "./components/AddDownloadModal";
 import { BatchImportModal } from "./components/BatchImportModal";
 import { SettingsModal } from "./components/SettingsModal";
 import { DeleteConfirmModal } from "./components/DeleteConfirmModal";
+import { DownloadPropertiesModal } from "./components/DownloadPropertiesModal";
 import { TurboCopyPanel } from "./components/TurboCopyPanel";
 import { MediaToolsPanel } from "./components/MediaToolsPanel";
 import { SiteGrabberModal } from "./components/SiteGrabberModal";
@@ -91,7 +100,7 @@ export const App: React.FC = () => {
   const [turboJobs, setTurboJobs] = useState<TurboCopyJob[]>([]);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [categoryFilter, setCategoryFilter] = useState<DownloadCategory | null>(null);
-  const [searchQuery] = useState("");
+  const [searchQuery, setSearchQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
 
@@ -100,9 +109,11 @@ export const App: React.FC = () => {
   const [addModalYtdlp, setAddModalYtdlp] = useState(false);
   const [addModalInitialUrl, setAddModalInitialUrl] = useState("");
   const [batchModalOpen, setBatchModalOpen] = useState(false);
+  const [batchInitialText, setBatchInitialText] = useState("");
   const [grabberModalOpen, setGrabberModalOpen] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<DownloadItem | null>(null);
+  const [propertiesTarget, setPropertiesTarget] = useState<DownloadItem | null>(null);
   const [refreshTarget, setRefreshTarget] = useState<DownloadItem | null>(null);
   const [clipboardPrompt, setClipboardPrompt] = useState<ClipboardUrlEvent | null>(null);
   const [turboPrefillDir, setTurboPrefillDir] = useState<string | null>(null);
@@ -229,6 +240,14 @@ export const App: React.FC = () => {
   // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isEditing =
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable);
+
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") {
         e.preventDefault();
         setAddModalYtdlp(false);
@@ -239,18 +258,53 @@ export const App: React.FC = () => {
         searchInputRef.current?.focus();
       } else if (e.key === "Escape") {
         if (deleteTarget) setDeleteTarget(null);
+        else if (propertiesTarget) setPropertiesTarget(null);
         else if (refreshTarget) setRefreshTarget(null);
         else if (grabberModalOpen) setGrabberModalOpen(false);
         else if (addModalOpen) setAddModalOpen(false);
         else if (batchModalOpen) setBatchModalOpen(false);
         else if (settingsModalOpen) setSettingsModalOpen(false);
         else if (selectedId) setSelectedId(null);
+      } else if (
+        !isEditing &&
+        !deleteTarget &&
+        !propertiesTarget &&
+        !refreshTarget &&
+        !grabberModalOpen &&
+        !addModalOpen &&
+        !batchModalOpen &&
+        !settingsModalOpen &&
+        activeView === "downloads"
+      ) {
+        const current = downloads.find((d) => d.id === selectedId) ?? null;
+        if (!current) return;
+        if (e.key === "Delete") {
+          e.preventDefault();
+          setDeleteTarget(current);
+        } else if (e.key === " ") {
+          e.preventDefault();
+          if (current.status === "downloading") {
+            void pauseDownload(current.id);
+          } else if (current.status !== "completed") {
+            void resumeDownload(current.id);
+          }
+        } else if (e.key === "Enter") {
+          e.preventDefault();
+          if (current.status === "completed") {
+            void openDownloadedFile(current.id);
+          } else {
+            void openProgressWindow(current.id);
+          }
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    activeView,
+    downloads,
     deleteTarget,
+    propertiesTarget,
     refreshTarget,
     grabberModalOpen,
     addModalOpen,
@@ -322,6 +376,11 @@ export const App: React.FC = () => {
     [downloads]
   );
 
+  const hasCompletedDownloads = useMemo(
+    () => downloads.some((d) => d.status === "completed"),
+    [downloads]
+  );
+
   // Handlers
   const handlePersistSettings = useCallback(
     async (next: AppSettings, notify = false) => {
@@ -385,6 +444,75 @@ export const App: React.FC = () => {
     try {
       await resumeAllDownloads();
       pushToast(t("toastResumedAll"), "info");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
+  const handleStartQueue = async () => {
+    try {
+      await startQueue("main");
+      pushToast("Main download queue started", "info");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
+  const handleStopQueue = async () => {
+    try {
+      await stopQueue("main");
+      pushToast("Main download queue stopped", "info");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
+  const handleClearCompleted = async () => {
+    try {
+      const count = await clearCompletedDownloads();
+      pushToast(`Removed ${count} completed item(s) from list`, "info");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
+  const handleMovePriority = async (id: string, direction: "up" | "down") => {
+    try {
+      await moveDownloadPriority(id, direction);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
+  const handleImportFromFile = async () => {
+    try {
+      const filePath = await pickFile([
+        { name: "Download Lists (.txt, .ef2)", extensions: ["txt", "ef2"] },
+      ]);
+      if (!filePath) return;
+      const urls = await parseImportFile(filePath);
+      if (urls.length === 0) {
+        pushToast("No valid URLs found in selected file", "warning");
+        return;
+      }
+      setBatchInitialText(urls.join("\n"));
+      setBatchModalOpen(true);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
+  const handleExportList = async (format: "txt" | "ef2") => {
+    try {
+      const targetPath = await saveFileDialog(`hdm-downloads.${format}`, [
+        {
+          name: format === "ef2" ? "IDM Export (.ef2)" : "Text URL List (.txt)",
+          extensions: [format],
+        },
+      ]);
+      if (!targetPath) return;
+      const count = await exportDownloadsList(targetPath, format);
+      pushToast(`Exported ${count} URL(s) to .${format}`, "success");
     } catch (err) {
       pushToast(err instanceof Error ? err.message : String(err), "error");
     }
@@ -483,7 +611,12 @@ export const App: React.FC = () => {
           setAddModalInitialUrl("");
           setAddModalOpen(true);
         }}
-        onOpenBatch={() => setBatchModalOpen(true)}
+        onOpenBatch={() => {
+          setBatchInitialText("");
+          setBatchModalOpen(true);
+        }}
+        onImportFromFile={() => void handleImportFromFile()}
+        onExportList={(fmt) => void handleExportList(fmt)}
         onOpenSiteGrabber={() => setGrabberModalOpen(true)}
         onOpenSettings={() => setSettingsModalOpen(true)}
         onResumeSelected={() => {
@@ -500,11 +633,18 @@ export const App: React.FC = () => {
         }}
         onPauseAll={handlePauseAll}
         onResumeAll={handleResumeAll}
+        onStartQueue={handleStartQueue}
+        onStopQueue={handleStopQueue}
+        onClearCompleted={() => void handleClearCompleted()}
         onDeleteSelected={() => {
           if (selectedItem) setDeleteTarget(selectedItem);
         }}
+        searchQuery={searchQuery}
+        onSearchChange={setSearchQuery}
+        searchInputRef={searchInputRef}
         hasActiveDownloads={hasActiveDownloads}
         hasPausedDownloads={hasPausedDownloads}
+        hasCompletedDownloads={hasCompletedDownloads}
         t={t}
       />
 
@@ -552,6 +692,8 @@ export const App: React.FC = () => {
             onOpenFolder={(id) => void openDownloadFolder(id)}
             onVerifyHash={(id) => void handleVerifyHash(id)}
             onCopyUrl={(url) => void handleCopyText(url, t("urlCopied"))}
+            onMovePriority={(id, dir) => void handleMovePriority(id, dir)}
+            onOpenProperties={(target) => setPropertiesTarget(target)}
             onRequestRefreshLink={(target) => setRefreshTarget(target)}
             onRequestDelete={(target) => setDeleteTarget(target)}
             t={t}
@@ -602,9 +744,13 @@ export const App: React.FC = () => {
 
       <BatchImportModal
         open={batchModalOpen}
+        initialText={batchInitialText}
         defaultSaveDir={settings.defaultSaveDir}
         defaultConnections={settings.defaultConnections}
-        onClose={() => setBatchModalOpen(false)}
+        onClose={() => {
+          setBatchModalOpen(false);
+          setBatchInitialText("");
+        }}
         onSubmitBatch={handleBatchImport}
         t={t}
       />
@@ -639,6 +785,14 @@ export const App: React.FC = () => {
         item={deleteTarget}
         onClose={() => setDeleteTarget(null)}
         onConfirm={handleConfirmDelete}
+        t={t}
+      />
+
+      <DownloadPropertiesModal
+        item={propertiesTarget}
+        onClose={() => setPropertiesTarget(null)}
+        onCopyUrl={(url) => void handleCopyText(url, t("urlCopied"))}
+        onOpenFolder={(id) => void openDownloadFolder(id)}
         t={t}
       />
 

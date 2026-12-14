@@ -62,6 +62,22 @@ pub struct DownloadItem {
     pub trim_end: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cookie_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embed_metadata: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embed_thumbnail: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sponsorblock: Option<bool>,
+    #[serde(default = "default_queue_name")]
+    pub queue_name: String,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default)]
+    pub retry_count: u32,
+}
+
+fn default_queue_name() -> String {
+    "main".to_string()
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -91,6 +107,18 @@ pub struct AddDownloadRequest {
     pub trim_end: Option<String>,
     #[serde(default)]
     pub cookie_source: Option<String>,
+    #[serde(default)]
+    pub queue_name: Option<String>,
+    #[serde(default)]
+    pub auth_username: Option<String>,
+    #[serde(default)]
+    pub auth_password: Option<String>,
+    #[serde(default)]
+    pub embed_metadata: Option<bool>,
+    #[serde(default)]
+    pub embed_thumbnail: Option<bool>,
+    #[serde(default)]
+    pub sponsorblock: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -153,6 +181,22 @@ fn default_false() -> bool {
     false
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_max_retries() -> u32 {
+    5
+}
+
+fn default_retry_delay_secs() -> u64 {
+    3
+}
+
+fn default_duplicate_policy() -> String {
+    "rename".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -174,6 +218,22 @@ pub struct AppSettings {
     pub cookie_source: String,
     #[serde(default)]
     pub ffmpeg_path: String,
+    #[serde(default = "default_max_retries")]
+    pub max_retries: u32,
+    #[serde(default = "default_retry_delay_secs")]
+    pub retry_delay_secs: u64,
+    #[serde(default = "default_duplicate_policy")]
+    pub duplicate_policy: String,
+    #[serde(default)]
+    pub proxy_url: String,
+    #[serde(default)]
+    pub custom_user_agent: String,
+    #[serde(default = "default_true")]
+    pub embed_metadata: bool,
+    #[serde(default = "default_true")]
+    pub embed_thumbnail: bool,
+    #[serde(default)]
+    pub sponsorblock: bool,
 }
 
 impl Default for AppSettings {
@@ -199,6 +259,14 @@ impl Default for AppSettings {
             minimize_to_tray: false,
             cookie_source: String::new(),
             ffmpeg_path: String::new(),
+            max_retries: default_max_retries(),
+            retry_delay_secs: default_retry_delay_secs(),
+            duplicate_policy: default_duplicate_policy(),
+            proxy_url: String::new(),
+            custom_user_agent: String::new(),
+            embed_metadata: true,
+            embed_thumbnail: true,
+            sponsorblock: false,
         }
     }
 }

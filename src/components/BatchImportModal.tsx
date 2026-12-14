@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { FolderOpen, ListPlus, ListVideo, Loader2, X } from "lucide-react";
+import { FolderOpen, ListPlus, ListVideo, Loader2, Sparkles, X } from "lucide-react";
 import type { AddDownloadRequest } from "../types";
 import type { TranslationKey } from "../i18n";
 import { isMediaPlatformUrl, isValidHttpUrl } from "../lib/format";
@@ -7,6 +7,7 @@ import { pickDirectory, probePlaylist } from "../lib/tauri";
 
 interface BatchImportModalProps {
   open: boolean;
+  initialText?: string;
   defaultSaveDir: string;
   defaultConnections: number;
   onClose: () => void;
@@ -16,6 +17,7 @@ interface BatchImportModalProps {
 
 export const BatchImportModal: React.FC<BatchImportModalProps> = ({
   open,
+  initialText = "",
   defaultSaveDir,
   defaultConnections,
   onClose,
@@ -23,6 +25,8 @@ export const BatchImportModal: React.FC<BatchImportModalProps> = ({
   t,
 }) => {
   const [rawText, setRawText] = useState("");
+  const [wildcardTemplate, setWildcardTemplate] = useState("");
+  const [wildcardError, setWildcardError] = useState<string | null>(null);
   const [playlistUrl, setPlaylistUrl] = useState("");
   const [loadingPlaylist, setLoadingPlaylist] = useState(false);
   const [playlistError, setPlaylistError] = useState<string | null>(null);
@@ -32,7 +36,9 @@ export const BatchImportModal: React.FC<BatchImportModalProps> = ({
 
   useEffect(() => {
     if (open) {
-      setRawText("");
+      setRawText(initialText);
+      setWildcardTemplate("");
+      setWildcardError(null);
       setPlaylistUrl("");
       setLoadingPlaylist(false);
       setPlaylistError(null);
@@ -40,7 +46,7 @@ export const BatchImportModal: React.FC<BatchImportModalProps> = ({
       setConnections(defaultConnections);
       setSubmitting(false);
     }
-  }, [open, defaultSaveDir, defaultConnections]);
+  }, [open, initialText, defaultSaveDir, defaultConnections]);
 
   const validUrls = useMemo(() => {
     const lines = rawText
@@ -63,6 +69,62 @@ export const BatchImportModal: React.FC<BatchImportModalProps> = ({
   const handleBrowse = async () => {
     const picked = await pickDirectory(saveDir || defaultSaveDir);
     if (picked) setSaveDir(picked);
+  };
+
+  const handleExpandWildcard = () => {
+    const tpl = wildcardTemplate.trim();
+    const numMatch = tpl.match(/\[(\d+)-(\d+)\]/);
+    const alphaMatch = tpl.match(/\[([a-zA-Z])-([a-zA-Z])\]/);
+    const expanded: string[] = [];
+
+    if (numMatch) {
+      const startStr = numMatch[1];
+      const endStr = numMatch[2];
+      const start = parseInt(startStr, 10);
+      const end = parseInt(endStr, 10);
+      if (Number.isNaN(start) || Number.isNaN(end) || end < start) {
+        setWildcardError("Invalid numeric range (e.g. [01-24]).");
+        return;
+      }
+      const pad = startStr.length;
+      const count = Math.min(200, end - start + 1);
+      for (let i = 0; i < count; i++) {
+        const val = String(start + i).padStart(pad, "0");
+        const candidate = tpl.replace(numMatch[0], val);
+        if (isValidHttpUrl(candidate)) expanded.push(candidate);
+      }
+    } else if (alphaMatch) {
+      const startCode = alphaMatch[1].charCodeAt(0);
+      const endCode = alphaMatch[2].charCodeAt(0);
+      if (endCode < startCode) {
+        setWildcardError("Invalid letter range (e.g. [a-z]).");
+        return;
+      }
+      const count = Math.min(200, endCode - startCode + 1);
+      for (let i = 0; i < count; i++) {
+        const ch = String.fromCharCode(startCode + i);
+        const candidate = tpl.replace(alphaMatch[0], ch);
+        if (isValidHttpUrl(candidate)) expanded.push(candidate);
+      }
+    } else {
+      setWildcardError("Include a range like [01-24] or [a-z] in an http(s) URL.");
+      return;
+    }
+
+    if (expanded.length === 0) {
+      setWildcardError(t("invalidUrlError"));
+      return;
+    }
+
+    setWildcardError(null);
+    setRawText((prev) => {
+      const existing = prev
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      return Array.from(new Set([...existing, ...expanded])).join("\n");
+    });
+    setWildcardTemplate("");
   };
 
   const handleLoadPlaylist = async () => {
@@ -166,6 +228,35 @@ export const BatchImportModal: React.FC<BatchImportModalProps> = ({
                 </button>
               </div>
               {playlistError && <span className="form-error">{playlistError}</span>}
+            </div>
+
+            <div className="form-field">
+              <label className="form-label" htmlFor="batch-wildcard-input">
+                Wildcard Sequence Generator ([01-24] or [a-z])
+              </label>
+              <div className="input-with-btn">
+                <input
+                  id="batch-wildcard-input"
+                  type="text"
+                  className="form-input kv-mono"
+                  value={wildcardTemplate}
+                  onChange={(e) => {
+                    setWildcardTemplate(e.target.value);
+                    if (wildcardError) setWildcardError(null);
+                  }}
+                  placeholder="https://example.com/ep-[01-24].mp4"
+                />
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={!wildcardTemplate.trim()}
+                  onClick={handleExpandWildcard}
+                >
+                  <Sparkles size={14} />
+                  <span>Expand Sequence</span>
+                </button>
+              </div>
+              {wildcardError && <span className="form-error">{wildcardError}</span>}
             </div>
 
             <div className="form-field">
