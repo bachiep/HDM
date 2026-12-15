@@ -26,7 +26,7 @@ import type {
   TurboCopyJob,
   TurboCopyRequest,
 } from "../types";
-import { extractFilenameFromUrl } from "./format";
+import { extractFilenameFromUrl, isValidHttpUrl } from "./format";
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -66,6 +66,8 @@ let mockSettings: AppSettings = {
     onComplete: "notify",
   },
   minimizeToTray: true,
+  closeProgressOnComplete: false,
+  launchOnStartup: true,
 };
 
 let mockExplorerMenuEnabled = false;
@@ -529,7 +531,29 @@ export async function probeUrl(
     totalSize: null,
     resumable: true,
     category: "Other",
+    isHtmlWarning: false,
   };
+}
+
+export async function getClipboardUrl(): Promise<string | null> {
+  if (isTauriRuntime()) {
+    return invoke<string | null>("get_clipboard_url");
+  }
+  if (typeof navigator !== "undefined" && navigator.clipboard?.readText) {
+    try {
+      const text = (await navigator.clipboard.readText()).trim();
+      return isValidHttpUrl(text) ? text : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export async function confirmPoolReady(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke("confirm_pool_ready");
+  }
 }
 
 // ---------- v2.0.0 Standalone Multi-Window & Per-Item Speed Limit IPC ----------
@@ -549,6 +573,9 @@ export async function getPendingPrompt(
     filename: "ubuntu-24.04.1-desktop-amd64.iso",
     headers: null,
     isMedia: false,
+    fileSize: null,
+    contentType: null,
+    referer: null,
   };
 }
 

@@ -151,6 +151,11 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
     const pct = getItemProgressPercent(item);
     switch (item.status) {
       case "downloading":
+        if (item.statusDetail) {
+          return item.statusDetail.toLowerCase().includes("mux")
+            ? t("statusMuxing")
+            : item.statusDetail;
+        }
         return `${pct.toFixed(1)}%`;
       case "completed":
         return t("statusCompleted");
@@ -179,7 +184,7 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
           <thead>
             <tr>
               <th className="col-name idm-sortable-th" onClick={() => toggleSort("filename")}>
-                File{sortArrow("filename")}
+                {t("colFile")}{sortArrow("filename")}
               </th>
               <th className="col-size idm-sortable-th" onClick={() => toggleSort("totalSize")}>
                 {t("chunkColDownloaded")}{sortArrow("totalSize")}
@@ -447,7 +452,7 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
                   setCtxMenu(null);
                 }}
               >
-                <ArrowUp size={14} /> Move Up
+                <ArrowUp size={14} /> {t("ctxMoveUp")}
               </button>
               <button
                 type="button"
@@ -456,7 +461,7 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
                   setCtxMenu(null);
                 }}
               >
-                <ArrowDown size={14} /> Move Down
+                <ArrowDown size={14} /> {t("ctxMoveDown")}
               </button>
             </>
           )}
@@ -502,7 +507,7 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
               setCtxMenu(null);
             }}
           >
-            <ShieldCheck size={14} /> Properties / Hash
+            <ShieldCheck size={14} /> {t("ctxPropertiesHash")}
           </button>
 
           <button

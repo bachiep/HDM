@@ -6,10 +6,49 @@
 
   const reportedUrls = new Set();
   const dismissedVideos = new WeakSet();
-  const videoBars = new Map(); // video -> { host, btn, badge }
+  const videoBars = new Map(); // video -> { host, btn, badge, hovered, btnHovered, visible, hideTimer, fadeTimer }
+  const HIDE_DELAY_MS = 1500;
   let scanTimer = null;
   let rafId = null;
   let cachedTabHasSniffedMedia = false;
+  let showVideoButton = true;
+
+  if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
+    try {
+      chrome.storage.local.get("showVideoButton", (res) => {
+        if (!chrome.runtime?.lastError && res && res.showVideoButton !== undefined) {
+          showVideoButton = res.showVideoButton !== false;
+          if (!showVideoButton) {
+            hideAllFloatingIcons();
+          }
+        }
+      });
+    } catch {
+      // ignore
+    }
+    if (chrome.storage.onChanged) {
+      chrome.storage.onChanged.addListener((changes, areaName) => {
+        if (areaName === "local" && changes.showVideoButton) {
+          showVideoButton = changes.showVideoButton.newValue !== false;
+          if (!showVideoButton) {
+            hideAllFloatingIcons();
+          }
+        }
+      });
+    }
+  }
+
+  function handleAltBypassEvent(e) {
+    if (
+      e &&
+      e.altKey &&
+      typeof chrome !== "undefined" &&
+      chrome.runtime &&
+      chrome.runtime.id
+    ) {
+      chrome.runtime.sendMessage({ type: "alt_bypass" }).catch(() => {});
+    }
+  }
 
   const iconUrl =
     typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.id
@@ -327,11 +366,98 @@
     return null;
   }
 
+  function clearEntryTimers(entry) {
+    if (!entry) return;
+    if (entry.hideTimer) {
+      clearTimeout(entry.hideTimer);
+      entry.hideTimer = null;
+    }
+    if (entry.fadeTimer) {
+      clearTimeout(entry.fadeTimer);
+      entry.fadeTimer = null;
+    }
+  }
+
+  function hideEntryImmediate(entry) {
+    if (!entry) return;
+    clearEntryTimers(entry);
+    entry.hovered = false;
+    entry.btnHovered = false;
+    entry.visible = false;
+    entry.host.style.opacity = "0";
+    entry.host.style.display = "none";
+  }
+
+  function hideAllFloatingIcons() {
+    for (const entry of videoBars.values()) {
+      hideEntryImmediate(entry);
+    }
+  }
+
+  function computeVideoHostPosition(video) {
+    const rect = video.getBoundingClientRect();
+    const visible =
+      rect.width >= 240 &&
+      rect.height >= 140 &&
+      rect.bottom > 40 &&
+      rect.top < window.innerHeight - 20 &&
+      rect.right > 40 &&
+      rect.left < window.innerWidth - 20;
+    if (!visible) return null;
+    return {
+      top: Math.round(Math.max(8, rect.top + 8)),
+      right: Math.round(Math.max(8, window.innerWidth - rect.right + 8)),
+      rect,
+    };
+  }
+
+  function showFloatingIcon(video, entry) {
+    if (!entry) return;
+    if (
+      !showVideoButton ||
+      document.fullscreenElement ||
+      !video.isConnected ||
+      dismissedVideos.has(video)
+    ) {
+      hideEntryImmediate(entry);
+      return;
+    }
+    const target = resolveRealVideoTarget(video, cachedTabHasSniffedMedia);
+    const pos = computeVideoHostPosition(video);
+    if (!target || !pos) {
+      hideEntryImmediate(entry);
+      return;
+    }
+    clearEntryTimers(entry);
+    entry.host.style.top = `${pos.top}px`;
+    entry.host.style.right = `${pos.right}px`;
+    entry.host.style.display = "block";
+    entry.host.style.opacity = "1";
+    entry.visible = true;
+  }
+
+  function scheduleHideFloatingIcon(video, entry) {
+    if (!entry || entry.hovered || entry.btnHovered) return;
+    clearEntryTimers(entry);
+    entry.hideTimer = setTimeout(() => {
+      entry.hideTimer = null;
+      if (entry.hovered || entry.btnHovered) return;
+      entry.host.style.opacity = "0";
+      entry.fadeTimer = setTimeout(() => {
+        entry.fadeTimer = null;
+        if (!entry.hovered && !entry.btnHovered) {
+          entry.visible = false;
+          entry.host.style.display = "none";
+        }
+      }, 200);
+    }, HIDE_DELAY_MS);
+  }
+
   function createFloatingIcon(video) {
     const host = document.createElement("div");
     host.className = "hdm-video-float-host";
     host.style.cssText =
-      "position:fixed;z-index:2147483647;pointer-events:auto;display:none;";
+      "position:fixed;z-index:2147483647;pointer-events:auto;display:none;opacity:0;transition:opacity 180ms ease;";
 
     const shadow = host.attachShadow({ mode: "closed" });
     const style = document.createElement("style");
@@ -488,7 +614,26 @@
     shadow.appendChild(wrap);
     (document.body || document.documentElement).appendChild(host);
 
-    const entry = { host, btn, badge };
+    const entry = {
+      host,
+      btn,
+      badge,
+      hovered: false,
+      btnHovered: false,
+      visible: false,
+      hideTimer: null,
+      fadeTimer: null,
+    };
+    host.addEventListener("pointerenter", () => {
+      entry.btnHovered = true;
+      showFloatingIcon(video, entry);
+    });
+    host.addEventListener("pointerleave", () => {
+      entry.btnHovered = false;
+      if (!entry.hovered) {
+        scheduleHideFloatingIcon(video, entry);
+      }
+    });
     videoBars.set(video, entry);
     return entry;
   }
@@ -496,63 +641,93 @@
   function removeFloatingIcon(video) {
     const entry = videoBars.get(video);
     if (!entry) return;
+    clearEntryTimers(entry);
     entry.host.remove();
     videoBars.delete(video);
   }
 
-  function updateFloatingPositions() {
-    rafId = null;
-    if (document.fullscreenElement) {
-      for (const { host } of videoBars.values()) {
-        host.style.display = "none";
-      }
+  function handlePointerMove(e) {
+    if (!showVideoButton || document.fullscreenElement) {
+      hideAllFloatingIcons();
       return;
     }
+    if (!e || typeof e.clientX !== "number" || typeof e.clientY !== "number") return;
+    const x = e.clientX;
+    const y = e.clientY;
 
-    const placedSpots = [];
-
-    for (const [video, { host }] of videoBars.entries()) {
+    for (const [video, entry] of videoBars.entries()) {
       if (!video.isConnected || dismissedVideos.has(video)) {
         removeFloatingIcon(video);
         continue;
       }
 
-      const target = resolveRealVideoTarget(video, cachedTabHasSniffedMedia);
-      if (!target) {
-        host.style.display = "none";
-        continue;
-      }
-
       const rect = video.getBoundingClientRect();
-      const visible =
+      const inVideoRect =
         rect.width >= 240 &&
         rect.height >= 140 &&
-        rect.bottom > 40 &&
-        rect.top < window.innerHeight - 20 &&
-        rect.right > 40 &&
-        rect.left < window.innerWidth - 20;
+        x >= rect.left &&
+        x <= rect.right &&
+        y >= rect.top &&
+        y <= rect.bottom;
 
-      if (!visible) {
-        host.style.display = "none";
+      if (inVideoRect) {
+        entry.hovered = true;
+        showFloatingIcon(video, entry);
+      } else if (entry.hovered) {
+        entry.hovered = false;
+        if (!entry.btnHovered) {
+          scheduleHideFloatingIcon(video, entry);
+        }
+      }
+    }
+  }
+
+  function updateFloatingPositions() {
+    rafId = null;
+    if (!showVideoButton || document.fullscreenElement) {
+      hideAllFloatingIcons();
+      return;
+    }
+
+    const placedSpots = [];
+
+    for (const [video, entry] of videoBars.entries()) {
+      if (!video.isConnected || dismissedVideos.has(video)) {
+        removeFloatingIcon(video);
         continue;
       }
 
-      const top = Math.round(Math.max(8, rect.top + 8));
-      const right = Math.round(Math.max(8, window.innerWidth - rect.right + 8));
+      if (!entry.visible && !entry.hovered && !entry.btnHovered) {
+        entry.host.style.opacity = "0";
+        entry.host.style.display = "none";
+        continue;
+      }
+
+      const target = resolveRealVideoTarget(video, cachedTabHasSniffedMedia);
+      if (!target) {
+        hideEntryImmediate(entry);
+        continue;
+      }
+
+      const pos = computeVideoHostPosition(video);
+      if (!pos) {
+        hideEntryImmediate(entry);
+        continue;
+      }
 
       // Never stack two icons on top of each other if a page has overlapping <video> nodes
       const overlaps = placedSpots.some(
-        (p) => Math.abs(p.top - top) < 34 && Math.abs(p.right - right) < 34
+        (p) => Math.abs(p.top - pos.top) < 34 && Math.abs(p.right - pos.right) < 34
       );
       if (overlaps) {
-        host.style.display = "none";
+        hideEntryImmediate(entry);
         continue;
       }
 
-      placedSpots.push({ top, right });
-      host.style.top = `${top}px`;
-      host.style.right = `${right}px`;
-      host.style.display = "block";
+      placedSpots.push({ top: pos.top, right: pos.right });
+      entry.host.style.top = `${pos.top}px`;
+      entry.host.style.right = `${pos.right}px`;
+      entry.host.style.display = "block";
     }
   }
 
@@ -643,20 +818,57 @@
     }, 500);
   }
 
-  // Expose resolver for automated Node.js unit testing
+  // Expose resolver and hover/bypass hooks for automated Node.js unit testing
   if (typeof globalThis !== "undefined") {
     globalThis.__HDM_TEST_EXPORTS__ = {
       resolveRealVideoTarget,
       isBareHomepageUrl,
       isKnownVideoSite,
       getDirectVideoUrl,
+      handleAltBypassEvent,
+      handlePointerMove,
+      updateFloatingPositions,
+      collectMediaElements,
+      getVideoBars: () => videoBars,
+      setShowVideoButton: (val) => {
+        showVideoButton = Boolean(val);
+        if (!showVideoButton) {
+          hideAllFloatingIcons();
+        }
+      },
+      getShowVideoButton: () => showVideoButton,
     };
   }
 
   collectMediaElements();
+  document.addEventListener("pointerdown", handleAltBypassEvent, {
+    capture: true,
+    passive: true,
+  });
+  document.addEventListener("click", handleAltBypassEvent, {
+    capture: true,
+    passive: true,
+  });
+  document.addEventListener("pointermove", handlePointerMove, { passive: true });
+  document.addEventListener("pointerleave", () => {
+    for (const [video, entry] of videoBars.entries()) {
+      if (entry.hovered) {
+        entry.hovered = false;
+        if (!entry.btnHovered) {
+          scheduleHideFloatingIcon(video, entry);
+        }
+      }
+    }
+  });
   window.addEventListener("scroll", schedulePositionUpdate, { passive: true });
   window.addEventListener("resize", schedulePositionUpdate, { passive: true });
-  document.addEventListener("fullscreenchange", schedulePositionUpdate);
+  document.addEventListener("fullscreenchange", () => {
+    if (document.fullscreenElement) {
+      hideAllFloatingIcons();
+    } else {
+      schedulePositionUpdate();
+    }
+  });
   setInterval(schedulePositionUpdate, 1200);
 
   if (typeof MutationObserver !== "undefined" && document.documentElement) {

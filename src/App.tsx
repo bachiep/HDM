@@ -84,6 +84,8 @@ const DEFAULT_SETTINGS: AppSettings = {
     onComplete: "notify",
   },
   minimizeToTray: true,
+  closeProgressOnComplete: false,
+  launchOnStartup: true,
 };
 
 export const App: React.FC = () => {
@@ -106,7 +108,6 @@ export const App: React.FC = () => {
 
   // Modals & Prompts
   const [addModalOpen, setAddModalOpen] = useState(false);
-  const [addModalYtdlp, setAddModalYtdlp] = useState(false);
   const [addModalInitialUrl, setAddModalInitialUrl] = useState("");
   const [batchModalOpen, setBatchModalOpen] = useState(false);
   const [batchInitialText, setBatchInitialText] = useState("");
@@ -250,7 +251,6 @@ export const App: React.FC = () => {
 
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") {
         e.preventDefault();
-        setAddModalYtdlp(false);
         setAddModalInitialUrl("");
         setAddModalOpen(true);
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
@@ -452,7 +452,7 @@ export const App: React.FC = () => {
   const handleStartQueue = async () => {
     try {
       await startQueue("main");
-      pushToast("Main download queue started", "info");
+      pushToast(t("toastQueueStarted"), "info");
     } catch (err) {
       pushToast(err instanceof Error ? err.message : String(err), "error");
     }
@@ -461,7 +461,7 @@ export const App: React.FC = () => {
   const handleStopQueue = async () => {
     try {
       await stopQueue("main");
-      pushToast("Main download queue stopped", "info");
+      pushToast(t("toastQueueStopped"), "info");
     } catch (err) {
       pushToast(err instanceof Error ? err.message : String(err), "error");
     }
@@ -470,7 +470,7 @@ export const App: React.FC = () => {
   const handleClearCompleted = async () => {
     try {
       const count = await clearCompletedDownloads();
-      pushToast(`Removed ${count} completed item(s) from list`, "info");
+      pushToast(`${count} ${t("toastClearedCompleted")}`, "info");
     } catch (err) {
       pushToast(err instanceof Error ? err.message : String(err), "error");
     }
@@ -492,7 +492,7 @@ export const App: React.FC = () => {
       if (!filePath) return;
       const urls = await parseImportFile(filePath);
       if (urls.length === 0) {
-        pushToast("No valid URLs found in selected file", "warning");
+        pushToast(t("toastNoValidUrlsInFile"), "warning");
         return;
       }
       setBatchInitialText(urls.join("\n"));
@@ -512,7 +512,7 @@ export const App: React.FC = () => {
       ]);
       if (!targetPath) return;
       const count = await exportDownloadsList(targetPath, format);
-      pushToast(`Exported ${count} URL(s) to .${format}`, "success");
+      pushToast(`${t("toastExportedUrls")}: ${count} (.${format})`, "success");
     } catch (err) {
       pushToast(err instanceof Error ? err.message : String(err), "error");
     }
@@ -602,12 +602,6 @@ export const App: React.FC = () => {
         theme={theme}
         onToggleTheme={handleToggleTheme}
         onOpenAdd={() => {
-          setAddModalYtdlp(false);
-          setAddModalInitialUrl("");
-          setAddModalOpen(true);
-        }}
-        onOpenMedia={() => {
-          setAddModalYtdlp(true);
           setAddModalInitialUrl("");
           setAddModalOpen(true);
         }}
@@ -711,7 +705,7 @@ export const App: React.FC = () => {
           {settings.speedLimitKbps > 0 && (
             <>
               <span>•</span>
-              <span>Limit: {settings.speedLimitKbps} KB/s</span>
+              <span>{t("limitStatusLabel")}: {settings.speedLimitKbps} KB/s</span>
             </>
           )}
         </div>
@@ -733,12 +727,8 @@ export const App: React.FC = () => {
       {/* Modals */}
       <AddDownloadModal
         open={addModalOpen}
-        initialUseYtdlp={addModalYtdlp}
         initialUrl={addModalInitialUrl}
-        defaultSaveDir={settings.defaultSaveDir}
-        defaultConnections={settings.defaultConnections}
         onClose={() => setAddModalOpen(false)}
-        onSubmit={handleAddDownload}
         t={t}
       />
 

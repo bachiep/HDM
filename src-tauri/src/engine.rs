@@ -81,6 +81,100 @@ struct ProbeInfo {
     resumable: bool,
     filename: Option<String>,
     manifest: Option<ManifestKind>,
+    content_type: Option<String>,
+    final_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AdaptivePhase {
+    base_offset: u64,
+    combined_total: Option<u64>,
+    other_track_estimate: Option<u64>,
+}
+
+const NON_HTML_DOWNLOAD_EXTS: &[&str] = &[
+    "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "zst", "iso", "img", "cab", "exe", "msi",
+    "dmg", "pkg", "deb", "rpm", "appimage", "apk", "msix", "pdf", "doc", "docx", "xls", "xlsx",
+    "ppt", "pptx", "epub", "mp4", "mkv", "webm", "avi", "mov", "mp3", "flac", "wav", "torrent",
+    "bin",
+];
+
+const LOGIN_REDIRECT_MARKERS: &[&str] = &[
+    "/login",
+    "/signin",
+    "/auth",
+    "/sso",
+    "/oauth",
+    "/saml",
+    "/cas/login",
+    "accounts.google.com",
+    "login.microsoftonline.com",
+];
+
+fn has_non_html_download_extension(raw: &str) -> bool {
+    let ext = Path::new(raw)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    NON_HTML_DOWNLOAD_EXTS.contains(&ext.as_str())
+}
+
+/// Detects HTML login-page / error-page traps when probing an expected binary/media download.
+pub fn detect_html_warning(
+    request_url: &str,
+    final_url: Option<&str>,
+    filename: Option<&str>,
+    content_type: Option<&str>,
+) -> bool {
+    let Some(ct) = content_type.map(|s| s.to_ascii_lowercase()) else {
+        return false;
+    };
+    let is_html = ct.contains("text/html") || ct.contains("application/xhtml+xml");
+    if !is_html {
+        return false;
+    }
+
+    let filename_has_ext = filename.is_some_and(has_non_html_download_extension);
+    let url_has_ext = Url::parse(request_url)
+        .ok()
+        .and_then(|u| {
+            u.path_segments()
+                .and_then(|mut s| s.rfind(|seg| !seg.is_empty()))
+                .map(has_non_html_download_extension)
+        })
+        .unwrap_or(false);
+
+    let login_redirect = final_url.is_some_and(|fu| {
+        let fu_trim = fu.trim();
+        if fu_trim.eq_ignore_ascii_case(request_url.trim()) {
+            return false;
+        }
+        let fu_lc = fu_trim.to_ascii_lowercase();
+        LOGIN_REDIRECT_MARKERS.iter().any(|m| fu_lc.contains(m))
+    });
+
+    filename_has_ext || url_has_ext || login_redirect
+}
+
+/// Selects the desired output filename when falling back to `yt-dlp`, ensuring `.hdm_<id>_*`
+/// adaptive temp filenames never leak as the yt-dlp target filename.
+pub(crate) fn select_ytdlp_fallback_name(save_path: &Path, item_filename: &str) -> Option<String> {
+    let from_path = save_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && *n != "media_download.mp4" && !n.starts_with(".hdm_"))
+        .map(String::from);
+    if from_path.is_some() {
+        return from_path;
+    }
+    let trimmed = item_filename.trim();
+    if !trimmed.is_empty() && trimmed != "media_download.mp4" && !trimmed.starts_with(".hdm_") {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
 }
 
 /// Redirect policy shared by every HDM HTTP client: max 10 hops, http(s) only,
@@ -885,6 +979,7 @@ pub struct DownloadEngine {
     /// Per-download KB/s overrides (0 / absent = follow the global limit only).
     item_limits: Arc<std::sync::RwLock<HashMap<String, u64>>>,
     item_buckets: Arc<Mutex<HashMap<String, Arc<TokenBucket>>>>,
+    persist_to_disk: bool,
 }
 
 impl DownloadEngine {
@@ -919,6 +1014,32 @@ impl DownloadEngine {
             scheduler_paused: Arc::new(Mutex::new(HashSet::new())),
             item_limits: Arc::new(std::sync::RwLock::new(item_limits)),
             item_buckets: Arc::new(Mutex::new(HashMap::new())),
+            persist_to_disk: true,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn new_for_test() -> Arc<Self> {
+        let loaded_settings = AppSettings::default();
+        let client = build_http_client("", "")
+            .expect("Failed to initialize default reqwest HTTP client");
+        let settings = Arc::new(RwLock::new(loaded_settings));
+        let downloads = Arc::new(RwLock::new(Vec::new()));
+        let rate_limiter = Arc::new(RateLimiter::new(Arc::clone(&settings)));
+
+        Arc::new(Self {
+            downloads,
+            settings,
+            controls: Arc::new(Mutex::new(HashMap::new())),
+            client: std::sync::RwLock::new(client),
+            ephemeral_auth: Arc::new(RwLock::new(HashMap::new())),
+            rate_limiter,
+            app_handle: Arc::new(RwLock::new(None)),
+            speed_tracker: Arc::new(Mutex::new(HashMap::new())),
+            scheduler_paused: Arc::new(Mutex::new(HashSet::new())),
+            item_limits: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            item_buckets: Arc::new(Mutex::new(HashMap::new())),
+            persist_to_disk: false,
         })
     }
 
@@ -1038,8 +1159,10 @@ impl DownloadEngine {
         for item in downloads.iter_mut() {
             if item.status == "downloading" {
                 any_active = true;
-                // Only compute speed from downloaded_size delta for HTTP downloads (yt-dlp sets its own if available)
-                if !item.is_media {
+                if item.status_detail.as_deref() == Some("Muxing Video + Audio...") {
+                    item.speed_bytes_per_sec = 0;
+                    item.eta_seconds = None;
+                } else if !item.is_media || item.direct_url.is_some() {
                     let samples = tracker.entry(item.id.clone()).or_default();
                     let bps =
                         sliding_window_speed(samples, now, item.downloaded_size, SPEED_WINDOW);
@@ -1074,6 +1197,9 @@ impl DownloadEngine {
     }
 
     pub async fn persist_downloads(&self) {
+        if !self.persist_to_disk {
+            return;
+        }
         let mut snapshot = self.downloads.read().await.clone();
         // Security invariant: never persist Authorization credentials to state.json
         for item in &mut snapshot {
@@ -1126,7 +1252,9 @@ impl DownloadEngine {
         new_settings.custom_user_agent = new_settings.custom_user_agent.trim().to_string();
         let rebuilt_client = build_http_client(&new_settings.proxy_url, &new_settings.custom_user_agent)?;
 
-        storage::save_settings(&new_settings)?;
+        if self.persist_to_disk {
+            storage::save_settings(&new_settings)?;
+        }
         {
             let mut c = self.client.write().expect("HTTP client lock poisoned");
             *c = rebuilt_client;
@@ -1314,6 +1442,7 @@ impl DownloadEngine {
             queue_name,
             priority: 0,
             retry_count: 0,
+            status_detail: None,
         };
 
         let id = item.id.clone();
@@ -1424,15 +1553,49 @@ impl DownloadEngine {
             list.remove(pos)
         };
 
-        if delete_file {
-            // Give active handles a brief moment to close on Windows before unlinking
-            let path = PathBuf::from(&removed.save_path);
-            tokio::spawn(async move {
-                for _ in 0..5 {
-                    if !path.exists() {
-                        break;
+        let id_prefix = format!(".hdm_{}_", id);
+        let save_path_buf = PathBuf::from(&removed.save_path);
+        let parent_dir = save_path_buf.parent().map(Path::to_path_buf);
+
+        // Immediate best-effort cleanup of temp files (always) & target file (if delete_file).
+        if delete_file && save_path_buf.exists() {
+            let _ = tokio::fs::remove_file(&save_path_buf).await;
+        }
+        if let Some(ref parent) = parent_dir {
+            if let Ok(mut entries) = tokio::fs::read_dir(parent).await {
+                while let Ok(Some(entry)) = entries.next_entry().await {
+                    if entry.file_name().to_string_lossy().starts_with(&id_prefix) {
+                        let _ = tokio::fs::remove_file(entry.path()).await;
                     }
-                    if tokio::fs::remove_file(&path).await.is_ok() {
+                }
+            }
+        }
+
+        // Retry asynchronously on Windows in case worker handles take a moment to drop.
+        if let Some(parent) = parent_dir {
+            let path_to_del = if delete_file {
+                Some(save_path_buf)
+            } else {
+                None
+            };
+            tokio::spawn(async move {
+                for attempt in 0..5 {
+                    let mut remaining = false;
+                    if let Some(ref path) = path_to_del {
+                        if path.exists() && tokio::fs::remove_file(path).await.is_err() {
+                            remaining = true;
+                        }
+                    }
+                    if let Ok(mut entries) = tokio::fs::read_dir(&parent).await {
+                        while let Ok(Some(entry)) = entries.next_entry().await {
+                            if entry.file_name().to_string_lossy().starts_with(&id_prefix)
+                                && tokio::fs::remove_file(entry.path()).await.is_err()
+                            {
+                                remaining = true;
+                            }
+                        }
+                    }
+                    if !remaining || attempt == 4 {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(120)).await;
@@ -2027,33 +2190,97 @@ impl DownloadEngine {
                     // Use ONLY yt-dlp's exact signed http_headers (never mix browser Referer/Cookie -> avoids 403!).
                     let video_stream = resolved.video;
                     let desired_filename = sanitize_filename(&format!("{}.mp4", resolved.title));
-                    let (final_name, final_path) =
-                        resolve_unique_save_path(&save_dir, &desired_filename, &existing_paths);
                     let video_tmp = save_dir.join(format!(".hdm_{}_v.{}", id, video_stream.ext));
                     let audio_tmp = save_dir.join(format!(".hdm_{}_a.{}", id, audio_stream.ext));
+                    let video_done_marker = save_dir.join(format!(".hdm_{}_v.done", id));
+
+                    let (existing_save_path, existing_name) = {
+                        let list = self.downloads.read().await;
+                        list.iter()
+                            .find(|d| d.id == id)
+                            .map(|d| (d.save_path.clone(), d.filename.clone()))
+                            .unwrap_or_default()
+                    };
+                    let already_in_adaptive = existing_save_path
+                        == video_tmp.to_string_lossy().as_ref()
+                        || existing_save_path == audio_tmp.to_string_lossy().as_ref();
+                    let (final_name, final_path) = if already_in_adaptive && !existing_name.is_empty()
+                    {
+                        (existing_name.clone(), save_dir.join(&existing_name))
+                    } else {
+                        resolve_unique_save_path(&save_dir, &desired_filename, &existing_paths)
+                    };
 
                     let v_headers = if video_stream.headers.is_empty() {
                         None
                     } else {
                         Some(video_stream.headers)
                     };
-                    {
-                        let mut list = self.downloads.write().await;
-                        if let Some(item) = list.iter_mut().find(|d| d.id == id) {
-                            item.filename = final_name.clone();
-                            item.save_path = video_tmp.to_string_lossy().to_string();
-                            item.connections = target_conns;
-                            item.direct_url = Some(video_stream.url.clone());
-                            item.headers = v_headers;
-                        }
-                    }
-                    self.persist_downloads().await;
-                    self.emit_downloads().await;
 
-                    let v_outcome = self.run_http_download(id, control_rx.clone()).await;
+                    let video_already_done = video_done_marker.exists()
+                        && tokio::fs::metadata(&video_tmp)
+                            .await
+                            .is_ok_and(|m| m.is_file() && m.len() > 0);
+
+                    let v_outcome = if video_already_done {
+                        Ok(ControlSignal::Run)
+                    } else {
+                        let combined_video_total = match (video_stream.filesize, audio_stream.filesize)
+                        {
+                            (Some(v), Some(a)) => Some(v.saturating_add(a)),
+                            (Some(v), None) => Some(v),
+                            _ => None,
+                        };
+                        {
+                            let mut list = self.downloads.write().await;
+                            if let Some(item) = list.iter_mut().find(|d| d.id == id) {
+                                let resuming_video = item.save_path
+                                    == video_tmp.to_string_lossy().as_ref()
+                                    && item.resumable
+                                    && !item.chunks.is_empty()
+                                    && video_tmp.exists();
+                                item.filename = final_name.clone();
+                                item.connections = target_conns;
+                                item.direct_url = Some(video_stream.url.clone());
+                                item.headers = v_headers;
+                                item.status_detail = None;
+                                if !resuming_video {
+                                    item.save_path = video_tmp.to_string_lossy().to_string();
+                                    item.chunks.clear();
+                                    item.downloaded_size = 0;
+                                    item.total_size = combined_video_total;
+                                    item.resumable = false;
+                                }
+                            }
+                        }
+                        self.persist_downloads().await;
+                        self.emit_downloads().await;
+
+                        self.run_http_download_with_phase(
+                            id,
+                            control_rx.clone(),
+                            Some(AdaptivePhase {
+                                base_offset: 0,
+                                combined_total: combined_video_total,
+                                other_track_estimate: audio_stream.filesize,
+                            }),
+                        )
+                        .await
+                    };
+
                     match v_outcome {
                         Ok(ControlSignal::Run) => {
-                            // Download audio track via multi-connection HTTP Range
+                            if !video_already_done {
+                                let _ = tokio::fs::write(&video_done_marker, b"done").await;
+                            }
+                            let v_actual = tokio::fs::metadata(&video_tmp)
+                                .await
+                                .map(|m| m.len())
+                                .unwrap_or(0);
+                            let combined_audio_total =
+                                Some(v_actual.saturating_add(audio_stream.filesize.unwrap_or(0)));
+
+                            // Download audio track via multi-connection HTTP Range, preserving partial audio on resume
                             let a_headers = if audio_stream.headers.is_empty() {
                                 None
                             } else {
@@ -2062,18 +2289,53 @@ impl DownloadEngine {
                             {
                                 let mut list = self.downloads.write().await;
                                 if let Some(item) = list.iter_mut().find(|d| d.id == id) {
-                                    item.save_path = audio_tmp.to_string_lossy().to_string();
+                                    let resuming_audio = item.save_path
+                                        == audio_tmp.to_string_lossy().as_ref()
+                                        && item.resumable
+                                        && !item.chunks.is_empty()
+                                        && audio_tmp.exists();
+                                    item.filename = final_name.clone();
+                                    item.connections = target_conns;
                                     item.direct_url = Some(audio_stream.url.clone());
-                                    item.chunks.clear();
-                                    item.downloaded_size = 0;
-                                    item.total_size = audio_stream.filesize;
                                     item.headers = a_headers;
+                                    item.status_detail = None;
+                                    if !resuming_audio {
+                                        item.save_path = audio_tmp.to_string_lossy().to_string();
+                                        item.chunks.clear();
+                                        item.downloaded_size = v_actual;
+                                        item.total_size = combined_audio_total;
+                                        item.resumable = false;
+                                    }
                                 }
                             }
+                            self.persist_downloads().await;
                             self.emit_downloads().await;
 
-                            match self.run_http_download(id, control_rx.clone()).await {
+                            match self
+                                .run_http_download_with_phase(
+                                    id,
+                                    control_rx.clone(),
+                                    Some(AdaptivePhase {
+                                        base_offset: v_actual,
+                                        combined_total: combined_audio_total,
+                                        other_track_estimate: None,
+                                    }),
+                                )
+                                .await
+                            {
                                 Ok(ControlSignal::Run) => {
+                                    // Signal FFmpeg muxing phase in UI
+                                    {
+                                        let mut list = self.downloads.write().await;
+                                        if let Some(item) = list.iter_mut().find(|d| d.id == id) {
+                                            item.status_detail =
+                                                Some("Muxing Video + Audio...".to_string());
+                                            item.speed_bytes_per_sec = 0;
+                                            item.eta_seconds = None;
+                                        }
+                                    }
+                                    self.emit_downloads().await;
+
                                     // Fast mux Video + Audio -> final .mp4
                                     let mut ff = tokio::process::Command::new(&ffmpeg_exe);
                                     ff.arg("-y")
@@ -2103,15 +2365,29 @@ impl DownloadEngine {
                                         ff.creation_flags(CREATE_NO_WINDOW);
                                     }
 
-                                    let ff_out = ff
-                                        .output()
-                                        .await
-                                        .map_err(|e| format!("Failed spawning ffmpeg mux: {}", e))?;
+                                    let ff_out = ff.output().await;
                                     let _ = tokio::fs::remove_file(&video_tmp).await;
                                     let _ = tokio::fs::remove_file(&audio_tmp).await;
+                                    let _ = tokio::fs::remove_file(&video_done_marker).await;
+
+                                    let ff_out = match ff_out {
+                                        Ok(o) => o,
+                                        Err(e) => {
+                                            let mut list = self.downloads.write().await;
+                                            if let Some(item) = list.iter_mut().find(|d| d.id == id)
+                                            {
+                                                item.status_detail = None;
+                                            }
+                                            return Err(format!("Failed spawning ffmpeg mux: {}", e));
+                                        }
+                                    };
 
                                     if !ff_out.status.success() {
                                         let _ = tokio::fs::remove_file(&final_path).await;
+                                        let mut list = self.downloads.write().await;
+                                        if let Some(item) = list.iter_mut().find(|d| d.id == id) {
+                                            item.status_detail = None;
+                                        }
                                         return Err(format!(
                                             "FFmpeg mux failed: {}",
                                             String::from_utf8_lossy(&ff_out.stderr).trim()
@@ -2123,6 +2399,10 @@ impl DownloadEngine {
                                         .map(|m| m.len())
                                         .unwrap_or(0);
                                     if final_len == 0 {
+                                        let mut list = self.downloads.write().await;
+                                        if let Some(item) = list.iter_mut().find(|d| d.id == id) {
+                                            item.status_detail = None;
+                                        }
                                         return Err("Muxed output file is empty (0 bytes)".to_string());
                                     }
 
@@ -2136,24 +2416,32 @@ impl DownloadEngine {
                                             item.resumable = true;
                                             item.is_media = false;
                                             item.direct_url = None;
+                                            item.status_detail = None;
                                         }
                                     }
                                     self.persist_downloads().await;
                                     self.emit_downloads().await;
                                     return Ok(ControlSignal::Run);
                                 }
+                                Ok(ControlSignal::Pause) => {
+                                    // Preserve video_tmp, audio_tmp, and video_done_marker for seamless resume
+                                    return Ok(ControlSignal::Pause);
+                                }
                                 Ok(sig) => {
                                     let _ = tokio::fs::remove_file(&video_tmp).await;
                                     let _ = tokio::fs::remove_file(&audio_tmp).await;
+                                    let _ = tokio::fs::remove_file(&video_done_marker).await;
                                     return Ok(sig);
                                 }
                                 Err(_) => {
                                     let _ = tokio::fs::remove_file(&video_tmp).await;
                                     let _ = tokio::fs::remove_file(&audio_tmp).await;
+                                    let _ = tokio::fs::remove_file(&video_done_marker).await;
                                     let mut list = self.downloads.write().await;
                                     if let Some(item) = list.iter_mut().find(|d| d.id == id) {
                                         item.save_path = final_path.to_string_lossy().to_string();
                                         item.direct_url = None;
+                                        item.status_detail = None;
                                         item.chunks.clear();
                                         item.downloaded_size = 0;
                                         item.headers = headers.clone();
@@ -2161,14 +2449,25 @@ impl DownloadEngine {
                                 }
                             }
                         }
-                        Ok(sig) => return Ok(sig),
+                        Ok(ControlSignal::Pause) => {
+                            // Preserve video_tmp for resume
+                            return Ok(ControlSignal::Pause);
+                        }
+                        Ok(sig) => {
+                            let _ = tokio::fs::remove_file(&video_tmp).await;
+                            let _ = tokio::fs::remove_file(&audio_tmp).await;
+                            let _ = tokio::fs::remove_file(&video_done_marker).await;
+                            return Ok(sig);
+                        }
                         Err(_) => {
                             // Direct HTTP rejected (e.g. expired/403 token) -> cleanly fall back to yt-dlp
                             let _ = tokio::fs::remove_file(&video_tmp).await;
+                            let _ = tokio::fs::remove_file(&video_done_marker).await;
                             let mut list = self.downloads.write().await;
                             if let Some(item) = list.iter_mut().find(|d| d.id == id) {
                                 item.save_path = final_path.to_string_lossy().to_string();
                                 item.direct_url = None;
+                                item.status_detail = None;
                                 item.chunks.clear();
                                 item.downloaded_size = 0;
                                 item.headers = headers.clone();
@@ -2179,13 +2478,15 @@ impl DownloadEngine {
             }
         }
 
-        // If user explicitly provided a filename other than placeholder `media_download.mp4`, pass it;
-        // otherwise let yt-dlp name it cleanly from media title.
-        let desired_name = save_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .filter(|&n| n != "media_download.mp4")
-            .map(String::from);
+        let desired_name = {
+            let list = self.downloads.read().await;
+            let (cur_save_path, cur_filename) = list
+                .iter()
+                .find(|d| d.id == id)
+                .map(|d| (PathBuf::from(&d.save_path), d.filename.clone()))
+                .unwrap_or_else(|| (save_path.clone(), String::new()));
+            select_ytdlp_fallback_name(&cur_save_path, &cur_filename)
+        };
 
         let downloads_ref = Arc::clone(&self.downloads);
         let id_owned = id.to_string();
@@ -2690,10 +2991,14 @@ impl DownloadEngine {
         let mut resumable = false;
         let mut filename: Option<String> = None;
         let mut manifest: Option<ManifestKind> = None;
+        let mut content_type: Option<String> = None;
+        let mut final_url: Option<String> = None;
 
         if let Ok(resp) = head_res {
             if resp.status().is_success() {
+                final_url = Some(resp.url().to_string());
                 if let Some(ct) = resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
+                    content_type = Some(ct.to_string());
                     manifest = media_parser::manifest_kind_from_content_type(ct);
                 }
                 if let Some(cl) = resp
@@ -2732,6 +3037,7 @@ impl DownloadEngine {
 
             if let Ok(resp) = client.get(url).headers(range_headers).send().await {
                 let status = resp.status();
+                final_url = Some(resp.url().to_string());
                 if status == reqwest::StatusCode::PARTIAL_CONTENT {
                     resumable = true;
                     if let Some(cr) = resp
@@ -2765,8 +3071,9 @@ impl DownloadEngine {
                         filename = parse_content_disposition_filename(cd);
                     }
                 }
-                if manifest.is_none() {
-                    if let Some(ct) = resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
+                if let Some(ct) = resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
+                    content_type = Some(ct.to_string());
+                    if manifest.is_none() {
                         manifest = media_parser::manifest_kind_from_content_type(ct);
                     }
                 }
@@ -2778,6 +3085,8 @@ impl DownloadEngine {
             resumable,
             filename,
             manifest,
+            content_type,
+            final_url,
         })
     }
 
@@ -2785,6 +3094,16 @@ impl DownloadEngine {
         self: &Arc<Self>,
         id: &str,
         control_rx: watch::Receiver<ControlSignal>,
+    ) -> Result<ControlSignal, String> {
+        self.run_http_download_with_phase(id, control_rx, None)
+            .await
+    }
+
+    async fn run_http_download_with_phase(
+        self: &Arc<Self>,
+        id: &str,
+        control_rx: watch::Receiver<ControlSignal>,
+        adaptive: Option<AdaptivePhase>,
     ) -> Result<ControlSignal, String> {
         let item_snapshot = {
             self.downloads
@@ -2816,6 +3135,14 @@ impl DownloadEngine {
             .await;
 
         let (save_path, total_size, resumable, chunks) = if is_resuming {
+            let chunk_sum: u64 = item_snapshot.chunks.iter().map(|c| c.downloaded).sum();
+            let base = adaptive.map_or(0, |p| p.base_offset);
+            {
+                let mut list = self.downloads.write().await;
+                if let Some(item) = list.iter_mut().find(|d| d.id == id) {
+                    item.downloaded_size = base.saturating_add(chunk_sum);
+                }
+            }
             (
                 PathBuf::from(&item_snapshot.save_path),
                 item_snapshot.total_size,
@@ -2836,24 +3163,26 @@ impl DownloadEngine {
             let mut updated_filename = item_snapshot.filename.clone();
 
             // If server returned a Content-Disposition filename and user had generic fallback, adopt it
-            if let Some(server_name) = probe.filename {
-                if item_snapshot.filename == "download.bin" {
-                    let parent = updated_save_path
-                        .parent()
-                        .map(Path::to_path_buf)
-                        .unwrap_or_else(|| PathBuf::from("."));
-                    let existing_paths: Vec<String> = self
-                        .downloads
-                        .read()
-                        .await
-                        .iter()
-                        .filter(|d| d.id != id)
-                        .map(|d| d.save_path.clone())
-                        .collect();
-                    let (new_name, new_path) =
-                        resolve_unique_save_path(&parent, &server_name, &existing_paths);
-                    updated_filename = new_name;
-                    updated_save_path = new_path;
+            if adaptive.is_none() {
+                if let Some(server_name) = probe.filename {
+                    if item_snapshot.filename == "download.bin" {
+                        let parent = updated_save_path
+                            .parent()
+                            .map(Path::to_path_buf)
+                            .unwrap_or_else(|| PathBuf::from("."));
+                        let existing_paths: Vec<String> = self
+                            .downloads
+                            .read()
+                            .await
+                            .iter()
+                            .filter(|d| d.id != id)
+                            .map(|d| d.save_path.clone())
+                            .collect();
+                        let (new_name, new_path) =
+                            resolve_unique_save_path(&parent, &server_name, &existing_paths);
+                        updated_filename = new_name;
+                        updated_save_path = new_path;
+                    }
                 }
             }
 
@@ -2908,14 +3237,28 @@ impl DownloadEngine {
                 }
             };
 
+            let effective_total = match adaptive {
+                Some(phase) => match probe.total_size {
+                    Some(track_sz) => Some(
+                        phase
+                            .base_offset
+                            .saturating_add(track_sz)
+                            .saturating_add(phase.other_track_estimate.unwrap_or(0)),
+                    ),
+                    None => phase.combined_total,
+                },
+                None => probe.total_size,
+            };
+            let base_offset = adaptive.map_or(0, |p| p.base_offset);
+
             {
                 let mut list = self.downloads.write().await;
                 if let Some(item) = list.iter_mut().find(|d| d.id == id) {
                     item.filename = updated_filename.clone();
                     item.save_path = updated_save_path.to_string_lossy().to_string();
-                    item.total_size = probe.total_size;
+                    item.total_size = effective_total;
                     item.resumable = probe.resumable && probe.total_size.is_some();
-                    item.downloaded_size = 0;
+                    item.downloaded_size = base_offset;
                     item.chunks = new_chunks.clone();
                 }
             }
@@ -2946,6 +3289,7 @@ impl DownloadEngine {
                 &effective_url,
                 effective_headers.as_ref(),
                 &save_path,
+                adaptive.map_or(0, |p| p.base_offset),
                 control_rx,
             )
             .await
@@ -2968,10 +3312,10 @@ impl DownloadEngine {
             };
         let probe = self.probe_url(&target_url, headers).await?;
         let is_gdrive = gdrive::extract_gdrive_file_id(parsed.as_str()).is_some();
-        let filename = probe
-            .filename
-            .map(|s| sanitize_filename(&s))
-            .or(gdrive_name)
+        let probe_filename = probe.filename.map(|s| sanitize_filename(&s));
+        let filename = probe_filename
+            .clone()
+            .or(gdrive_name.clone())
             .or_else(|| {
                 if is_gdrive {
                     None
@@ -2981,12 +3325,25 @@ impl DownloadEngine {
             })
             .unwrap_or_else(|| "download.bin".to_string());
         let category = categorize_filename(&filename);
+        let warning_filename = probe_filename.as_deref().or(gdrive_name.as_deref());
+        let is_html_warning = detect_html_warning(
+            parsed.as_str(),
+            probe.final_url.as_deref(),
+            warning_filename,
+            probe.content_type.as_deref(),
+        ) || detect_html_warning(
+            &target_url,
+            probe.final_url.as_deref(),
+            warning_filename,
+            probe.content_type.as_deref(),
+        );
         Ok(ProbeUrlResult {
             url: parsed.to_string(),
             filename,
             total_size: probe.total_size,
             resumable: probe.resumable,
             category,
+            is_html_warning,
         })
     }
 
@@ -3371,6 +3728,7 @@ impl DownloadEngine {
         url: &str,
         headers: Option<&HashMap<String, String>>,
         save_path: &Path,
+        base_offset: u64,
         mut control_rx: watch::Receiver<ControlSignal>,
     ) -> Result<ControlSignal, String> {
         self.update_chunk_state(download_id, 0, 0, "active").await;
@@ -3442,7 +3800,7 @@ impl DownloadEngine {
             let mut list = self.downloads.write().await;
             if let Some(item) = list.iter_mut().find(|d| d.id == download_id) {
                 if item.total_size.is_none() {
-                    item.total_size = Some(total_written);
+                    item.total_size = Some(base_offset.saturating_add(total_written));
                 }
                 if let Some(c) = item.chunks.first_mut() {
                     c.end = total_written.saturating_sub(1);
@@ -3697,7 +4055,7 @@ mod tests {
         let temp_dir = std::env::temp_dir().join(format!("hdm_hls_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&temp_dir).unwrap();
 
-        let engine = DownloadEngine::new();
+        let engine = DownloadEngine::new_for_test();
         let added = engine
             .add_download(AddDownloadRequest {
                 url: format!("http://{}/master.m3u8", addr),
@@ -3749,7 +4107,7 @@ mod tests {
         let temp_dir = std::env::temp_dir().join(format!("hdm_dash_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&temp_dir).unwrap();
 
-        let engine = DownloadEngine::new();
+        let engine = DownloadEngine::new_for_test();
         let added = engine
             .add_download(AddDownloadRequest {
                 url: format!("http://{}/stream.mpd", addr),
@@ -3864,7 +4222,7 @@ mod tests {
         let temp_dir = std::env::temp_dir().join(format!("hdm_refresh_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&temp_dir).unwrap();
 
-        let engine = DownloadEngine::new();
+        let engine = DownloadEngine::new_for_test();
         let added = engine
             .add_download(AddDownloadRequest {
                 url: format!("http://{}/file.bin?token=OLD", slow_addr),
@@ -4005,7 +4363,7 @@ mod tests {
 
         let temp_dir = std::env::temp_dir().join(format!("hdm_pauseall_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&temp_dir).unwrap();
-        let engine = DownloadEngine::new();
+        let engine = DownloadEngine::new_for_test();
         let mut ids = Vec::new();
         for n in 0..2 {
             let it = engine
@@ -4144,7 +4502,7 @@ mod tests {
         let temp_dir = std::env::temp_dir().join(format!("hdm_pause_e2e_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&temp_dir).unwrap();
 
-        let engine = DownloadEngine::new();
+        let engine = DownloadEngine::new_for_test();
         let req = AddDownloadRequest {
             url: format!("http://{}/pause_resume.bin", addr),
             filename: Some("pause_resume.bin".to_string()),
@@ -4296,7 +4654,7 @@ mod tests {
         let temp_dir = std::env::temp_dir().join(format!("hdm_e2e_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&temp_dir).unwrap();
 
-        let engine = DownloadEngine::new();
+        let engine = DownloadEngine::new_for_test();
         let req = AddDownloadRequest {
             url: format!("http://{}/e2e_test.bin", addr),
             filename: Some("e2e_test.bin".to_string()),
@@ -4428,7 +4786,7 @@ mod tests {
         let temp_dir = std::env::temp_dir().join(format!("hdm_200_corrupt_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&temp_dir).unwrap();
 
-        let engine = DownloadEngine::new();
+        let engine = DownloadEngine::new_for_test();
         let req = AddDownloadRequest {
             url: format!("http://{}/bad_range.bin", addr),
             filename: Some("bad_range.bin".to_string()),
@@ -4519,7 +4877,7 @@ mod tests {
         let temp_dir = std::env::temp_dir().join(format!("hdm_chunked_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&temp_dir).unwrap();
 
-        let engine = DownloadEngine::new();
+        let engine = DownloadEngine::new_for_test();
         let req1 = AddDownloadRequest {
             url: format!("http://{}/stream.bin", addr),
             filename: Some("dup_test.bin".to_string()),
@@ -4591,7 +4949,7 @@ mod tests {
         let temp_dir = std::env::temp_dir().join(format!("hdm_race_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&temp_dir).unwrap();
 
-        let engine = DownloadEngine::new();
+        let engine = DownloadEngine::new_for_test();
         let req = AddDownloadRequest {
             url: format!("http://{}/race.bin", addr),
             filename: Some("race.bin".to_string()),
@@ -4706,7 +5064,7 @@ mod tests {
 
         let temp_dir = std::env::temp_dir().join(format!("hdm_steal_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&temp_dir).unwrap();
-        let engine = DownloadEngine::new();
+        let engine = DownloadEngine::new_for_test();
         let url = format!("http://{}/steal_test.iso", addr);
 
         // 1. Verify probe_url_info (for IDM Download File Info dialog)
@@ -4892,7 +5250,7 @@ mod tests {
     async fn test_queue_start_stop_and_priority_reorder() {
         let dir = std::env::temp_dir().join(format!("hdm_q_test_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let engine = DownloadEngine::new();
+        let engine = DownloadEngine::new_for_test();
 
         let first = engine
             .add_download(AddDownloadRequest {
@@ -5002,7 +5360,7 @@ https://example.com/file2.iso
 
         let dir = std::env::temp_dir().join(format!("hdm_auth_test_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let engine = DownloadEngine::new();
+        let engine = DownloadEngine::new_for_test();
         let item = engine
             .add_download(AddDownloadRequest {
                 url: "http://127.0.0.1:9/protected.bin".to_string(),
@@ -5040,7 +5398,7 @@ https://example.com/file2.iso
         let disk_file = dir.join("finished.bin");
         std::fs::write(&disk_file, b"keep me on disk").unwrap();
 
-        let engine = DownloadEngine::new();
+        let engine = DownloadEngine::new_for_test();
         let paused_item = engine
             .add_download(AddDownloadRequest {
                 url: "http://127.0.0.1:9/active.bin".to_string(),
@@ -5083,5 +5441,271 @@ https://example.com/file2.iso
 
         let _ = engine.cancel_download(&paused_item.id, true).await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_detect_html_warning_and_probe_url_info() {
+        assert!(detect_html_warning(
+            "https://canvas.example.edu/files/123/download",
+            Some("https://canvas.example.edu/login/oauth2/auth"),
+            Some("lecture.pdf"),
+            Some("text/html; charset=utf-8"),
+        ));
+        assert!(detect_html_warning(
+            "https://example.com/app-setup.exe",
+            None,
+            None,
+            Some("application/xhtml+xml"),
+        ));
+        // Normal webpage is NOT an HTML trap
+        assert!(!detect_html_warning(
+            "https://example.com/docs/index.html",
+            Some("https://example.com/docs/index.html"),
+            Some("index.html"),
+            Some("text/html"),
+        ));
+        // Real binary MIME is NOT an HTML trap
+        assert!(!detect_html_warning(
+            "https://example.com/archive.zip",
+            None,
+            Some("archive.zip"),
+            Some("application/zip"),
+        ));
+
+        // Live server probe returning text/html for an .exe request
+        let mut routes: StaticRoutes = HashMap::new();
+        routes.insert(
+            "/installer.exe".to_string(),
+            ("text/html; charset=utf-8".to_string(), b"<html><body>Sign in</body></html>".to_vec()),
+        );
+        routes.insert(
+            "/".to_string(),
+            ("text/html; charset=utf-8".to_string(), b"<html><body>Home</body></html>".to_vec()),
+        );
+        let (addr, server) = spawn_static_server(routes).await;
+        let engine = DownloadEngine::new_for_test();
+        let res = engine
+            .probe_url_info(&format!("http://{}/installer.exe", addr), None)
+            .await
+            .unwrap();
+        assert!(res.is_html_warning);
+        assert_eq!(res.filename, "installer.exe");
+
+        // Bare root HTML page must NOT trigger false-positive is_html_warning via synthetic "download.bin"
+        let root_res = engine
+            .probe_url_info(&format!("http://{}/", addr), None)
+            .await
+            .unwrap();
+        assert!(!root_res.is_html_warning);
+        assert_eq!(root_res.filename, "download.bin");
+        server.abort();
+
+        // Fallback desired_name must prefer item.filename over adaptive .hdm_<id>_* temp paths
+        assert_eq!(
+            select_ytdlp_fallback_name(
+                Path::new(r"C:\Downloads\.hdm_abc123_v.mp4"),
+                "My Video.mp4"
+            ),
+            Some("My Video.mp4".to_string())
+        );
+        assert_eq!(
+            select_ytdlp_fallback_name(
+                Path::new(r"C:\Downloads\media_download.mp4"),
+                "media_download.mp4"
+            ),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn test_adaptive_phase_progress_metrics_and_cancel_cleanup() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let video_data: Vec<u8> = (0..(128 * 1024)).map(|i| (i % 251) as u8).collect();
+        let audio_data: Vec<u8> = (0..(64 * 1024)).map(|i| ((i * 3) % 251) as u8).collect();
+        let v_arc = Arc::new(video_data.clone());
+        let a_arc = Arc::new(audio_data.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let v = Arc::clone(&v_arc);
+                let a = Arc::clone(&a_arc);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let first = req.lines().next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("GET");
+                    let path = parts.next().unwrap_or("/");
+                    let body = if path == "/video" { &v } else { &a };
+                    let range_hdr = req
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                        .map(|l| l.to_string());
+
+                    if method == "HEAD" {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = socket.write_all(hdr.as_bytes()).await;
+                    } else if let Some(rh) = range_hdr {
+                        let spec = rh.split(':').nth(1).unwrap_or("").trim();
+                        let range_part = spec.strip_prefix("bytes=").unwrap_or("0-0");
+                        let (s_str, e_str) = range_part.split_once('-').unwrap_or(("0", ""));
+                        let s: usize = s_str.parse().unwrap_or(0);
+                        let e: usize = e_str
+                            .parse()
+                            .unwrap_or(body.len() - 1)
+                            .min(body.len() - 1);
+                        let slice = &body[s..=e];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            s,
+                            e,
+                            body.len(),
+                            slice.len()
+                        );
+                        let _ = socket.write_all(hdr.as_bytes()).await;
+                        let _ = socket.write_all(slice).await;
+                    } else {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = socket.write_all(hdr.as_bytes()).await;
+                        let _ = socket.write_all(body).await;
+                    }
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("hdm_adaptive_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = DownloadEngine::new_for_test();
+
+        let item = engine
+            .add_download(AddDownloadRequest {
+                url: format!("http://{}/watch?v=test", addr),
+                filename: Some("clip.mp4".to_string()),
+                save_dir: Some(dir.to_string_lossy().to_string()),
+                connections: Some(2),
+                use_ytdlp: Some(false),
+                start_paused: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let video_tmp = dir.join(format!(".hdm_{}_v.mp4", item.id));
+        let audio_tmp = dir.join(format!(".hdm_{}_a.m4a", item.id));
+        let video_done = dir.join(format!(".hdm_{}_v.done", item.id));
+        let combined_total = (video_data.len() + audio_data.len()) as u64;
+
+        // Simulate video phase
+        {
+            let mut list = engine.downloads.write().await;
+            let it = list.iter_mut().find(|d| d.id == item.id).unwrap();
+            it.is_media = true;
+            it.status = "downloading".to_string();
+            it.save_path = video_tmp.to_string_lossy().to_string();
+            it.direct_url = Some(format!("http://{}/video", addr));
+            it.total_size = Some(combined_total);
+        }
+        let (_tx, rx) = watch::channel(ControlSignal::Run);
+        let sig_v = engine
+            .run_http_download_with_phase(
+                &item.id,
+                rx,
+                Some(AdaptivePhase {
+                    base_offset: 0,
+                    combined_total: Some(combined_total),
+                    other_track_estimate: Some(audio_data.len() as u64),
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sig_v, ControlSignal::Run);
+        tokio::fs::write(&video_done, b"done").await.unwrap();
+
+        let after_v = engine.get_downloads().await.into_iter().find(|d| d.id == item.id).unwrap();
+        assert_eq!(after_v.downloaded_size, video_data.len() as u64);
+        assert_eq!(after_v.total_size, Some(combined_total));
+
+        // Transition to audio phase and verify downloaded_size does NOT reset to 0
+        {
+            let mut list = engine.downloads.write().await;
+            let it = list.iter_mut().find(|d| d.id == item.id).unwrap();
+            it.save_path = audio_tmp.to_string_lossy().to_string();
+            it.direct_url = Some(format!("http://{}/audio", addr));
+            it.chunks.clear();
+            it.downloaded_size = video_data.len() as u64;
+            it.resumable = false;
+        }
+        let (_tx2, rx2) = watch::channel(ControlSignal::Run);
+        let sig_a = engine
+            .run_http_download_with_phase(
+                &item.id,
+                rx2,
+                Some(AdaptivePhase {
+                    base_offset: video_data.len() as u64,
+                    combined_total: Some(combined_total),
+                    other_track_estimate: None,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sig_a, ControlSignal::Run);
+
+        let after_a = engine.get_downloads().await.into_iter().find(|d| d.id == item.id).unwrap();
+        assert_eq!(after_a.downloaded_size, combined_total);
+        assert_eq!(after_a.total_size, Some(combined_total));
+
+        // Verify update_live_metrics computes speed when is_media && direct_url.is_some(),
+        // and clears speed/ETA during Muxing status.
+        {
+            let mut tracker = engine.speed_tracker.lock().await;
+            let mut q = VecDeque::new();
+            q.push_back((Instant::now() - Duration::from_millis(500), video_data.len() as u64));
+            tracker.insert(item.id.clone(), q);
+        }
+        assert!(engine.update_live_metrics().await);
+        let mid_metrics = engine.get_downloads().await.into_iter().find(|d| d.id == item.id).unwrap();
+        assert!(mid_metrics.speed_bytes_per_sec > 0);
+
+        {
+            let mut list = engine.downloads.write().await;
+            let it = list.iter_mut().find(|d| d.id == item.id).unwrap();
+            it.status_detail = Some("Muxing Video + Audio...".to_string());
+        }
+        assert!(engine.update_live_metrics().await);
+        let mux_metrics = engine.get_downloads().await.into_iter().find(|d| d.id == item.id).unwrap();
+        assert_eq!(mux_metrics.speed_bytes_per_sec, 0);
+        assert_eq!(mux_metrics.eta_seconds, None);
+
+        // cancel_download(id, false) must still delete .hdm_<id>_* temp files!
+        assert!(video_tmp.exists());
+        assert!(audio_tmp.exists());
+        assert!(video_done.exists());
+        engine.cancel_download(&item.id, false).await.unwrap();
+        assert!(!video_tmp.exists());
+        assert!(!audio_tmp.exists());
+        assert!(!video_done.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        srv.abort();
     }
 }

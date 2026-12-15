@@ -5,12 +5,19 @@
 
 use crate::models::IncomingBrowserDownload;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 use tokio::sync::RwLock;
 use uuid::Uuid;
+
+static POOL_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 pub struct PromptStore {
     inner: RwLock<HashMap<String, IncomingBrowserDownload>>,
+    active_windows: RwLock<HashMap<String, String>>,
+    standby_label: Mutex<Option<String>>,
+    standby_ready: AtomicBool,
 }
 
 impl PromptStore {
@@ -30,7 +37,86 @@ impl PromptStore {
     }
 
     pub async fn remove(&self, id: &str) -> bool {
+        self.active_windows.write().await.remove(id);
         self.inner.write().await.remove(id).is_some()
+    }
+
+    pub async fn set_window_label(&self, id: &str, label: String) {
+        self.active_windows
+            .write()
+            .await
+            .insert(id.to_string(), label);
+    }
+
+    pub async fn window_label(&self, id: &str) -> Option<String> {
+        self.active_windows.read().await.get(id).cloned()
+    }
+
+    pub async fn remove_by_label(&self, label: &str) -> Option<String> {
+        let mut windows = self.active_windows.write().await;
+        let matched_id = windows
+            .iter()
+            .find(|(_, v)| v.as_str() == label)
+            .map(|(k, _)| k.clone());
+        if let Some(ref id) = matched_id {
+            windows.remove(id);
+            drop(windows);
+            self.inner.write().await.remove(id);
+            return matched_id;
+        }
+        drop(windows);
+        if let Some(raw_id) = label.strip_prefix("confirm-") {
+            if !raw_id.starts_with("pool-") && self.inner.write().await.remove(raw_id).is_some() {
+                return Some(raw_id.to_string());
+            }
+        }
+        None
+    }
+
+    /// Atomically reserves the standby slot if empty and returns the new `confirm-pool-<n>` label.
+    pub fn try_reserve_standby(&self) -> Option<String> {
+        let mut guard = self.standby_label.lock().unwrap();
+        if guard.is_some() {
+            return None;
+        }
+        let n = POOL_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
+        let label = format!("confirm-pool-{}", n);
+        self.standby_ready.store(false, Ordering::Release);
+        *guard = Some(label.clone());
+        Some(label)
+    }
+
+    pub fn mark_standby_ready(&self, label: &str) -> bool {
+        let guard = self.standby_label.lock().unwrap();
+        if guard.as_deref() == Some(label) {
+            self.standby_ready.store(true, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn take_ready_standby(&self) -> Option<String> {
+        let mut guard = self.standby_label.lock().unwrap();
+        if self.standby_ready.swap(false, Ordering::AcqRel) {
+            guard.take()
+        } else {
+            None
+        }
+    }
+
+    pub fn clear_standby_if_matches(&self, label: &str) {
+        let mut guard = self.standby_label.lock().unwrap();
+        if guard.as_deref() == Some(label) {
+            self.standby_ready.store(false, Ordering::Release);
+            *guard = None;
+        }
+    }
+
+    pub fn take_standby_label(&self) -> Option<String> {
+        let mut guard = self.standby_label.lock().unwrap();
+        self.standby_ready.store(false, Ordering::Release);
+        guard.take()
     }
 
     pub async fn find_by_url(&self, url: &str) -> Option<String> {
@@ -74,6 +160,9 @@ mod tests {
             filename: Some("a.zip".to_string()),
             headers: None,
             is_media: false,
+            file_size: None,
+            content_type: None,
+            referer: None,
         }
     }
 
@@ -102,6 +191,40 @@ mod tests {
             Some(id2.as_str())
         );
         assert_eq!(store.find_by_url("https://example.com/a.zip").await, None);
+    }
+
+    #[tokio::test]
+    async fn test_prompt_store_pool_and_window_label_mapping() {
+        let store = PromptStore::new();
+        let standby = store.try_reserve_standby().unwrap();
+        assert!(standby.starts_with("confirm-pool-"));
+        // Second reserve while occupied returns None
+        assert!(store.try_reserve_standby().is_none());
+        // Not ready yet
+        assert!(store.take_ready_standby().is_none());
+        // Wrong label cannot mark ready
+        assert!(!store.mark_standby_ready("confirm-pool-999999"));
+        // Matching label marks ready and can be taken once
+        assert!(store.mark_standby_ready(&standby));
+        assert_eq!(store.take_ready_standby().as_deref(), Some(standby.as_str()));
+        assert!(store.take_ready_standby().is_none());
+
+        // Track active window label for activated pool prompt
+        let id = store.insert(sample("https://example.com/video.mp4")).await;
+        store.set_window_label(&id, standby.clone()).await;
+        assert_eq!(store.window_label(&id).await.as_deref(), Some(standby.as_str()));
+
+        let removed = store.remove_by_label(&standby).await;
+        assert_eq!(removed.as_deref(), Some(id.as_str()));
+        assert!(store.get(&id).await.is_none());
+        assert!(store.window_label(&id).await.is_none());
+
+        // Standby clear_if_matches
+        let standby2 = store.try_reserve_standby().unwrap();
+        assert!(store.mark_standby_ready(&standby2));
+        store.clear_standby_if_matches(&standby2);
+        assert!(store.take_ready_standby().is_none());
+        assert!(store.try_reserve_standby().is_some());
     }
 
     #[test]

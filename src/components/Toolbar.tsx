@@ -23,7 +23,6 @@ interface ToolbarProps {
   theme: ThemeMode;
   onToggleTheme: () => void;
   onOpenAdd: () => void;
-  onOpenMedia: () => void;
   onOpenBatch: () => void;
   onImportFromFile: () => void;
   onExportList: (format: "txt" | "ef2") => void;
@@ -57,7 +56,6 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   theme,
   onToggleTheme,
   onOpenAdd,
-  onOpenMedia,
   onOpenBatch,
   onImportFromFile,
   onExportList,
@@ -108,7 +106,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             className={`idm-menu-trigger ${openMenu === "tasks" ? "open" : ""}`}
             onClick={() => setOpenMenu(openMenu === "tasks" ? null : "tasks")}
           >
-            Tasks
+            {t("menuTasks")}
           </button>
           {openMenu === "tasks" && (
             <div className="idm-dropdown">
@@ -118,22 +116,19 @@ export const Toolbar: React.FC<ToolbarProps> = ({
               <button type="button" onClick={() => runAndClose(onOpenBatch)}>
                 {t("batchImport")}…
               </button>
-              <button type="button" onClick={() => runAndClose(onOpenMedia)}>
-                {t("mediaYtdlp")}…
-              </button>
               <div className="idm-ctx-sep" />
               <button type="button" onClick={() => runAndClose(onOpenSiteGrabber)}>
                 {t("siteGrabber")}…
               </button>
               <div className="idm-ctx-sep" />
               <button type="button" onClick={() => runAndClose(onImportFromFile)}>
-                Import from file (.txt / .ef2)…
+                {t("importFromFile")}
               </button>
               <button type="button" onClick={() => runAndClose(() => onExportList("txt"))}>
-                Export list (.txt)…
+                {t("exportListTxt")}
               </button>
               <button type="button" onClick={() => runAndClose(() => onExportList("ef2"))}>
-                Export list (.ef2)…
+                {t("exportListEf2")}
               </button>
             </div>
           )}
@@ -180,17 +175,17 @@ export const Toolbar: React.FC<ToolbarProps> = ({
               </button>
               <div className="idm-ctx-sep" />
               <button type="button" onClick={() => runAndClose(onStartQueue)}>
-                Start Queue
+                {t("startQueue")}
               </button>
               <button type="button" onClick={() => runAndClose(onStopQueue)}>
-                Stop Queue
+                {t("stopQueue")}
               </button>
               <button
                 type="button"
                 disabled={!hasCompletedDownloads}
                 onClick={() => runAndClose(onClearCompleted)}
               >
-                Delete All Completed
+                {t("deleteAllCompleted")}
               </button>
               <div className="idm-ctx-sep" />
               <button type="button" onClick={() => runAndClose(onOpenSettings)}>
@@ -228,7 +223,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
                   )
                 }
               >
-                Media Tools {activeView === "mediatools" ? "✓" : ""}
+                {t("mediaTools")} {activeView === "mediatools" ? "✓" : ""}
               </button>
               <button type="button" onClick={() => runAndClose(onOpenSiteGrabber)}>
                 {t("siteGrabber")}
@@ -243,7 +238,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             className={`idm-menu-trigger ${openMenu === "view" ? "open" : ""}`}
             onClick={() => setOpenMenu(openMenu === "view" ? null : "view")}
           >
-            View
+            {t("menuView")}
           </button>
           {openMenu === "view" && (
             <div className="idm-dropdown">
@@ -342,7 +337,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
                 type="button"
                 className="idm-prog-close"
                 onClick={() => onSearchChange("")}
-                aria-label="Clear search"
+                aria-label={t("clearSearch")}
               >
                 <X size={12} />
               </button>

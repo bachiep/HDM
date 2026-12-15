@@ -11,6 +11,10 @@ function renderRoot(): React.ReactNode {
   const params = new URLSearchParams(window.location.search);
   const windowKind = params.get("window");
 
+  if (windowKind === "confirm-pool") {
+    return <StandaloneConfirmWindow promptId="" isPoolMode />;
+  }
+
   if (windowKind === "confirm") {
     const promptId = params.get("promptId") ?? "";
     return <StandaloneConfirmWindow promptId={promptId} />;

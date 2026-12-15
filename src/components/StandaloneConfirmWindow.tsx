@@ -1,5 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
+  AlertTriangle,
   Archive,
   CheckSquare,
   Clock,
@@ -26,10 +29,13 @@ import type {
   ProbeUrlResult,
   ThemeMode,
 } from "../types";
+import type { TranslationKey } from "../i18n";
 import { getTranslator, normalizeLanguage } from "../i18n";
 import {
+  categorizeFilename,
   extractFilenameFromUrl,
   formatBytes,
+  isHtmlTrapFromMetadata,
   isLikelyPlaylistUrl,
   isMediaPlatformUrl,
   normalizeCategory,
@@ -37,10 +43,12 @@ import {
 import {
   addDownload,
   closeCurrentWindow,
+  confirmPoolReady,
   findDuplicateDownload,
   getPendingPrompt,
   getSettings,
   installFfmpegLocal,
+  isTauriRuntime,
   openProgressWindow,
   pickDirectory,
   probeMediaInfo,
@@ -54,15 +62,23 @@ import {
 
 interface StandaloneConfirmWindowProps {
   promptId: string;
+  isPoolMode?: boolean;
 }
 
-const IDM_CATEGORY_OPTIONS: { value: DownloadCategory; label: string }[] = [
-  { value: "Other", label: "General" },
-  { value: "Archives", label: "Compressed" },
-  { value: "Documents", label: "Documents" },
-  { value: "Audio", label: "Music" },
-  { value: "Programs", label: "Programs" },
-  { value: "Videos", label: "Video" },
+interface ConfirmPoolActivatePayload {
+  targetLabel: string;
+  promptId: string;
+  payload: IncomingBrowserDownload;
+  settings?: AppSettings | null;
+}
+
+const IDM_CATEGORY_KEYS: { value: DownloadCategory; labelKey: TranslationKey }[] = [
+  { value: "Other", labelKey: "catOther" },
+  { value: "Archives", labelKey: "catArchives" },
+  { value: "Documents", labelKey: "catDocuments" },
+  { value: "Audio", labelKey: "catAudio" },
+  { value: "Programs", labelKey: "catPrograms" },
+  { value: "Videos", labelKey: "catVideos" },
 ];
 
 const CONNECTION_OPTIONS = [1, 2, 4, 8, 16, 32] as const;
@@ -111,7 +127,9 @@ function renderPreviewIcon(cat: DownloadCategory): React.ReactNode {
 
 export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = ({
   promptId,
+  isPoolMode = false,
 }) => {
+  const [activePromptId, setActivePromptId] = useState<string>(promptId);
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [prompt, setPrompt] = useState<IncomingBrowserDownload | null>(null);
   const [filename, setFilename] = useState("");
@@ -146,6 +164,7 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
   );
 
   const userEditedNameRef = useRef(false);
+  const hydrationGenRef = useRef(0);
 
   const language: Language = normalizeLanguage(settings?.language);
   const theme: ThemeMode = settings?.theme === "dark" ? "dark" : "light";
@@ -168,72 +187,105 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
   }, [theme]);
 
   useEffect(() => {
-    void setCurrentWindowTitle("Download File Info — HDM");
-  }, []);
+    void setCurrentWindowTitle(`${t("confirmWindowTitle")} — HDM`);
+  }, [t]);
 
-  useEffect(() => {
-    let alive = true;
-    (async () => {
-      try {
-        const [loadedSettings, loadedPrompt] = await Promise.all([
-          getSettings(),
-          getPendingPrompt(promptId),
-        ]);
-        if (!alive) return;
+  const hydratePrompt = useCallback(
+    (
+      nextPromptId: string,
+      loadedPrompt: IncomingBrowserDownload,
+      loadedSettings: AppSettings | null,
+      isMounted: () => boolean
+    ) => {
+      const gen = ++hydrationGenRef.current;
+
+      // Reset all transient state & refs cleanly for pool reuse
+      userEditedNameRef.current = false;
+      setActivePromptId(nextPromptId);
+      setError(null);
+      setSubmitting(false);
+      setPlaylistOpen(false);
+      setPlaylistLoading(false);
+      setPlaylistEntries([]);
+      setSelectedPlaylistUrls(new Set());
+      setProbe(null);
+      setMediaProbe(null);
+      setSelectedFormatId("");
+      setSubtitleLang("");
+      setTrimStart("");
+      setTrimEnd("");
+      setDuplicateItem(null);
+      setDescription("");
+      setSpeedLimitKbps(0);
+      setProbing(false);
+      setMediaProbing(false);
+
+      if (loadedSettings) {
         setSettings(loadedSettings);
-        setPrompt(loadedPrompt);
         setSaveDir(loadedSettings.defaultSaveDir || "");
         setConnections(loadedSettings.defaultConnections || 8);
+      }
 
-        void findDuplicateDownload(loadedPrompt.url)
-          .then((dup) => {
-            if (alive) setDuplicateItem(dup);
+      setPrompt(loadedPrompt);
+
+      const fallbackName =
+        (loadedPrompt.filename || "").trim() ||
+        extractFilenameFromUrl(loadedPrompt.url);
+      setFilename(fallbackName);
+
+      const mediaTarget =
+        loadedPrompt.isMedia || isMediaPlatformUrl(loadedPrompt.url);
+      setCategory(mediaTarget ? "Videos" : categorizeFilename(fallbackName));
+
+      void findDuplicateDownload(loadedPrompt.url)
+        .then((dup) => {
+          if (isMounted() && hydrationGenRef.current === gen) {
+            setDuplicateItem(dup);
+          }
+        })
+        .catch(() => {});
+
+      const preKnownSize =
+        loadedPrompt.fileSize && loadedPrompt.fileSize > 0
+          ? loadedPrompt.fileSize
+          : null;
+
+      if (mediaTarget) {
+        void setCurrentWindowSize(560, 475);
+        setMediaProbing(true);
+        void probeMediaInfo(
+          loadedPrompt.url,
+          loadedSettings?.cookieSource || undefined
+        )
+          .then((info) => {
+            if (!isMounted() || hydrationGenRef.current !== gen) return;
+            setMediaProbe(info);
+            setFfmpegAvailable(info.ffmpegAvailable);
+            if (info.formats.length > 0) {
+              setSelectedFormatId(info.formats[0].formatId);
+            }
+            if (info.title && !userEditedNameRef.current) {
+              const ext = info.formats[0]?.ext || "mp4";
+              const cleanTitle = info.title.replace(/[<>:"/\\|?*]/g, "_").trim();
+              if (cleanTitle) setFilename(`${cleanTitle}.${ext}`);
+            }
           })
-          .catch(() => {});
-
-        const fallbackName =
-          (loadedPrompt.filename || "").trim() ||
-          extractFilenameFromUrl(loadedPrompt.url);
-        setFilename(fallbackName);
-
-        const mediaTarget =
-          loadedPrompt.isMedia || isMediaPlatformUrl(loadedPrompt.url);
-        setCategory(mediaTarget ? "Videos" : "Other");
-
-        if (mediaTarget) {
-          void setCurrentWindowSize(560, 475);
-          setMediaProbing(true);
-          void probeMediaInfo(
-            loadedPrompt.url,
-            loadedSettings.cookieSource || undefined
-          )
-            .then((info) => {
-              if (!alive) return;
-              setMediaProbe(info);
-              setFfmpegAvailable(info.ffmpegAvailable);
-              if (info.formats.length > 0) {
-                setSelectedFormatId(info.formats[0].formatId);
-              }
-              if (info.title && !userEditedNameRef.current) {
-                const ext = info.formats[0]?.ext || "mp4";
-                const cleanTitle = info.title.replace(/[<>:"/\\|?*]/g, "_").trim();
-                if (cleanTitle) setFilename(`${cleanTitle}.${ext}`);
-              }
-            })
-            .catch(() => {
-              // Non-fatal: user can still click Start Download immediately
-            })
-            .finally(() => {
-              if (alive) setMediaProbing(false);
-            });
-        } else {
-          setProbing(true);
-          try {
-            const res = await probeUrl(
-              loadedPrompt.url,
-              loadedPrompt.headers ?? undefined
-            );
-            if (!alive) return;
+          .catch(() => {
+            // Non-fatal: user can still click Start Download immediately
+          })
+          .finally(() => {
+            if (isMounted() && hydrationGenRef.current === gen) {
+              setMediaProbing(false);
+            }
+          });
+      } else if (preKnownSize !== null && !isPlaceholderFilename(loadedPrompt.filename)) {
+        // Zero-delay display: size & filename already captured from browser headers/downloadItem
+        setProbing(false);
+      } else {
+        setProbing(true);
+        void probeUrl(loadedPrompt.url, loadedPrompt.headers ?? undefined)
+          .then((res) => {
+            if (!isMounted() || hydrationGenRef.current !== gen) return;
             setProbe(res);
             if (
               res.filename &&
@@ -244,12 +296,94 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
               setFilename(res.filename);
             }
             setCategory(normalizeCategory(res.category));
-          } catch {
+          })
+          .catch(() => {
             // Probe failure is non-fatal
-          } finally {
-            if (alive) setProbing(false);
+          })
+          .finally(() => {
+            if (isMounted() && hydrationGenRef.current === gen) {
+              setProbing(false);
+            }
+          });
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    let alive = true;
+    const isMounted = () => alive;
+
+    if (isPoolMode) {
+      let unlisten: (() => void) | null = null;
+      (async () => {
+        try {
+          const loadedSettings = await getSettings();
+          if (!alive) return;
+          setSettings(loadedSettings);
+          setSaveDir(loadedSettings.defaultSaveDir || "");
+          setConnections(loadedSettings.defaultConnections || 8);
+
+          const currentLabel = isTauriRuntime() ? getCurrentWindow().label : "";
+
+          if (isTauriRuntime()) {
+            unlisten = await listen<ConfirmPoolActivatePayload>(
+              "confirm-pool-activate",
+              (event) => {
+                if (!alive) return;
+                const data = event.payload;
+                if (!data || (currentLabel && data.targetLabel !== currentLabel)) {
+                  return;
+                }
+                const nextSettings = data.settings ?? null;
+                if (nextSettings) {
+                  hydratePrompt(data.promptId, data.payload, nextSettings, isMounted);
+                } else {
+                  void getSettings()
+                    .then((fresh) => {
+                      if (alive) {
+                        hydratePrompt(data.promptId, data.payload, fresh, isMounted);
+                      }
+                    })
+                    .catch(() => {
+                      if (alive) {
+                        hydratePrompt(
+                          data.promptId,
+                          data.payload,
+                          loadedSettings,
+                          isMounted
+                        );
+                      }
+                    });
+                }
+              }
+            );
+          }
+
+          if (alive) {
+            await confirmPoolReady();
+          }
+        } catch (err) {
+          if (alive) {
+            setError(err instanceof Error ? err.message : String(err));
           }
         }
+      })();
+
+      return () => {
+        alive = false;
+        unlisten?.();
+      };
+    }
+
+    (async () => {
+      try {
+        const [loadedSettings, loadedPrompt] = await Promise.all([
+          getSettings(),
+          getPendingPrompt(promptId),
+        ]);
+        if (!alive) return;
+        hydratePrompt(promptId, loadedPrompt, loadedSettings, isMounted);
       } catch (err) {
         if (!alive) return;
         setError(err instanceof Error ? err.message : String(err));
@@ -259,27 +393,104 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
     return () => {
       alive = false;
     };
-  }, [promptId]);
+  }, [isPoolMode, promptId, hydratePrompt]);
 
   const handleCancel = useCallback(async () => {
-    try {
-      await removePendingPrompt(promptId);
-    } catch {
-      // Ignore cleanup errors
+    if (activePromptId) {
+      try {
+        await removePendingPrompt(activePromptId);
+      } catch {
+        // Ignore cleanup errors
+      }
     }
     await closeCurrentWindow();
-  }, [promptId]);
+  }, [activePromptId]);
+
+  const handleConfirm = useCallback(
+    async (startPaused: boolean) => {
+      if (!prompt || submitting) return;
+      setSubmitting(true);
+      setError(null);
+      try {
+        const isAudio = Boolean(selectedFormat?.audioOnly);
+        const created = await addDownload({
+          url: prompt.url,
+          filename: filename.trim() || undefined,
+          saveDir: saveDir.trim() || undefined,
+          connections,
+          category: isAudio ? "Audio" : category,
+          useYtdlp: isMediaUrl,
+          headers: prompt.headers ?? undefined,
+          startPaused,
+          mediaFormatId: isMediaUrl && selectedFormatId ? selectedFormatId : undefined,
+          audioOnly: isMediaUrl && isAudio ? true : undefined,
+          audioFormat: isMediaUrl && isAudio ? selectedFormat?.ext : undefined,
+          subtitleLang: isMediaUrl && subtitleLang ? subtitleLang : undefined,
+          trimStart: isMediaUrl && trimStart.trim() ? trimStart.trim() : undefined,
+          trimEnd: isMediaUrl && trimEnd.trim() ? trimEnd.trim() : undefined,
+          cookieSource:
+            isMediaUrl && settings?.cookieSource ? settings.cookieSource : undefined,
+        });
+
+        if (speedLimitKbps > 0) {
+          try {
+            await setDownloadSpeedLimit(created.id, Math.floor(speedLimitKbps));
+          } catch {
+            // Non-fatal
+          }
+        }
+
+        if (!startPaused) {
+          await openProgressWindow(created.id);
+        }
+        if (activePromptId) {
+          await removePendingPrompt(activePromptId);
+        }
+        await closeCurrentWindow();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+        setSubmitting(false);
+      }
+    },
+    [
+      activePromptId,
+      category,
+      connections,
+      filename,
+      isMediaUrl,
+      prompt,
+      saveDir,
+      selectedFormat,
+      selectedFormatId,
+      settings?.cookieSource,
+      speedLimitKbps,
+      submitting,
+      subtitleLang,
+      trimEnd,
+      trimStart,
+    ]
+  );
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
         void handleCancel();
+        return;
+      }
+      if (e.key === "Enter" && !e.defaultPrevented && !submitting && prompt) {
+        const active = document.activeElement as HTMLElement | null;
+        const tag = active?.tagName;
+        if (tag === "BUTTON" || tag === "SELECT" || tag === "TEXTAREA" || tag === "A") {
+          return;
+        }
+        e.preventDefault();
+        void handleConfirm(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleCancel]);
+  }, [handleCancel, handleConfirm, prompt, submitting]);
 
   const handleBrowse = async () => {
     const picked = await pickDirectory(saveDir || undefined);
@@ -352,51 +563,9 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
           cookieSource: settings?.cookieSource || undefined,
         });
       }
-      await removePendingPrompt(promptId);
-      await closeCurrentWindow();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-      setSubmitting(false);
-    }
-  };
-
-  const handleConfirm = async (startPaused: boolean) => {
-    if (!prompt) return;
-    setSubmitting(true);
-    setError(null);
-    try {
-      const isAudio = Boolean(selectedFormat?.audioOnly);
-      const created = await addDownload({
-        url: prompt.url,
-        filename: filename.trim() || undefined,
-        saveDir: saveDir.trim() || undefined,
-        connections,
-        category: isAudio ? "Audio" : category,
-        useYtdlp: isMediaUrl,
-        headers: prompt.headers ?? undefined,
-        startPaused,
-        mediaFormatId: isMediaUrl && selectedFormatId ? selectedFormatId : undefined,
-        audioOnly: isMediaUrl && isAudio ? true : undefined,
-        audioFormat: isMediaUrl && isAudio ? selectedFormat?.ext : undefined,
-        subtitleLang: isMediaUrl && subtitleLang ? subtitleLang : undefined,
-        trimStart: isMediaUrl && trimStart.trim() ? trimStart.trim() : undefined,
-        trimEnd: isMediaUrl && trimEnd.trim() ? trimEnd.trim() : undefined,
-        cookieSource:
-          isMediaUrl && settings?.cookieSource ? settings.cookieSource : undefined,
-      });
-
-      if (speedLimitKbps > 0) {
-        try {
-          await setDownloadSpeedLimit(created.id, Math.floor(speedLimitKbps));
-        } catch {
-          // Non-fatal
-        }
+      if (activePromptId) {
+        await removePendingPrompt(activePromptId);
       }
-
-      if (!startPaused) {
-        await openProgressWindow(created.id);
-      }
-      await removePendingPrompt(promptId);
       await closeCurrentWindow();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -421,23 +590,32 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
       mediaProbe?.isPlaylist || (prompt && isLikelyPlaylistUrl(prompt.url))
     );
 
+  const preKnownSize =
+    prompt?.fileSize && prompt.fileSize > 0 ? prompt.fileSize : null;
+  const isPreCapturedHtmlTrap = prompt
+    ? isHtmlTrapFromMetadata(prompt.url, prompt.filename, prompt.contentType)
+    : false;
+  const showHtmlWarning = Boolean(probe?.isHtmlWarning || isPreCapturedHtmlTrap);
+
   const fileExt = getFileExtension(filename) || (isMediaUrl ? "MP4" : "FILE");
   const isProbingAny = probing || mediaProbing;
   const previewSizeText = isMediaUrl
     ? selectedFormat?.filesize
       ? formatBytes(selectedFormat.filesize)
       : mediaProbing
-        ? "Probing…"
-        : "Media"
+        ? t("probingEllipsis")
+        : t("mediaLabel")
     : probe?.totalSize
       ? formatBytes(probe.totalSize)
-      : probing
-        ? "Probing…"
-        : "Unknown";
+      : preKnownSize !== null
+        ? formatBytes(preKnownSize)
+        : probing
+          ? t("probingEllipsis")
+          : t("unknownLabel");
 
   const previewResumable = isMediaUrl
     ? selectedFormat?.hasDirectUrl ?? true
-    : probe?.resumable ?? null;
+    : probe?.resumable ?? (preKnownSize !== null ? true : null);
 
   return (
     <div className="idm-standalone-win">
@@ -445,21 +623,28 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
         {!prompt && !error ? (
           <div className="idm-standalone-loading">
             <Loader2 size={16} className="spin" />
-            <span>Loading download info…</span>
+            <span>{t("loadingDownloadInfo")}</span>
           </div>
         ) : (
           <div className="idm-confirm-grid">
             {/* Left Column: Classic IDM Fields */}
             <div className="idm-confirm-left">
+              {showHtmlWarning && (
+                <div className="idm-html-warning-banner" role="alert">
+                  <AlertTriangle size={14} />
+                  <span>{t("htmlWarningBanner")}</span>
+                </div>
+              )}
+
               {duplicateItem && (
                 <div className="idm-dup-notice" title={duplicateItem.filename}>
-                  Already in list: <strong>{duplicateItem.filename}</strong> (
+                  {t("alreadyInList")}: <strong>{duplicateItem.filename}</strong> (
                   {duplicateItem.status})
                 </div>
               )}
 
               <div className="idm-confirm-field">
-                <label className="idm-confirm-flabel">URL</label>
+                <label className="idm-confirm-flabel">{t("fieldUrlShort")}</label>
                 <div className="idm-prog-url" title={prompt?.url ?? ""}>
                   {prompt?.url ?? "—"}
                 </div>
@@ -467,7 +652,7 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
 
               <div className="idm-confirm-field">
                 <label className="idm-confirm-flabel" htmlFor="sc-category">
-                  Category
+                  {t("fieldCategory")}
                 </label>
                 <select
                   id="sc-category"
@@ -475,9 +660,9 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
                   value={category}
                   onChange={(e) => setCategory(e.target.value as DownloadCategory)}
                 >
-                  {IDM_CATEGORY_OPTIONS.map((opt) => (
+                  {IDM_CATEGORY_KEYS.map((opt) => (
                     <option key={opt.value} value={opt.value}>
-                      {opt.label}
+                      {t(opt.labelKey)}
                     </option>
                   ))}
                 </select>
@@ -485,7 +670,7 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
 
               <div className="idm-confirm-field">
                 <label className="idm-confirm-flabel" htmlFor="sc-filename">
-                  File
+                  {t("fieldFile")}
                 </label>
                 <input
                   id="sc-filename"
@@ -501,7 +686,7 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
 
               <div className="idm-confirm-field">
                 <label className="idm-confirm-flabel" htmlFor="sc-savedir">
-                  Save As
+                  {t("fieldSaveAs")}
                 </label>
                 <div className="input-with-btn">
                   <input
@@ -524,7 +709,7 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
 
               <div className="idm-confirm-field">
                 <label className="idm-confirm-flabel" htmlFor="sc-desc">
-                  Description
+                  {t("fieldDescription")}
                 </label>
                 <input
                   id="sc-desc"
@@ -532,16 +717,16 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
                   className="idm-standalone-input"
                   value={description}
                   onChange={(e) => setDescription(e.target.value)}
-                  placeholder="Optional note…"
+                  placeholder={t("descPlaceholder")}
                 />
               </div>
 
               {/* Compact 1-Line Connections & Speed Limit Row */}
               <div className="idm-confirm-field">
-                <span className="idm-confirm-flabel">Options</span>
+                <span className="idm-confirm-flabel">{t("fieldOptions")}</span>
                 <div className="idm-confirm-opts-row">
                   <label className="idm-opt-inline">
-                    <span>Connections</span>
+                    <span>{t("optConnections")}</span>
                     <select
                       className="idm-standalone-input idm-opt-select tnum"
                       value={connections}
@@ -556,7 +741,7 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
                   </label>
 
                   <label className="idm-opt-inline">
-                    <span>Limit</span>
+                    <span>{t("optLimit")}</span>
                     <input
                       type="number"
                       min={0}
@@ -566,7 +751,7 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
                       onChange={(e) =>
                         setSpeedLimitKbps(Math.max(0, Number(e.target.value) || 0))
                       }
-                      title="0 = Unlimited"
+                      title={t("optLimitTooltip")}
                     />
                     <span className="idm-opt-unit">KB/s</span>
                   </label>
@@ -598,7 +783,7 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
                   <div className="idm-confirm-row-2">
                     <div className="idm-confirm-row">
                       <label className="idm-confirm-label" htmlFor="sc-quality">
-                        Quality
+                        {t("optQuality")}
                       </label>
                       <select
                         id="sc-quality"
@@ -631,8 +816,8 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
                         ) : (
                           <option value="">
                             {mediaProbing
-                              ? "Best MP4 (8 conn) — Probing…"
-                              : "Best MP4 (8 conn)"}
+                              ? `${t("bestMp4Default")} — ${t("probingEllipsis")}`
+                              : t("bestMp4Default")}
                           </option>
                         )}
                       </select>
@@ -640,7 +825,7 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
 
                     <div className="idm-confirm-row">
                       <label className="idm-confirm-label" htmlFor="sc-subtitle">
-                        Subtitles
+                        {t("optSubtitles")}
                       </label>
                       <select
                         id="sc-subtitle"
@@ -648,7 +833,7 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
                         value={subtitleLang}
                         onChange={(e) => setSubtitleLang(e.target.value)}
                       >
-                        <option value="">None</option>
+                        <option value="">{t("optNone")}</option>
                         {mediaProbe?.subtitles.map((s) => (
                           <option key={s.lang} value={s.lang}>
                             {s.label}
@@ -660,14 +845,14 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
 
                   <div className="idm-media-inline-row">
                     <div className="idm-trim-group">
-                      <span className="idm-confirm-label">Trim</span>
+                      <span className="idm-confirm-label">{t("optTrim")}</span>
                       <input
                         type="text"
                         className="idm-standalone-input idm-trim-input tnum"
                         value={trimStart}
                         onChange={(e) => setTrimStart(e.target.value)}
                         placeholder="00:00"
-                        aria-label="Trim start"
+                        aria-label={`${t("optTrim")} start`}
                       />
                       <span className="idm-trim-sep">–</span>
                       <input
@@ -676,7 +861,7 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
                         value={trimEnd}
                         onChange={(e) => setTrimEnd(e.target.value)}
                         placeholder="00:00"
-                        aria-label="Trim end"
+                        aria-label={`${t("optTrim")} end`}
                       />
                     </div>
 
@@ -688,7 +873,7 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
                       >
                         <ListVideo size={13} />
                         <span>
-                          Playlist
+                          {t("optPlaylist")}
                           {mediaProbe && mediaProbe.playlistCount > 0
                             ? ` (${mediaProbe.playlistCount})`
                             : ""}
@@ -700,7 +885,7 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
 
                   {showFfmpegWarning && (
                     <div className="idm-ffmpeg-inline">
-                      <span>FFmpeg required for HD muxing / MP3 / Trim.</span>
+                      <span>{t("ffmpegRequiredHint")}</span>
                       <button
                         type="button"
                         className="idm-mini-btn primary"
@@ -709,11 +894,11 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
                       >
                         {installingFfmpeg ? (
                           <>
-                            <Loader2 size={12} className="spin" /> Installing…
+                            <Loader2 size={12} className="spin" /> {t("installingEllipsis")}
                           </>
                         ) : (
                           <>
-                            <Wrench size={12} /> Install FFmpeg
+                            <Wrench size={12} /> {t("btnInstallFfmpeg")}
                           </>
                         )}
                       </button>
@@ -724,7 +909,8 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
                     <div className="idm-playlist-box">
                       <div className="idm-playlist-head">
                         <span className="idm-confirm-label tnum">
-                          Playlist ({selectedPlaylistUrls.size}/{playlistEntries.length})
+                          {t("optPlaylist")} ({selectedPlaylistUrls.size}/
+                          {playlistEntries.length})
                         </span>
                         <div className="idm-standalone-footer-right">
                           <button
@@ -736,21 +922,21 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
                               )
                             }
                           >
-                            All
+                            {t("btnAll")}
                           </button>
                           <button
                             type="button"
                             className="idm-mini-btn"
                             onClick={() => setSelectedPlaylistUrls(new Set())}
                           >
-                            Clear
+                            {t("btnClear")}
                           </button>
                         </div>
                       </div>
                       {playlistLoading ? (
                         <div className="idm-standalone-loading" style={{ padding: 10 }}>
                           <Loader2 size={14} className="spin" />
-                          <span>Loading playlist…</span>
+                          <span>{t("loadingPlaylist")}</span>
                         </div>
                       ) : (
                         <div className="idm-playlist-scroll">
@@ -785,8 +971,8 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
               {error && <div className="dl-error-banner">{error}</div>}
             </div>
 
-            {/* Right Column: Classic 110px IDM File Type Icon + Size + Resume Preview */}
-            <aside className="idm-confirm-preview" aria-label="File summary">
+            {/* Right Column: Classic 108px IDM File Type Icon + Size + Resume Preview */}
+            <aside className="idm-confirm-preview" aria-label={t("confirmWindowTitle")}>
               <div className={`idm-preview-icon cat-${category}`}>
                 {renderPreviewIcon(category)}
               </div>
@@ -801,7 +987,7 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
                     previewResumable ? "yes" : "no"
                   }`}
                 >
-                  {previewResumable ? "Resume: Yes" : "Single-stream"}
+                  {previewResumable ? t("resumeYes") : t("nonResumable")}
                 </span>
               )}
             </aside>
@@ -817,7 +1003,7 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
           disabled={submitting || !prompt}
           onClick={() => void handleConfirm(true)}
         >
-          <Clock size={13} /> Download Later
+          <Clock size={13} /> {t("btnDownloadLater")}
         </button>
         <div className="idm-standalone-footer-right">
           {playlistOpen && playlistEntries.length > 0 ? (
@@ -827,7 +1013,7 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
               disabled={submitting || selectedPlaylistUrls.size === 0}
               onClick={() => void handleQueuePlaylist()}
             >
-              <Download size={13} /> Queue ({selectedPlaylistUrls.size})
+              <Download size={13} /> {t("btnQueueCount")} ({selectedPlaylistUrls.size})
             </button>
           ) : (
             <button

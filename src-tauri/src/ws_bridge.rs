@@ -15,7 +15,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 
 const MAX_WS_CONNECTIONS: usize = 32;
-const MAX_WS_FRAME_BYTES: usize = 64 * 1024;
+const MAX_WS_FRAME_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type")]
@@ -33,7 +33,15 @@ enum IncomingWsMessage {
         headers: Option<HashMap<String, String>>,
         #[serde(default, rename = "isMedia")]
         is_media: Option<bool>,
+        #[serde(default, rename = "fileSize")]
+        file_size: Option<u64>,
+        #[serde(default, rename = "contentType")]
+        content_type: Option<String>,
+        #[serde(default)]
+        referer: Option<String>,
     },
+    #[serde(rename = "show_main")]
+    ShowMain,
     #[serde(rename = "ping")]
     Ping,
 }
@@ -287,6 +295,9 @@ impl WsBridge {
                             filename,
                             headers,
                             is_media,
+                            file_size,
+                            content_type,
+                            referer,
                         }) => {
                             if let Some(app) = self.app_handle.read().await.clone() {
                                 // Validate URL before popping the IDM Download File Info dialog
@@ -299,6 +310,9 @@ impl WsBridge {
                                             filename,
                                             headers,
                                             is_media: is_media.unwrap_or(false),
+                                            file_size,
+                                            content_type,
+                                            referer,
                                         };
                                         // Open ONLY the standalone "Download File Info" window;
                                         // never raise or focus the main HDM window.
@@ -351,6 +365,17 @@ impl WsBridge {
                                 if write.send(Message::Text(reply.to_string())).await.is_err() {
                                     break;
                                 }
+                            }
+                        }
+                        Ok(IncomingWsMessage::ShowMain) => {
+                            let reply = if let Some(app) = self.app_handle.read().await.clone() {
+                                crate::show_main_window(&app);
+                                json!({ "type": "main_shown" })
+                            } else {
+                                json!({ "type": "error", "message": "Main window unavailable" })
+                            };
+                            if write.send(Message::Text(reply.to_string())).await.is_err() {
+                                break;
                             }
                         }
                         Ok(IncomingWsMessage::Ping) => {
@@ -418,7 +443,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_ws_bridge_origin_enforcement() {
-        let engine = DownloadEngine::new();
+        let engine = DownloadEngine::new_for_test();
         let bridge = WsBridge::new(Arc::clone(&engine));
         let token = engine.get_settings().await.ws_token;
 
@@ -476,7 +501,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_ws_bridge_auth_reject_and_accept() {
-        let engine = DownloadEngine::new();
+        let engine = DownloadEngine::new_for_test();
         let bridge = WsBridge::new(Arc::clone(&engine));
         let token = engine.get_settings().await.ws_token;
 
@@ -534,7 +559,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_ws_bridge_pair_allows_extension_and_rejects_localhost() {
-        let engine = DownloadEngine::new();
+        let engine = DownloadEngine::new_for_test();
         let bridge = WsBridge::new(Arc::clone(&engine));
         let expected_token = engine.get_settings().await.ws_token;
 
@@ -587,5 +612,41 @@ mod tests {
 
         let _ = ws_ext.close(None).await;
         server_task.abort();
+    }
+
+    #[test]
+    fn test_incoming_ws_message_add_download_and_show_main_deserialization() {
+        let add_json = r#"{
+            "type": "add_download",
+            "url": "https://example.com/file.zip",
+            "filename": "file.zip",
+            "headers": {"Cookie": "sid=123"},
+            "isMedia": false,
+            "fileSize": 123456,
+            "contentType": "application/zip",
+            "referer": "https://example.com/"
+        }"#;
+        match serde_json::from_str::<IncomingWsMessage>(add_json).unwrap() {
+            IncomingWsMessage::AddDownload {
+                url,
+                filename,
+                file_size,
+                content_type,
+                referer,
+                ..
+            } => {
+                assert_eq!(url, "https://example.com/file.zip");
+                assert_eq!(filename.as_deref(), Some("file.zip"));
+                assert_eq!(file_size, Some(123456));
+                assert_eq!(content_type.as_deref(), Some("application/zip"));
+                assert_eq!(referer.as_deref(), Some("https://example.com/"));
+            }
+            other => panic!("unexpected variant: {:?}", other),
+        }
+
+        match serde_json::from_str::<IncomingWsMessage>(r#"{"type":"show_main"}"#).unwrap() {
+            IncomingWsMessage::ShowMain => {}
+            other => panic!("unexpected variant: {:?}", other),
+        }
     }
 }

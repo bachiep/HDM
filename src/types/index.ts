@@ -54,6 +54,7 @@ export interface DownloadItem {
   md5: string | null;
   hashMatched: boolean | null;
   error: string | null;
+  statusDetail?: string | null;
   createdAt: string;
   speedLimitKbps?: number;
   mediaFormatId?: string | null;
@@ -160,6 +161,7 @@ export interface ProbeUrlResult {
   totalSize: number | null;
   resumable: boolean;
   category: string;
+  isHtmlWarning: boolean;
 }
 
 export interface IncomingBrowserDownload {
@@ -167,6 +169,9 @@ export interface IncomingBrowserDownload {
   filename?: string | null;
   headers?: Record<string, string> | null;
   isMedia: boolean;
+  fileSize?: number | null;
+  contentType?: string | null;
+  referer?: string | null;
 }
 
 export type Language = "vi" | "en" | "ja" | "zh" | "ko" | "es" | "fr" | "de";
@@ -194,6 +199,8 @@ export interface AppSettings {
   wsToken: string;
   scheduler?: SchedulerConfig;
   minimizeToTray?: boolean;
+  closeProgressOnComplete?: boolean;
+  launchOnStartup?: boolean;
   cookieSource?: string;
   ffmpegPath?: string;
   maxRetries?: number;
@@ -295,6 +302,7 @@ export interface TurboCopyJob {
   verifyHash: boolean;
   verifiedCount: number;
   error: string | null;
+  statusDetail?: string | null;
   createdAt: string;
 }
 

@@ -77,7 +77,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   };
 
   return (
-    <aside className="idm-tree-sidebar" aria-label="Categories">
+    <aside className="idm-tree-sidebar" aria-label={t("navCategories")}>
       <button
         type="button"
         className={`idm-tree-item ${
@@ -225,7 +225,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       >
         <span className="idm-tree-left">
           <Sliders size={14} />
-          <span>Media Tools</span>
+          <span>{t("mediaTools")}</span>
         </span>
       </button>
     </aside>

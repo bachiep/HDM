@@ -42,6 +42,28 @@ pub struct AppState {
 
 const MAX_OPEN_CONFIRM_WINDOWS: usize = 5;
 
+/// Pre-warms a hidden standby `confirm-pool-<n>` WebView2 window so browser captures pop up in <30ms.
+pub fn prewarm_confirm_standby(app: &AppHandle) {
+    let Some(label) = app.state::<AppState>().pending_prompts.try_reserve_standby() else {
+        return;
+    };
+    let url = WebviewUrl::App("index.html?window=confirm-pool".into());
+    let built = WebviewWindowBuilder::new(app, &label, url)
+        .title("Download File Info")
+        .inner_size(560.0, 365.0)
+        .resizable(false)
+        .maximizable(false)
+        .visible(false)
+        .focused(false)
+        .center()
+        .build();
+    if built.is_err() {
+        app.state::<AppState>()
+            .pending_prompts
+            .clear_standby_if_matches(&label);
+    }
+}
+
 /// Opens a standalone, compact "Download File Info" OS window for a browser capture.
 /// Deduplicates by URL and caps concurrent confirm windows at 5.
 /// Never shows or focuses the main window. Returns the prompt id.
@@ -53,7 +75,11 @@ pub async fn spawn_confirm_window(
 
     // 1. Deduplicate: if an open confirm window already exists for this exact URL, focus it.
     if let Some(existing_id) = state.pending_prompts.find_by_url(&payload.url).await {
-        let existing_label = format!("confirm-{}", existing_id);
+        let existing_label = state
+            .pending_prompts
+            .window_label(&existing_id)
+            .await
+            .unwrap_or_else(|| format!("confirm-{}", existing_id));
         if let Some(w) = app.get_webview_window(&existing_label) {
             let _ = w.unminimize();
             let _ = w.show();
@@ -67,7 +93,11 @@ pub async fn spawn_confirm_window(
     // 2. Cap concurrent confirm windows at MAX_OPEN_CONFIRM_WINDOWS to prevent desktop flooding.
     if state.pending_prompts.len().await >= MAX_OPEN_CONFIRM_WINDOWS {
         if let Some(any_id) = state.pending_prompts.any_id().await {
-            let label = format!("confirm-{}", any_id);
+            let label = state
+                .pending_prompts
+                .window_label(&any_id)
+                .await
+                .unwrap_or_else(|| format!("confirm-{}", any_id));
             if let Some(w) = app.get_webview_window(&label) {
                 let _ = w.unminimize();
                 let _ = w.show();
@@ -78,7 +108,49 @@ pub async fn spawn_confirm_window(
         return Err("Maximum open confirmation windows (5) reached".to_string());
     }
 
+    let payload_for_emit = payload.clone();
+    let is_media = payload.is_media;
     let prompt_id = state.pending_prompts.insert(payload).await;
+    let target_height = if is_media { 475.0 } else { 365.0 };
+
+    // 3. Fast path: activate pre-warmed standby WebView2 window (< 30ms).
+    if let Some(standby_label) = state.pending_prompts.take_ready_standby() {
+        if let Some(w) = app.get_webview_window(&standby_label) {
+            let settings = state.engine.get_settings().await;
+            state
+                .pending_prompts
+                .set_window_label(&prompt_id, standby_label.clone())
+                .await;
+
+            let _ = w.emit(
+                "confirm-pool-activate",
+                serde_json::json!({
+                    "targetLabel": standby_label,
+                    "promptId": prompt_id,
+                    "payload": payload_for_emit,
+                    "settings": settings,
+                }),
+            );
+            let _ = w.set_size(tauri::LogicalSize::new(560.0, target_height));
+            let _ = w.center();
+            let _ = w.unminimize();
+            let _ = w.set_always_on_top(true);
+            let _ = w.show();
+            let _ = w.set_focus();
+
+            let app_prewarm = app.clone();
+            tauri::async_runtime::spawn(async move {
+                prewarm_confirm_standby(&app_prewarm);
+            });
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+                let _ = w.set_always_on_top(false);
+            });
+            return Ok(prompt_id);
+        }
+    }
+
+    // 4. Cold fallback: build a fresh confirm-<promptId> window.
     let label = format!("confirm-{}", prompt_id);
     let url = WebviewUrl::App(
         format!("index.html?window=confirm&promptId={}", prompt_id).into(),
@@ -86,7 +158,7 @@ pub async fn spawn_confirm_window(
 
     let built = WebviewWindowBuilder::new(app, &label, url)
         .title("Download File Info")
-        .inner_size(560.0, 365.0)
+        .inner_size(560.0, target_height)
         .resizable(false)
         .maximizable(false)
         .center()
@@ -96,7 +168,15 @@ pub async fn spawn_confirm_window(
 
     match built {
         Ok(w) => {
+            state
+                .pending_prompts
+                .set_window_label(&prompt_id, label)
+                .await;
             let _ = w.set_focus();
+            let app_prewarm = app.clone();
+            tauri::async_runtime::spawn(async move {
+                prewarm_confirm_standby(&app_prewarm);
+            });
             // Pop over the browser once, then behave like a normal window.
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(900)).await;
@@ -162,6 +242,17 @@ async fn remove_pending_prompt(
 ) -> Result<(), String> {
     state.pending_prompts.remove(&prompt_id).await;
     Ok(())
+}
+
+#[tauri::command]
+fn confirm_pool_ready(window: tauri::Window, state: State<'_, AppState>) -> Result<(), String> {
+    state.pending_prompts.mark_standby_ready(window.label());
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_clipboard_url() -> Result<Option<String>, String> {
+    clipboard::get_clipboard_url().await
 }
 
 #[tauri::command]
@@ -560,6 +651,9 @@ async fn update_settings(
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
     let updated = state.engine.update_settings(settings).await?;
+    let launch_on_startup = updated.launch_on_startup;
+    let _ = tokio::task::spawn_blocking(move || shell_ext::set_launch_on_startup(launch_on_startup))
+        .await;
     state.bridge.emit_status().await;
     state.engine.schedule_queue().await;
     Ok(updated)
@@ -721,7 +815,7 @@ async fn probe_url(
     state.engine.probe_url_info(&url, headers.as_ref()).await
 }
 
-fn show_main_window(app: &AppHandle) {
+pub fn show_main_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
         let _ = w.show();
@@ -784,19 +878,30 @@ pub fn run() {
                     if minimize {
                         api.prevent_close();
                         let _ = window.hide();
+                    } else {
+                        let app = window.app_handle().clone();
+                        let state = app.state::<AppState>();
+                        let _ = state.pending_prompts.take_standby_label();
+                        for (lbl, w) in app.webview_windows() {
+                            if lbl.starts_with("confirm-pool-") {
+                                let _ = w.destroy();
+                            }
+                        }
+                        let eng = Arc::clone(&state.engine);
+                        tauri::async_runtime::block_on(eng.persist_downloads());
+                        app.exit(0);
                     }
                 }
             }
             WindowEvent::Destroyed => {
-                // Closing a confirm window with the X button must not leak its prompt.
-                if let Some(prompt_id) = window.label().strip_prefix("confirm-") {
-                    let prompt_id = prompt_id.to_string();
+                // Closing a confirm or standby pool window must clean up PromptStore.
+                let label = window.label().to_string();
+                if label.starts_with("confirm-") {
                     let app = window.app_handle().clone();
                     tauri::async_runtime::spawn(async move {
-                        app.state::<AppState>()
-                            .pending_prompts
-                            .remove(&prompt_id)
-                            .await;
+                        let store = &app.state::<AppState>().pending_prompts;
+                        store.clear_standby_if_matches(&label);
+                        store.remove_by_label(&label).await;
                     });
                 }
             }
@@ -811,8 +916,9 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 engine_setup.attach_app_handle(handle.clone()).await;
                 tc_setup.attach_app_handle(handle.clone()).await;
-                bridge_setup.start(handle).await;
+                bridge_setup.start(handle.clone()).await;
                 engine_setup.emit_downloads().await;
+                prewarm_confirm_standby(&handle);
             });
 
             clipboard::start_clipboard_watcher(app.handle().clone(), Arc::clone(&engine.settings));
@@ -843,7 +949,14 @@ pub fn run() {
                         });
                     }
                     "quit" => {
-                        let eng = Arc::clone(&app.state::<AppState>().engine);
+                        let state = app.state::<AppState>();
+                        let _ = state.pending_prompts.take_standby_label();
+                        for (lbl, w) in app.webview_windows() {
+                            if lbl.starts_with("confirm-pool-") {
+                                let _ = w.destroy();
+                            }
+                        }
+                        let eng = Arc::clone(&state.engine);
                         tauri::async_runtime::block_on(eng.persist_downloads());
                         app.exit(0);
                     }
@@ -864,9 +977,15 @@ pub fn run() {
             }
             tray.build(app)?;
 
-            // Auto-register Windows Explorer right-click menu & keep native host manifest path accurate
-            tauri::async_runtime::spawn_blocking(|| {
+            // Auto-register Windows Explorer right-click menu, autostart & keep native host manifest path accurate
+            let launch_on_startup = engine
+                .settings
+                .try_read()
+                .map(|s| s.launch_on_startup)
+                .unwrap_or(true);
+            tauri::async_runtime::spawn_blocking(move || {
                 native_host::ensure_manifest_exe_path();
+                let _ = shell_ext::set_launch_on_startup(launch_on_startup);
                 if !shell_ext::is_explorer_context_menu_enabled() {
                     let _ = shell_ext::set_explorer_context_menu(true);
                 }
@@ -930,6 +1049,8 @@ pub fn run() {
             probe_url,
             get_pending_prompt,
             remove_pending_prompt,
+            confirm_pool_ready,
+            get_clipboard_url,
             open_confirm_window,
             open_progress_window,
             set_download_speed_limit,

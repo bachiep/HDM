@@ -1,20 +1,34 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  Archive,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Cpu,
   ExternalLink,
+  File,
+  FileText,
+  Film,
   FolderOpen,
+  Music,
   Pause,
   Play,
   RefreshCw,
 } from "lucide-react";
-import type { AppSettings, DownloadItem, Language, ThemeMode } from "../types";
+import type {
+  AppSettings,
+  DownloadCategory,
+  DownloadItem,
+  Language,
+  ThemeMode,
+} from "../types";
 import { getTranslator, normalizeLanguage } from "../i18n";
 import {
   formatBytes,
   formatEta,
   formatSpeed,
   getItemProgressPercent,
+  normalizeCategory,
 } from "../lib/format";
 import {
   cancelDownload,
@@ -29,6 +43,7 @@ import {
   setCurrentWindowSize,
   setCurrentWindowTitle,
   setDownloadSpeedLimit,
+  updateSettings,
 } from "../lib/tauri";
 import { ChunkBar } from "./ChunkBar";
 
@@ -37,6 +52,23 @@ interface StandaloneProgressWindowProps {
 }
 
 type ProgressTab = "status" | "limiter" | "options";
+
+function renderCompleteIcon(cat: DownloadCategory): React.ReactNode {
+  switch (cat) {
+    case "Archives":
+      return <Archive size={34} strokeWidth={1.7} />;
+    case "Videos":
+      return <Film size={34} strokeWidth={1.7} />;
+    case "Audio":
+      return <Music size={34} strokeWidth={1.7} />;
+    case "Programs":
+      return <Cpu size={34} strokeWidth={1.7} />;
+    case "Documents":
+      return <FileText size={34} strokeWidth={1.7} />;
+    default:
+      return <File size={34} strokeWidth={1.7} />;
+  }
+}
 
 export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> = ({
   downloadId,
@@ -52,9 +84,10 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
   const [limiterSaved, setLimiterSaved] = useState(false);
   const [limiterError, setLimiterError] = useState<string | null>(null);
 
-  // Options tab state
+  // Options tab state synced with AppSettings.closeProgressOnComplete
   const [closeOnComplete, setCloseOnComplete] = useState(false);
   const prevStatusRef = useRef<string | null>(null);
+  const completeSizedRef = useRef(false);
 
   const language: Language = normalizeLanguage(settings?.language);
   const theme: ThemeMode = settings?.theme === "dark" ? "dark" : "light";
@@ -78,6 +111,7 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
         ]);
         if (!active) return;
         setSettings(loadedSettings);
+        setCloseOnComplete(Boolean(loadedSettings.closeProgressOnComplete ?? false));
         const found = list.find((d) => d.id === downloadId) ?? null;
         setItem(found);
         if (found?.speedLimitKbps && found.speedLimitKbps > 0) {
@@ -106,31 +140,83 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
   }, [downloadId]);
 
   const pct = item ? getItemProgressPercent(item) : 0;
+  const isDownloading = item?.status === "downloading";
+  const isCompleted = item?.status === "completed";
+  const isError = item?.status === "error";
+  const showCompleteView = isCompleted && !closeOnComplete;
 
   // Dynamic native OS window title
   useEffect(() => {
     if (!item) {
-      void setCurrentWindowTitle("HDM Download");
+      void setCurrentWindowTitle(`${t("progressWindowTitle")} — HDM`);
       return;
     }
-    if (item.status === "completed") {
+    if (showCompleteView) {
+      void setCurrentWindowTitle(`${t("downloadCompleteTitle")} — ${item.filename}`);
+    } else if (item.status === "completed") {
       void setCurrentWindowTitle(`${t("statusCompleted")} — ${item.filename}`);
     } else if (item.status === "error") {
       void setCurrentWindowTitle(`${t("statusError")} — ${item.filename}`);
     } else {
       void setCurrentWindowTitle(`${pct.toFixed(1)}% — ${item.filename}`);
     }
-  }, [item, pct, t]);
+  }, [item, pct, showCompleteView, t]);
 
-  // Auto-close dialog when download transitions to completed
+  // Auto-close or compact Download Complete (560x255) resize
   useEffect(() => {
     if (!item) return;
     const prev = prevStatusRef.current;
     prevStatusRef.current = item.status;
+
     if (closeOnComplete && prev !== "completed" && item.status === "completed") {
       void closeCurrentWindow();
+      return;
     }
-  }, [item, closeOnComplete]);
+
+    if (item.status === "completed" && !closeOnComplete && !completeSizedRef.current) {
+      completeSizedRef.current = true;
+      void setCurrentWindowSize(560, 255);
+    } else if (item.status !== "completed" && completeSizedRef.current) {
+      completeSizedRef.current = false;
+      void setCurrentWindowSize(560, showDetails ? 460 : 285);
+    }
+  }, [item, closeOnComplete, showDetails]);
+
+  // Keyboard shortcuts for Download Complete view (Enter = Open, Escape = Close)
+  useEffect(() => {
+    if (!showCompleteView || !item) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        void closeCurrentWindow();
+        return;
+      }
+      if (e.key === "Enter" && !e.defaultPrevented) {
+        const active = document.activeElement as HTMLElement | null;
+        if (active && active.tagName === "BUTTON") {
+          return;
+        }
+        e.preventDefault();
+        void openDownloadedFile(item.id);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [showCompleteView, item]);
+
+  const handleToggleCloseOnComplete = async (checked: boolean) => {
+    setCloseOnComplete(checked);
+    try {
+      const fresh = await getSettings();
+      const updated = await updateSettings({
+        ...fresh,
+        closeProgressOnComplete: checked,
+      });
+      setSettings(updated);
+    } catch {
+      // Non-fatal
+    }
+  };
 
   const handleApplyLimiter = async () => {
     setLimiterError(null);
@@ -169,26 +255,27 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
   const chunkStatusLabel = (status: string): string => {
     switch (status) {
       case "active":
-        return "Receiving data…";
+        return t("chunkReceiving");
       case "done":
-        return "Done";
+        return t("chunkDone");
       case "error":
-        return "Error";
+        return t("chunkError");
       case "pending":
-        return "Waiting…";
+        return t("chunkWaiting");
       default:
         return status;
     }
   };
 
-  const isDownloading = item?.status === "downloading";
-  const isCompleted = item?.status === "completed";
-  const isError = item?.status === "error";
-
   const statusText = () => {
     if (!item) return "—";
     switch (item.status) {
       case "downloading":
+        if (item.statusDetail) {
+          return item.statusDetail.toLowerCase().includes("mux")
+            ? t("statusMuxing")
+            : item.statusDetail;
+        }
         return t("statusDownloading");
       case "completed":
         return t("statusCompleted");
@@ -205,6 +292,76 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
     }
   };
 
+  if (showCompleteView && item) {
+    const cat = normalizeCategory(item.category);
+    const completedSize = item.totalSize ?? item.downloadedSize;
+    return (
+      <div className="idm-standalone-win">
+        <div className="idm-standalone-body idm-complete-body">
+          <div className="idm-complete-header">
+            <div className={`idm-preview-icon cat-${cat}`}>
+              {renderCompleteIcon(cat)}
+            </div>
+            <div className="idm-complete-meta">
+              <div className="idm-complete-badge">
+                <CheckCircle2 size={14} />
+                <span>{t("downloadCompleteTitle")}</span>
+              </div>
+              <div className="idm-complete-filename" title={item.filename}>
+                {item.filename}
+              </div>
+              <div className="idm-complete-size tnum">
+                {t("fieldFileSize")}: <strong>{formatBytes(completedSize)}</strong>
+              </div>
+            </div>
+          </div>
+
+          <div className="idm-complete-rows">
+            <div className="idm-prog-row">
+              <span className="k">{t("fieldUrlShort")}</span>
+              <span className="v" title={item.url}>
+                {item.url}
+              </span>
+            </div>
+            <div className="idm-prog-row">
+              <span className="k">{t("savedToLabel")}</span>
+              <span className="v kv-mono" title={item.savePath}>
+                {item.savePath}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div className="idm-standalone-footer">
+          <div />
+          <div className="idm-standalone-footer-right">
+            <button
+              type="button"
+              className="idm-mini-btn primary"
+              onClick={() => void openDownloadedFile(item.id)}
+            >
+              <ExternalLink size={13} /> {t("btnOpen")}
+            </button>
+            <button
+              type="button"
+              className="idm-mini-btn"
+              onClick={() => void openDownloadFolder(item.id)}
+            >
+              <FolderOpen size={13} /> {t("btnOpenFolder")}
+            </button>
+            <button
+              type="button"
+              className="idm-mini-btn"
+              onClick={() => void closeCurrentWindow()}
+            >
+              {t("btnClose")}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="idm-standalone-win">
       {/* Classic 3-Tab IDM Strip */}
@@ -216,7 +373,7 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
           className={`idm-tab-btn ${tab === "status" ? "active" : ""}`}
           onClick={() => setTab("status")}
         >
-          Download status
+          {t("tabDownloadStatus")}
         </button>
         <button
           type="button"
@@ -225,7 +382,7 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
           className={`idm-tab-btn ${tab === "limiter" ? "active" : ""}`}
           onClick={() => setTab("limiter")}
         >
-          Speed Limiter
+          {t("tabSpeedLimiter")}
         </button>
         <button
           type="button"
@@ -234,7 +391,7 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
           className={`idm-tab-btn ${tab === "options" ? "active" : ""}`}
           onClick={() => setTab("options")}
         >
-          Options
+          {t("tabOptions")}
         </button>
       </div>
 
@@ -242,7 +399,7 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
       <div className="idm-standalone-body">
         {!item ? (
           <div className="idm-standalone-loading">
-            <span>Download not found or removed.</span>
+            <span>{t("downloadNotFound")}</span>
           </div>
         ) : tab === "status" ? (
           <>
@@ -261,7 +418,7 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
                 </span>
               </div>
               <div className="idm-prog-row">
-                <span className="k">File size</span>
+                <span className="k">{t("fieldFileSize")}</span>
                 <span className="v">
                   {item.totalSize ? formatBytes(item.totalSize) : t("unknownSize")}
                 </span>
@@ -273,21 +430,21 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
                 </span>
               </div>
               <div className="idm-prog-row">
-                <span className="k">Transfer rate</span>
+                <span className="k">{t("fieldTransferRate")}</span>
                 <span className="v">
                   {isDownloading ? formatSpeed(item.speedBytesPerSec) : "0 B/s"}
                 </span>
               </div>
               <div className="idm-prog-row">
-                <span className="k">Time left</span>
+                <span className="k">{t("fieldTimeLeft")}</span>
                 <span className="v">
                   {isDownloading ? formatEta(item.etaSeconds) : "—"}
                 </span>
               </div>
               <div className="idm-prog-row">
-                <span className="k">Resume capability</span>
+                <span className="k">{t("fieldResumeCapability")}</span>
                 <span className="v">
-                  {item.resumable ? "Yes" : "No"}
+                  {item.resumable ? t("yesLabel") : t("noLabel")}
                 </span>
               </div>
             </div>
@@ -395,12 +552,12 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
                 checked={limiterEnabled}
                 onChange={(e) => setLimiterEnabled(e.target.checked)}
               />
-              <span>Use speed limiter for this download</span>
+              <span>{t("useSpeedLimiter")}</span>
             </label>
 
             <div className="idm-confirm-row">
               <label className="idm-confirm-label" htmlFor="sp-limit-kbps">
-                Maximum download speed (KB/s)
+                {t("maxDownloadSpeedKbps")}
               </label>
               <div className="input-with-btn">
                 <input
@@ -418,13 +575,13 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
                   className="idm-mini-btn primary"
                   onClick={() => void handleApplyLimiter()}
                 >
-                  Apply
+                  {t("btnApply")}
                 </button>
               </div>
             </div>
 
             {limiterSaved && (
-              <span className="hash-ok-tag">Speed limit updated.</span>
+              <span className="hash-ok-tag">{t("speedLimitUpdated")}</span>
             )}
             {limiterError && <div className="dl-error-banner">{limiterError}</div>}
           </div>
@@ -434,9 +591,9 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
               <input
                 type="checkbox"
                 checked={closeOnComplete}
-                onChange={(e) => setCloseOnComplete(e.target.checked)}
+                onChange={(e) => void handleToggleCloseOnComplete(e.target.checked)}
               />
-              <span>Close dialog when download completes</span>
+              <span>{t("closeOnCompleteLabel")}</span>
             </label>
           </div>
         )}
@@ -453,21 +610,21 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
                 className="idm-mini-btn primary"
                 onClick={() => item && void openDownloadedFile(item.id)}
               >
-                <ExternalLink size={13} /> Open
+                <ExternalLink size={13} /> {t("btnOpen")}
               </button>
               <button
                 type="button"
                 className="idm-mini-btn"
                 onClick={() => item && void openDownloadFolder(item.id)}
               >
-                <FolderOpen size={13} /> Open folder
+                <FolderOpen size={13} /> {t("btnOpenFolder")}
               </button>
               <button
                 type="button"
                 className="idm-mini-btn"
                 onClick={() => void closeCurrentWindow()}
               >
-                Close
+                {t("btnClose")}
               </button>
             </div>
           </>
@@ -480,14 +637,14 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
                 className="idm-mini-btn primary"
                 onClick={() => item && void resumeDownload(item.id)}
               >
-                <RefreshCw size={13} /> Retry
+                <RefreshCw size={13} /> {t("btnRetry")}
               </button>
               <button
                 type="button"
                 className="idm-mini-btn"
                 onClick={() => void closeCurrentWindow()}
               >
-                Close
+                {t("btnClose")}
               </button>
             </div>
           </>
@@ -500,11 +657,11 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
             >
               {showDetails ? (
                 <>
-                  <ChevronUp size={13} /> Hide details
+                  <ChevronUp size={13} /> {t("btnHideDetails")}
                 </>
               ) : (
                 <>
-                  <ChevronDown size={13} /> Show details
+                  <ChevronDown size={13} /> {t("btnShowDetails")}
                 </>
               )}
             </button>

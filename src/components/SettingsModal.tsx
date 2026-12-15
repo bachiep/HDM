@@ -253,7 +253,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             className={`idm-tab-btn ${tab === "scheduler" ? "active" : ""}`}
             onClick={() => setTab("scheduler")}
           >
-            Scheduler
+            {t("tabScheduler")}
           </button>
           <button
             type="button"
@@ -358,7 +358,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                   <div className="form-field">
                     <label className="form-label" htmlFor="set-dup-policy">
-                      If file exists
+                      {t("ifFileExists")}
                     </label>
                     <select
                       id="set-dup-policy"
@@ -368,9 +368,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         setDraft((p) => ({ ...p, duplicatePolicy: e.target.value }))
                       }
                     >
-                      <option value="rename">Auto-rename (file (1).ext)</option>
-                      <option value="overwrite">Overwrite existing</option>
-                      <option value="skip">Skip download</option>
+                      <option value="rename">{t("dupRename")}</option>
+                      <option value="overwrite">{t("dupOverwrite")}</option>
+                      <option value="skip">{t("dupSkip")}</option>
                     </select>
                   </div>
                 </div>
@@ -378,7 +378,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div className="form-row-2">
                   <div className="form-field">
                     <label className="form-label" htmlFor="set-max-retries">
-                      Auto-Retry (Max retries)
+                      {t("autoRetryMax")}
                     </label>
                     <input
                       id="set-max-retries"
@@ -398,7 +398,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                   <div className="form-field">
                     <label className="form-label" htmlFor="set-retry-delay">
-                      Retry Delay (s)
+                      {t("retryDelaySecs")}
                     </label>
                     <input
                       id="set-retry-delay"
@@ -420,7 +420,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div className="form-row-2">
                   <div className="form-field">
                     <label className="form-label" htmlFor="set-proxy-url">
-                      Proxy URL (HTTP / SOCKS5)
+                      {t("proxyUrlLabel")}
                     </label>
                     <input
                       id="set-proxy-url"
@@ -436,7 +436,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                   <div className="form-field">
                     <label className="form-label" htmlFor="set-custom-ua">
-                      Custom User-Agent
+                      {t("customUserAgentLabel")}
                     </label>
                     <input
                       id="set-custom-ua"
@@ -446,14 +446,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       onChange={(e) =>
                         setDraft((p) => ({ ...p, customUserAgent: e.target.value }))
                       }
-                      placeholder="Leave blank for default"
+                      placeholder={t("customUserAgentPlaceholder")}
                     />
                   </div>
                 </div>
 
                 <div className="form-field">
                   <label className="form-label" htmlFor="set-cookies">
-                    Browser Cookies (YouTube / Instagram / Facebook / TikTok)
+                    {t("browserCookiesLabel")}
                   </label>
                   <div className="input-with-btn">
                     <select
@@ -474,20 +474,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         }
                       }}
                     >
-                      <option value="">None</option>
+                      <option value="">{t("optNone")}</option>
                       <option value="edge">Microsoft Edge</option>
                       <option value="chrome">Google Chrome</option>
                       <option value="firefox">Mozilla Firefox</option>
                       <option value="brave">Brave</option>
                       <option value="opera">Opera</option>
-                      <option value="__file__">cookies.txt file…</option>
+                      <option value="__file__">{t("cookiesTxtOption")}</option>
                     </select>
                     {(draft.cookieSource ?? "").startsWith("file:") && (
                       <button
                         type="button"
                         className="btn"
                         onClick={() => void handlePickCookiesFile()}
-                        title="Choose cookies.txt"
+                        title={t("cookiesTxtOption")}
                       >
                         <FolderOpen size={14} />
                       </button>
@@ -501,7 +501,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       {testingCookie ? (
                         <Loader2 size={13} className="spin" />
                       ) : (
-                        <span>Test</span>
+                        <span>{t("btnTest")}</span>
                       )}
                     </button>
                   </div>
@@ -547,7 +547,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div className="form-row-2">
                   <div className="toggle-card">
                     <div className="toggle-info">
-                      <span className="toggle-title">Embed Metadata &amp; Thumbnail</span>
+                      <span className="toggle-title">{t("embedMetadataThumb")}</span>
                     </div>
                     <button
                       type="button"
@@ -579,7 +579,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                   <div className="toggle-card">
                     <div className="toggle-info">
-                      <span className="toggle-title">SponsorBlock (Skip Sponsors)</span>
+                      <span className="toggle-title">{t("sponsorBlockLabel")}</span>
                     </div>
                     <button
                       type="button"
@@ -674,6 +674,46 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       setDraft((p) => ({
                         ...p,
                         minimizeToTray: !(p.minimizeToTray ?? false),
+                      }))
+                    }
+                  >
+                    <span className="switch-knob" />
+                  </button>
+                </div>
+
+                <div className="toggle-card">
+                  <div className="toggle-info">
+                    <span className="toggle-title">{t("closeProgressOnCompleteLabel")}</span>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={Boolean(draft.closeProgressOnComplete ?? false)}
+                    className={`switch ${draft.closeProgressOnComplete ? "on" : ""}`}
+                    onClick={() =>
+                      setDraft((p) => ({
+                        ...p,
+                        closeProgressOnComplete: !(p.closeProgressOnComplete ?? false),
+                      }))
+                    }
+                  >
+                    <span className="switch-knob" />
+                  </button>
+                </div>
+
+                <div className="toggle-card">
+                  <div className="toggle-info">
+                    <span className="toggle-title">{t("launchOnStartupLabel")}</span>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={Boolean(draft.launchOnStartup ?? true)}
+                    className={`switch ${draft.launchOnStartup ?? true ? "on" : ""}`}
+                    onClick={() =>
+                      setDraft((p) => ({
+                        ...p,
+                        launchOnStartup: !(p.launchOnStartup ?? true),
                       }))
                     }
                   >
@@ -838,11 +878,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       >
                         {updatingYtdlp ? (
                           <>
-                            <Loader2 size={12} className="spin" /> Updating…
+                            <Loader2 size={12} className="spin" /> {t("updatingEllipsis")}
                           </>
                         ) : (
                           <>
-                            <RefreshCw size={12} /> Update yt-dlp
+                            <RefreshCw size={12} /> {t("btnUpdateYtdlp")}
                           </>
                         )}
                       </button>
@@ -869,11 +909,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         >
                           {installingFfmpeg ? (
                             <>
-                              <Loader2 size={12} className="spin" /> Installing…
+                              <Loader2 size={12} className="spin" /> {t("installingEllipsis")}
                             </>
                           ) : (
                             <>
-                              <Wrench size={12} /> Install FFmpeg
+                              <Wrench size={12} /> {t("btnInstallFfmpeg")}
                             </>
                           )}
                         </button>

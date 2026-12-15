@@ -111,6 +111,7 @@ pub fn load_downloads() -> Vec<DownloadItem> {
                     item.status = "paused".to_string();
                     item.speed_bytes_per_sec = 0;
                     item.eta_seconds = None;
+                    item.status_detail = None;
                     for chunk in &mut item.chunks {
                         if chunk.status == "active" {
                             chunk.status = "pending".to_string();
@@ -128,4 +129,64 @@ pub fn save_downloads(downloads: &[DownloadItem]) -> Result<(), String> {
     let json = serde_json::to_vec_pretty(downloads)
         .map_err(|e| format!("Failed to serialize downloads state: {}", e))?;
     atomic_write(&state_path(), &json)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::models::{AppSettings, IncomingBrowserDownload, ProbeUrlResult};
+
+    #[test]
+    fn test_legacy_settings_json_deserializes_with_defaults() {
+        let legacy_json = r#"{
+            "defaultSaveDir": "C:\\Downloads",
+            "maxConcurrentDownloads": 3,
+            "defaultConnections": 8,
+            "speedLimitKbps": 0,
+            "language": "vi",
+            "theme": "light",
+            "autoCategorize": true,
+            "clipboardWatch": true,
+            "wsPort": 45890,
+            "wsToken": "abc123"
+        }"#;
+        let parsed: AppSettings = serde_json::from_str(legacy_json).unwrap();
+        assert!(!parsed.close_progress_on_complete);
+        assert!(parsed.launch_on_startup);
+        assert_eq!(parsed.ws_port, 45890);
+    }
+
+    #[test]
+    fn test_incoming_browser_download_and_probe_serde() {
+        let json_in = r#"{
+            "url": "https://example.com/archive.zip",
+            "filename": "archive.zip",
+            "headers": { "Cookie": "a=b" },
+            "isMedia": false,
+            "fileSize": 1048576,
+            "contentType": "application/zip",
+            "referer": "https://example.com/"
+        }"#;
+        let incoming: IncomingBrowserDownload = serde_json::from_str(json_in).unwrap();
+        assert_eq!(incoming.file_size, Some(1_048_576));
+        assert_eq!(incoming.content_type.as_deref(), Some("application/zip"));
+        assert_eq!(incoming.referer.as_deref(), Some("https://example.com/"));
+
+        let legacy_incoming: IncomingBrowserDownload =
+            serde_json::from_str(r#"{"url":"https://example.com/a.bin","filename":null,"headers":null,"isMedia":false}"#)
+                .unwrap();
+        assert_eq!(legacy_incoming.file_size, None);
+        assert_eq!(legacy_incoming.content_type, None);
+        assert_eq!(legacy_incoming.referer, None);
+
+        let probe = ProbeUrlResult {
+            url: "https://example.com/a.zip".to_string(),
+            filename: "a.zip".to_string(),
+            total_size: None,
+            resumable: false,
+            category: "Archives".to_string(),
+            is_html_warning: true,
+        };
+        let serialized = serde_json::to_string(&probe).unwrap();
+        assert!(serialized.contains("\"isHtmlWarning\":true"));
+    }
 }

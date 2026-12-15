@@ -1,95 +1,98 @@
-import React, { useEffect, useState } from "react";
-import { Download, Film, FolderOpen, X } from "lucide-react";
-import type { AddDownloadRequest, DownloadCategory } from "../types";
-import { DOWNLOAD_CATEGORIES } from "../types";
+import React, { useEffect, useRef, useState } from "react";
+import { ChevronDown, ChevronRight, Link2, X } from "lucide-react";
 import type { TranslationKey } from "../i18n";
-import { isValidHttpUrl } from "../lib/format";
-import { pickDirectory } from "../lib/tauri";
+import { isMediaPlatformUrl, isValidHttpUrl } from "../lib/format";
+import { getClipboardUrl, openConfirmWindow } from "../lib/tauri";
 
 interface AddDownloadModalProps {
   open: boolean;
-  initialUseYtdlp: boolean;
   initialUrl?: string;
-  defaultSaveDir: string;
-  defaultConnections: number;
   onClose: () => void;
-  onSubmit: (req: AddDownloadRequest) => Promise<void>;
   t: (key: TranslationKey) => string;
 }
 
-const CAT_KEYS: Record<DownloadCategory, TranslationKey> = {
-  Videos: "catVideos",
-  Audio: "catAudio",
-  Documents: "catDocuments",
-  Archives: "catArchives",
-  Programs: "catPrograms",
-  Other: "catOther",
-};
+function encodeBasicAuthUtf8(username: string, password: string): string {
+  const bytes = new TextEncoder().encode(`${username}:${password}`);
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return `Basic ${btoa(binary)}`;
+}
 
 export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
   open,
-  initialUseYtdlp,
   initialUrl = "",
-  defaultSaveDir,
-  defaultConnections,
   onClose,
-  onSubmit,
   t,
 }) => {
   const [url, setUrl] = useState(initialUrl);
-  const [filename, setFilename] = useState("");
-  const [saveDir, setSaveDir] = useState(defaultSaveDir);
-  const [connections, setConnections] = useState(defaultConnections);
-  const [category, setCategory] = useState<string>("");
-  const [expectedHash, setExpectedHash] = useState("");
-  const [useYtdlp, setUseYtdlp] = useState(initialUseYtdlp);
+  const [useAuth, setUseAuth] = useState(false);
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const urlInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    if (open) {
-      setUrl(initialUrl);
-      setFilename("");
-      setSaveDir(defaultSaveDir);
-      setConnections(defaultConnections);
-      setCategory("");
-      setExpectedHash("");
-      setUseYtdlp(initialUseYtdlp);
-      setError(null);
-      setSubmitting(false);
+    if (!open) return;
+    let active = true;
+
+    setUrl(initialUrl);
+    setUseAuth(false);
+    setUsername("");
+    setPassword("");
+    setError(null);
+    setSubmitting(false);
+
+    if (!initialUrl.trim()) {
+      void getClipboardUrl()
+        .then((clipUrl) => {
+          if (active && clipUrl) {
+            setUrl((prev) => (prev.trim() ? prev : clipUrl));
+          }
+        })
+        .catch(() => {});
     }
-  }, [open, initialUseYtdlp, initialUrl, defaultSaveDir, defaultConnections]);
+
+    window.setTimeout(() => {
+      if (active) {
+        urlInputRef.current?.focus();
+        urlInputRef.current?.select();
+      }
+    }, 10);
+
+    return () => {
+      active = false;
+    };
+  }, [open, initialUrl]);
 
   if (!open) return null;
 
-  const handleBrowse = async () => {
-    const picked = await pickDirectory(saveDir || defaultSaveDir);
-    if (picked) setSaveDir(picked);
-  };
-
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!isValidHttpUrl(url)) {
+    const trimmed = url.trim();
+    if (!isValidHttpUrl(trimmed)) {
       setError(t("invalidUrlError"));
       return;
     }
+
     setError(null);
     setSubmitting(true);
     try {
-      const req: AddDownloadRequest = {
-        url: url.trim(),
-        filename: filename.trim() || undefined,
-        saveDir: saveDir.trim() || undefined,
-        connections,
-        category: category || undefined,
-        expectedHash: expectedHash.trim() || undefined,
-        useYtdlp,
-      };
-      await onSubmit(req);
+      const headers: Record<string, string> | null =
+        useAuth && username.trim()
+          ? { Authorization: encodeBasicAuthUtf8(username.trim(), password) }
+          : null;
+
+      await openConfirmWindow({
+        url: trimmed,
+        headers,
+        isMedia: isMediaPlatformUrl(trimmed),
+      });
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
-    } finally {
       setSubmitting(false);
     }
   };
@@ -97,7 +100,7 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
   return (
     <div className="modal-backdrop" onMouseDown={onClose}>
       <div
-        className="modal-panel"
+        className="modal-panel idm-add-dialog"
         role="dialog"
         aria-modal="true"
         aria-labelledby="add-modal-title"
@@ -105,10 +108,15 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
       >
         <div className="modal-header">
           <h2 id="add-modal-title" className="modal-title">
-            {useYtdlp ? <Film size={18} /> : <Download size={18} />}
-            <span>{useYtdlp ? t("addModalMediaTitle") : t("addModalTitle")}</span>
+            <Link2 size={17} />
+            <span>{t("addAddressTitle")}</span>
           </h2>
-          <button type="button" className="icon-action" onClick={onClose} aria-label={t("cancel")}>
+          <button
+            type="button"
+            className="icon-action"
+            onClick={onClose}
+            aria-label={t("cancel")}
+          >
             <X size={16} />
           </button>
         </div>
@@ -117,9 +125,10 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
           <div className="modal-body">
             <div className="form-field">
               <label className="form-label" htmlFor="add-url-input">
-                {t("urlLabel")}
+                {t("fieldUrlShort")}
               </label>
               <input
+                ref={urlInputRef}
                 id="add-url-input"
                 type="url"
                 className="form-input"
@@ -135,105 +144,47 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
               {error && <span className="form-error">{error}</span>}
             </div>
 
-            <div className="form-row-2">
-              <div className="form-field">
-                <label className="form-label" htmlFor="add-filename-input">
-                  {t("filenameLabel")}
-                </label>
-                <input
-                  id="add-filename-input"
-                  type="text"
-                  className="form-input"
-                  value={filename}
-                  onChange={(e) => setFilename(e.target.value)}
-                  placeholder={t("filenamePlaceholder")}
-                />
-              </div>
-
-              <div className="form-field">
-                <label className="form-label" htmlFor="add-category-select">
-                  {t("categoryLabel")}
-                </label>
-                <select
-                  id="add-category-select"
-                  className="form-select"
-                  value={category}
-                  onChange={(e) => setCategory(e.target.value)}
-                >
-                  <option value="">{t("categoryAuto")}</option>
-                  {DOWNLOAD_CATEGORIES.map((cat) => (
-                    <option key={cat} value={cat}>
-                      {t(CAT_KEYS[cat])}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-
-            <div className="form-field">
-              <label className="form-label" htmlFor="add-savedir-input">
-                {t("saveDirLabel")}
-              </label>
-              <div className="input-with-btn">
-                <input
-                  id="add-savedir-input"
-                  type="text"
-                  className="form-input"
-                  value={saveDir}
-                  onChange={(e) => setSaveDir(e.target.value)}
-                />
-                <button type="button" className="btn" onClick={handleBrowse}>
-                  <FolderOpen size={15} />
-                  <span>{t("browse")}</span>
-                </button>
-              </div>
-            </div>
-
-            <div className="form-field">
-              <label className="form-label" htmlFor="add-connections-slider">
-                <span>{t("connectionsLabel")}</span>
-                <strong className="tnum">{connections}</strong>
-              </label>
-              <input
-                id="add-connections-slider"
-                type="range"
-                min={1}
-                max={32}
-                value={connections}
-                onChange={(e) => setConnections(Number(e.target.value))}
-                className="range-input"
-                disabled={useYtdlp}
-              />
-            </div>
-
-            <div className="form-field">
-              <label className="form-label" htmlFor="add-hash-input">
-                {t("expectedHashInputLabel")}
-              </label>
-              <input
-                id="add-hash-input"
-                type="text"
-                className="form-input kv-mono"
-                value={expectedHash}
-                onChange={(e) => setExpectedHash(e.target.value)}
-                placeholder={t("expectedHashPlaceholder")}
-              />
-            </div>
-
-            <div className="toggle-card">
-              <div className="toggle-info">
-                <span className="toggle-title">{t("useYtdlpLabel")}</span>
-                <span className="toggle-desc">{t("useYtdlpHint")}</span>
-              </div>
+            <div className="idm-auth-section">
               <button
                 type="button"
-                role="switch"
-                aria-checked={useYtdlp}
-                className={`switch ${useYtdlp ? "on" : ""}`}
-                onClick={() => setUseYtdlp((v) => !v)}
+                className="idm-auth-toggle"
+                onClick={() => setUseAuth((v) => !v)}
+                aria-expanded={useAuth}
               >
-                <span className="switch-knob" />
+                {useAuth ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                <span>{t("useAuthorization")}</span>
               </button>
+
+              {useAuth && (
+                <div className="form-row-2 idm-auth-fields">
+                  <div className="form-field">
+                    <label className="form-label" htmlFor="add-auth-user">
+                      {t("authUsername")}
+                    </label>
+                    <input
+                      id="add-auth-user"
+                      type="text"
+                      className="form-input"
+                      value={username}
+                      onChange={(e) => setUsername(e.target.value)}
+                      autoComplete="username"
+                    />
+                  </div>
+                  <div className="form-field">
+                    <label className="form-label" htmlFor="add-auth-pass">
+                      {t("authPassword")}
+                    </label>
+                    <input
+                      id="add-auth-pass"
+                      type="password"
+                      className="form-input"
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      autoComplete="current-password"
+                    />
+                  </div>
+                </div>
+              )}
             </div>
           </div>
 
@@ -242,8 +193,7 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
               {t("cancel")}
             </button>
             <button type="submit" className="btn btn-primary" disabled={submitting}>
-              <Download size={15} />
-              <span>{t("startDownload")}</span>
+              <span>{t("okLabel")}</span>
             </button>
           </div>
         </form>

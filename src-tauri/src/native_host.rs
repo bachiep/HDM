@@ -13,7 +13,7 @@ use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
 
 const HOST_NAME: &str = "com.bachiep.hdm";
-const MAX_NATIVE_MSG_BYTES: usize = 64 * 1024;
+pub const MAX_NATIVE_MSG_BYTES: usize = 512 * 1024;
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -173,10 +173,9 @@ where
     })
 }
 
-fn read_native_message() -> io::Result<Option<Value>> {
-    let mut stdin = io::stdin().lock();
+fn read_native_message_from<R: Read>(reader: &mut R) -> io::Result<Option<Value>> {
     let mut len_buf = [0u8; 4];
-    match stdin.read_exact(&mut len_buf) {
+    match reader.read_exact(&mut len_buf) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(e) => return Err(e),
@@ -189,19 +188,28 @@ fn read_native_message() -> io::Result<Option<Value>> {
         ));
     }
     let mut body = vec![0u8; len];
-    stdin.read_exact(&mut body)?;
+    reader.read_exact(&mut body)?;
     let val: Value = serde_json::from_slice(&body)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     Ok(Some(val))
 }
 
-fn write_native_message(val: &Value) -> io::Result<()> {
+fn read_native_message() -> io::Result<Option<Value>> {
+    let mut stdin = io::stdin().lock();
+    read_native_message_from(&mut stdin)
+}
+
+fn write_native_message_to<W: Write>(writer: &mut W, val: &Value) -> io::Result<()> {
     let bytes = serde_json::to_vec(val)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    writer.write_all(&(bytes.len() as u32).to_le_bytes())?;
+    writer.write_all(&bytes)?;
+    writer.flush()
+}
+
+fn write_native_message(val: &Value) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
-    stdout.write_all(&(bytes.len() as u32).to_le_bytes())?;
-    stdout.write_all(&bytes)?;
-    stdout.flush()
+    write_native_message_to(&mut stdout, val)
 }
 
 pub fn is_bridge_running(ws_port: u16) -> bool {
@@ -218,8 +226,44 @@ pub fn handle_ping_action(msg: &Value, ws_port: u16) -> Option<Value> {
     }
 }
 
-fn ensure_hdm_gui_running(ws_port: u16) -> Result<(), String> {
+pub fn is_show_main_action(msg: &Value) -> bool {
+    msg.get("action").and_then(|v| v.as_str()) == Some("show_main")
+        || msg.get("type").and_then(|v| v.as_str()) == Some("show_main")
+}
+
+pub fn is_add_download_action(msg: &Value) -> bool {
+    msg.get("type").and_then(|v| v.as_str()) == Some("add_download")
+        || msg.get("action").and_then(|v| v.as_str()) == Some("add_download")
+}
+
+pub fn unsupported_action_reply(request_id: Option<&Value>) -> Value {
+    with_request_id(
+        json!({ "ok": false, "error": "Unsupported action" }),
+        request_id,
+    )
+}
+
+pub fn with_request_id(mut reply: Value, request_id: Option<&Value>) -> Value {
+    if let Some(req_id) = request_id.filter(|v| !v.is_null()) {
+        if let Some(obj) = reply.as_object_mut() {
+            obj.insert("requestId".to_string(), req_id.clone());
+        }
+    }
+    reply
+}
+
+fn wait_for_bridge_ready(ws_port: u16) -> Result<(), String> {
     let addr = SocketAddr::from(([127, 0, 0, 1], ws_port));
+    for _ in 0..30 {
+        std::thread::sleep(Duration::from_millis(200));
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok() {
+            return Ok(());
+        }
+    }
+    Err("Timed out waiting for HDM desktop bridge".to_string())
+}
+
+fn ensure_hdm_gui_running(ws_port: u16) -> Result<(), String> {
     if is_bridge_running(ws_port) {
         return Ok(());
     }
@@ -233,13 +277,19 @@ fn ensure_hdm_gui_running(ws_port: u16) -> Result<(), String> {
     cmd.spawn()
         .map_err(|e| format!("Failed to launch HDM GUI: {}", e))?;
 
-    for _ in 0..30 {
-        std::thread::sleep(Duration::from_millis(200));
-        if TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok() {
-            return Ok(());
-        }
-    }
-    Err("Timed out waiting for HDM desktop bridge".to_string())
+    wait_for_bridge_ready(ws_port)
+}
+
+fn launch_hdm_main_gui(ws_port: u16) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut cmd = Command::new(exe);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd.spawn()
+        .map_err(|e| format!("Failed to launch HDM main window: {}", e))?;
+
+    wait_for_bridge_ready(ws_port)
 }
 
 async fn forward_to_bridge(port: u16, token: &str, msg: Value) -> Result<Value, String> {
@@ -265,7 +315,8 @@ async fn forward_to_bridge(port: u16, token: &str, msg: Value) -> Result<Value, 
         return Err(format!("WS auth rejected: {}", auth_reply));
     }
 
-    if msg.get("type").and_then(|v| v.as_str()) == Some("add_download") {
+    let msg_type = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    if msg_type == "add_download" || msg_type == "show_main" {
         ws.send(Message::Text(msg.to_string()))
             .await
             .map_err(|e| format!("WS forward failed: {}", e))?;
@@ -280,27 +331,8 @@ async fn forward_to_bridge(port: u16, token: &str, msg: Value) -> Result<Value, 
 }
 
 /// Entry point when invoked by Chrome/Edge Native Messaging.
+/// Keeps a persistent `connectNative` stdio loop until the browser closes stdin (EOF).
 pub fn run_native_host() {
-    let settings = storage::load_settings();
-    let msg = match read_native_message() {
-        Ok(Some(v)) => v,
-        Ok(None) => return,
-        Err(e) => {
-            let _ = write_native_message(&json!({ "ok": false, "error": e.to_string() }));
-            return;
-        }
-    };
-
-    if let Some(ping_reply) = handle_ping_action(&msg, settings.ws_port) {
-        let _ = write_native_message(&ping_reply);
-        return;
-    }
-
-    if let Err(e) = ensure_hdm_gui_running(settings.ws_port) {
-        let _ = write_native_message(&json!({ "ok": false, "error": e }));
-        return;
-    }
-
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -312,12 +344,85 @@ pub fn run_native_host() {
         }
     };
 
-    match rt.block_on(forward_to_bridge(settings.ws_port, &settings.ws_token, msg)) {
-        Ok(reply) => {
-            let _ = write_native_message(&json!({ "ok": true, "reply": reply }));
+    loop {
+        let msg = match read_native_message() {
+            Ok(Some(v)) => v,
+            Ok(None) => break,
+            Err(e) => {
+                let _ = write_native_message(&json!({ "ok": false, "error": e.to_string() }));
+                break;
+            }
+        };
+
+        let request_id = msg.get("requestId").cloned().filter(|v| !v.is_null());
+        let settings = storage::load_settings();
+
+        if let Some(ping_reply) = handle_ping_action(&msg, settings.ws_port) {
+            let out = with_request_id(ping_reply, request_id.as_ref());
+            if write_native_message(&out).is_err() {
+                break;
+            }
+            continue;
         }
-        Err(e) => {
-            let _ = write_native_message(&json!({ "ok": false, "error": e }));
+
+        if is_show_main_action(&msg) {
+            let reply = if is_bridge_running(settings.ws_port) {
+                let ws_msg = json!({ "type": "show_main" });
+                match rt.block_on(forward_to_bridge(
+                    settings.ws_port,
+                    &settings.ws_token,
+                    ws_msg,
+                )) {
+                    Ok(r) => json!({ "ok": true, "reply": r }),
+                    Err(e) => json!({ "ok": false, "error": e }),
+                }
+            } else {
+                match launch_hdm_main_gui(settings.ws_port) {
+                    Ok(()) => json!({ "ok": true, "launched": true }),
+                    Err(e) => json!({ "ok": false, "error": e }),
+                }
+            };
+            let out = with_request_id(reply, request_id.as_ref());
+            if write_native_message(&out).is_err() {
+                break;
+            }
+            continue;
+        }
+
+        if is_add_download_action(&msg) {
+            if let Err(e) = ensure_hdm_gui_running(settings.ws_port) {
+                let out = with_request_id(json!({ "ok": false, "error": e }), request_id.as_ref());
+                if write_native_message(&out).is_err() {
+                    break;
+                }
+                continue;
+            }
+
+            let mut forward_msg = msg;
+            if forward_msg.get("type").and_then(|v| v.as_str()).is_none() {
+                if let Some(obj) = forward_msg.as_object_mut() {
+                    obj.insert("type".to_string(), json!("add_download"));
+                }
+            }
+
+            let reply = match rt.block_on(forward_to_bridge(
+                settings.ws_port,
+                &settings.ws_token,
+                forward_msg,
+            )) {
+                Ok(r) => json!({ "ok": true, "reply": r }),
+                Err(e) => json!({ "ok": false, "error": e }),
+            };
+            let out = with_request_id(reply, request_id.as_ref());
+            if write_native_message(&out).is_err() {
+                break;
+            }
+            continue;
+        }
+
+        let out = unsupported_action_reply(request_id.as_ref());
+        if write_native_message(&out).is_err() {
+            break;
         }
     }
 }
@@ -370,5 +475,63 @@ mod tests {
         assert!(!is_production_hdm_exe());
         // Calling register_for_origin in tests must be a safe no-op
         assert!(register_for_origin("chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").is_ok());
+    }
+
+    #[test]
+    fn test_native_framing_multi_message_and_large_payload() {
+        assert_eq!(MAX_NATIVE_MSG_BYTES, 512 * 1024);
+
+        let large_cookie = "c=".to_string() + &"x".repeat(120 * 1024);
+        let msg1 = json!({
+            "requestId": "req-1",
+            "type": "add_download",
+            "url": "https://example.com/file.zip",
+            "headers": { "Cookie": large_cookie }
+        });
+        let msg2 = json!({
+            "requestId": 42,
+            "action": "show_main"
+        });
+
+        let mut buf = Vec::new();
+        write_native_message_to(&mut buf, &msg1).unwrap();
+        write_native_message_to(&mut buf, &msg2).unwrap();
+
+        let mut cursor = std::io::Cursor::new(buf);
+        let decoded1 = read_native_message_from(&mut cursor).unwrap().unwrap();
+        assert_eq!(decoded1["requestId"], "req-1");
+        let decoded2 = read_native_message_from(&mut cursor).unwrap().unwrap();
+        assert_eq!(decoded2["requestId"], 42);
+        assert!(is_show_main_action(&decoded2));
+        // EOF returns Ok(None)
+        assert!(read_native_message_from(&mut cursor).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_with_request_id_and_show_main_action() {
+        assert!(is_show_main_action(&json!({ "action": "show_main" })));
+        assert!(is_show_main_action(&json!({ "type": "show_main" })));
+        assert!(!is_show_main_action(&json!({ "action": "ping" })));
+
+        let req_id = json!("abc-123");
+        let r1 = with_request_id(json!({ "ok": true, "running": false }), Some(&req_id));
+        assert_eq!(r1["requestId"], "abc-123");
+        assert_eq!(r1["ok"], true);
+
+        let r2 = with_request_id(json!({ "ok": false, "error": "boom" }), Some(&req_id));
+        assert_eq!(r2["requestId"], "abc-123");
+        assert_eq!(r2["ok"], false);
+
+        let r3 = with_request_id(json!({ "ok": true }), None);
+        assert!(r3.get("requestId").is_none());
+
+        assert!(is_add_download_action(&json!({ "type": "add_download", "url": "https://a.com/x.zip" })));
+        assert!(is_add_download_action(&json!({ "action": "add_download", "url": "https://a.com/x.zip" })));
+        assert!(!is_add_download_action(&json!({ "action": "unknown_cmd" })));
+
+        let r_unsup = unsupported_action_reply(Some(&req_id));
+        assert_eq!(r_unsup["ok"], false);
+        assert_eq!(r_unsup["error"], "Unsupported action");
+        assert_eq!(r_unsup["requestId"], "abc-123");
     }
 }

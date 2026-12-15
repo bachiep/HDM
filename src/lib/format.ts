@@ -91,6 +91,78 @@ export function normalizeCategory(cat: string): DownloadCategory {
   return map[cat.toLowerCase()] ?? "Other";
 }
 
+const ARCHIVE_EXTS = new Set([
+  "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "zst", "iso", "img", "cab", "tgz", "tbz2", "txz",
+]);
+const VIDEO_EXTS = new Set([
+  "mp4", "mkv", "webm", "avi", "mov", "wmv", "flv", "m4v", "ts", "m2ts", "3gp",
+]);
+const AUDIO_EXTS = new Set([
+  "mp3", "flac", "wav", "aac", "ogg", "opus", "m4a", "wma", "alac", "aiff",
+]);
+const DOCUMENT_EXTS = new Set([
+  "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "rtf", "csv", "epub", "odt", "ods", "odp", "md",
+]);
+const PROGRAM_EXTS = new Set([
+  "exe", "msi", "dmg", "pkg", "deb", "rpm", "appimage", "apk", "msix", "bat", "cmd", "ps1", "sh",
+]);
+const NON_HTML_DOWNLOAD_EXTS = new Set([
+  ...ARCHIVE_EXTS,
+  ...VIDEO_EXTS,
+  ...AUDIO_EXTS,
+  ...DOCUMENT_EXTS,
+  ...PROGRAM_EXTS,
+  "torrent",
+  "bin",
+]);
+
+function extractExtLower(nameOrUrl: string | null | undefined): string {
+  if (!nameOrUrl) return "";
+  const clean = nameOrUrl.trim().split(/[?#]/)[0];
+  const lastSegment = clean.split(/[\\/]/).pop() ?? clean;
+  const dot = lastSegment.lastIndexOf(".");
+  if (dot <= 0 || dot === lastSegment.length - 1) return "";
+  return lastSegment.slice(dot + 1).toLowerCase();
+}
+
+export function categorizeFilename(filename: string): DownloadCategory {
+  const ext = extractExtLower(filename);
+  if (VIDEO_EXTS.has(ext)) return "Videos";
+  if (AUDIO_EXTS.has(ext)) return "Audio";
+  if (DOCUMENT_EXTS.has(ext)) return "Documents";
+  if (ARCHIVE_EXTS.has(ext)) return "Archives";
+  if (PROGRAM_EXTS.has(ext)) return "Programs";
+  return "Other";
+}
+
+export function isHtmlTrapFromMetadata(
+  url: string,
+  filename?: string | null,
+  contentType?: string | null
+): boolean {
+  const ct = (contentType || "").trim().toLowerCase();
+  if (!ct.includes("text/html") && !ct.includes("application/xhtml+xml")) {
+    return false;
+  }
+  const extFromName = extractExtLower(filename);
+  const extFromUrl = extractExtLower(url);
+  if (NON_HTML_DOWNLOAD_EXTS.has(extFromName) || NON_HTML_DOWNLOAD_EXTS.has(extFromUrl)) {
+    return true;
+  }
+  const lowerUrl = url.toLowerCase();
+  return (
+    lowerUrl.includes("/login") ||
+    lowerUrl.includes("/signin") ||
+    lowerUrl.includes("/auth") ||
+    lowerUrl.includes("/sso") ||
+    lowerUrl.includes("/oauth") ||
+    lowerUrl.includes("/saml") ||
+    lowerUrl.includes("/cas/login") ||
+    lowerUrl.includes("accounts.google.com") ||
+    lowerUrl.includes("login.microsoftonline.com")
+  );
+}
+
 export function isValidHttpUrl(input: string): boolean {
   try {
     const u = new URL(input.trim());

@@ -74,6 +74,8 @@ pub struct DownloadItem {
     pub priority: i32,
     #[serde(default)]
     pub retry_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_detail: Option<String>,
 }
 
 fn default_queue_name() -> String {
@@ -129,6 +131,8 @@ pub struct ProbeUrlResult {
     pub total_size: Option<u64>,
     pub resumable: bool,
     pub category: String,
+    #[serde(default)]
+    pub is_html_warning: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -138,6 +142,12 @@ pub struct IncomingBrowserDownload {
     pub filename: Option<String>,
     pub headers: Option<HashMap<String, String>>,
     pub is_media: bool,
+    #[serde(default)]
+    pub file_size: Option<u64>,
+    #[serde(default)]
+    pub content_type: Option<String>,
+    #[serde(default)]
+    pub referer: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -234,6 +244,10 @@ pub struct AppSettings {
     pub embed_thumbnail: bool,
     #[serde(default)]
     pub sponsorblock: bool,
+    #[serde(default = "default_false")]
+    pub close_progress_on_complete: bool,
+    #[serde(default = "default_true")]
+    pub launch_on_startup: bool,
 }
 
 impl Default for AppSettings {
@@ -267,6 +281,8 @@ impl Default for AppSettings {
             embed_metadata: true,
             embed_thumbnail: true,
             sponsorblock: false,
+            close_progress_on_complete: false,
+            launch_on_startup: true,
         }
     }
 }

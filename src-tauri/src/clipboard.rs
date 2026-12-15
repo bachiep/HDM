@@ -167,6 +167,26 @@ pub fn extract_download_url(text: &str) -> Option<ClipboardUrlEvent> {
     })
 }
 
+/// Returns `Some(url)` when clipboard text is a single valid `http(s)://` URL.
+pub fn parse_clipboard_url(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_CLIPBOARD_CHARS
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    validate_url(trimmed).ok().map(|u| u.to_string())
+}
+
+/// Reads the system clipboard and returns a single valid `http(s)://` URL if present.
+pub async fn get_clipboard_url() -> Result<Option<String>, String> {
+    let raw = tokio::task::spawn_blocking(|| win::read_clipboard_text(MAX_CLIPBOARD_CHARS))
+        .await
+        .map_err(|e| format!("Clipboard task failed: {}", e))?;
+    Ok(raw.and_then(|t| parse_clipboard_url(&t)))
+}
+
 /// Spawns the background poller. Cheap when `clipboard_watch` is disabled.
 pub fn start_clipboard_watcher(app: AppHandle, settings: Arc<RwLock<AppSettings>>) {
     tauri::async_runtime::spawn(async move {
@@ -180,9 +200,7 @@ pub fn start_clipboard_watcher(app: AppHandle, settings: Arc<RwLock<AppSettings>
         let mut tick = tokio::time::interval(Duration::from_millis(POLL_INTERVAL_MS));
         loop {
             tick.tick().await;
-            if !settings.read().await.clipboard_watch {
-                continue;
-            }
+            let watch_enabled = settings.read().await.clipboard_watch;
             let current =
                 match tokio::task::spawn_blocking(|| win::read_clipboard_text(MAX_CLIPBOARD_CHARS))
                     .await
@@ -190,6 +208,14 @@ pub fn start_clipboard_watcher(app: AppHandle, settings: Arc<RwLock<AppSettings>
                     Ok(c) => c,
                     Err(_) => continue,
                 };
+            if !watch_enabled {
+                if let Some(text) = current {
+                    last = Some(text);
+                } else {
+                    last = None;
+                }
+                continue;
+            }
             let Some(text) = current else { continue };
             if last.as_deref() == Some(text.as_str()) {
                 continue;
@@ -228,5 +254,19 @@ mod tests {
         let long = format!("https://example.com/{}.zip", "a".repeat(3000));
         assert!(extract_download_url(&long).is_none());
         assert!(extract_download_url("").is_none());
+    }
+
+    #[test]
+    fn test_parse_clipboard_url() {
+        assert_eq!(
+            parse_clipboard_url("  https://example.com/file?id=42\r\n"),
+            Some("https://example.com/file?id=42".to_string())
+        );
+        assert_eq!(parse_clipboard_url("ftp://example.com/a.zip"), None);
+        assert_eq!(parse_clipboard_url("not a url"), None);
+        assert_eq!(
+            parse_clipboard_url("https://a.com https://b.com"),
+            None
+        );
     }
 }

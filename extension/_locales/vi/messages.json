@@ -68,5 +68,25 @@
   "notifAuthFailedBody": {
     "message": "Hãy sao chép Auth Token từ Cài đặt HDM và dán vào tiện ích mở rộng.",
     "description": "Nội dung thông báo sai token"
+  },
+  "popupAutoIntercept": {
+    "message": "Tự động bắt liên kết tải",
+    "description": "Công tắc tự động bắt liên kết tải trong popup"
+  },
+  "popupShowVideoButton": {
+    "message": "Hiện nút tải video khi di chuột",
+    "description": "Công tắc hiển thị nút tải video khi di chuột"
+  },
+  "popupOpenHdm": {
+    "message": "Mở HDM",
+    "description": "Nút mở cửa sổ chính HDM"
+  },
+  "popupStatusConnected": {
+    "message": "Đã kết nối",
+    "description": "Trạng thái đã kết nối HDM"
+  },
+  "popupStatusOffline": {
+    "message": "Ngoại tuyến",
+    "description": "Trạng thái HDM ngoại tuyến"
   }
 }

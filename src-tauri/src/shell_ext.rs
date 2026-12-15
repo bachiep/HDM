@@ -7,6 +7,8 @@ const MENU_LABEL_DIR: &str = "HDM TurboCopy...";
 const MENU_LABEL_PASTE: &str = "HDM TurboCopy: Dán vào đây";
 const KEY_DIR: &str = r"Software\Classes\Directory\shell\HDMTurboCopy";
 const KEY_BG: &str = r"Software\Classes\Directory\Background\shell\HDMTurboCopy";
+const KEY_RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_VALUE_NAME: &str = "HDM";
 
 /// Extracts the directory argument following `--turbocopy` from a CLI arg list.
 pub fn parse_turbocopy_arg<I, S>(args: I) -> Option<String>
@@ -124,6 +126,38 @@ mod imp {
         }
         Some(String::from_utf8_lossy(&out.stdout).to_string())
     }
+
+    pub fn set_startup_at(run_key: &str, value_name: &str, enabled: bool) -> Result<bool, String> {
+        let hk = format!(r"HKCU\{}", run_key);
+        if enabled {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("Cannot resolve current exe: {}", e))?
+                .to_string_lossy()
+                .to_string();
+            let command = format!("\"{}\" --background", exe);
+            reg_ok(&["add", &hk, "/v", value_name, "/t", "REG_SZ", "/d", &command, "/f"])?;
+        } else {
+            let _ = reg(&["delete", &hk, "/v", value_name, "/f"]);
+        }
+        Ok(is_startup_enabled_at(run_key, value_name))
+    }
+
+    pub fn is_startup_enabled_at(run_key: &str, value_name: &str) -> bool {
+        let hk = format!(r"HKCU\{}", run_key);
+        reg(&["query", &hk, "/v", value_name])
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    #[allow(dead_code)]
+    pub fn query_startup_at(run_key: &str, value_name: &str) -> Option<String> {
+        let hk = format!(r"HKCU\{}", run_key);
+        let out = reg(&["query", &hk, "/v", value_name]).ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&out.stdout).to_string())
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -138,6 +172,16 @@ mod imp {
     pub fn query_command_at(_key: &str) -> Option<String> {
         None
     }
+    pub fn set_startup_at(_run_key: &str, _value_name: &str, _enabled: bool) -> Result<bool, String> {
+        Ok(false)
+    }
+    pub fn is_startup_enabled_at(_run_key: &str, _value_name: &str) -> bool {
+        false
+    }
+    #[allow(dead_code)]
+    pub fn query_startup_at(_run_key: &str, _value_name: &str) -> Option<String> {
+        None
+    }
 }
 
 pub fn set_explorer_context_menu(enabled: bool) -> Result<bool, String> {
@@ -146,6 +190,17 @@ pub fn set_explorer_context_menu(enabled: bool) -> Result<bool, String> {
 
 pub fn is_explorer_context_menu_enabled() -> bool {
     imp::is_enabled_at(KEY_DIR, KEY_BG)
+}
+
+pub fn is_launch_on_startup_enabled() -> bool {
+    imp::is_startup_enabled_at(KEY_RUN, RUN_VALUE_NAME)
+}
+
+pub fn set_launch_on_startup(enabled: bool) -> Result<bool, String> {
+    if !crate::native_host::is_production_hdm_exe() {
+        return Ok(is_launch_on_startup_enabled());
+    }
+    imp::set_startup_at(KEY_RUN, RUN_VALUE_NAME, enabled)
 }
 
 #[cfg(test)]
@@ -191,6 +246,32 @@ mod tests {
         assert!(!imp::set_at(&dir_key, &bg_key, false).unwrap());
 
         // Remove the isolated parent key tree.
+        let _ = std::process::Command::new("reg")
+            .args(["delete", &format!(r"HKCU\Software\HDMTest_{}", id), "/f"])
+            .output();
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_autostart_registry_roundtrip_on_isolated_test_keys() {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let run_key = format!(r"Software\HDMTest_{}\Run", id);
+        let value_name = "HDM";
+
+        assert!(!imp::is_startup_enabled_at(&run_key, value_name));
+        let enabled = imp::set_startup_at(&run_key, value_name, true).unwrap();
+        assert!(enabled, "startup value should exist after enabling");
+
+        let val = imp::query_startup_at(&run_key, value_name).unwrap();
+        assert!(val.contains("--background"), "got: {}", val);
+
+        let after = imp::set_startup_at(&run_key, value_name, false).unwrap();
+        assert!(!after, "startup value should be removed after disabling");
+        assert!(!imp::set_startup_at(&run_key, value_name, false).unwrap());
+
+        // Guard test: set_launch_on_startup in tests is a no-op
+        assert!(set_launch_on_startup(true).is_ok());
+
         let _ = std::process::Command::new("reg")
             .args(["delete", &format!(r"HKCU\Software\HDMTest_{}", id), "/f"])
             .output();

@@ -68,5 +68,25 @@
   "notifAuthFailedBody": {
     "message": "Copy the WebSocket Auth Token from HDM Settings and paste it into the extension popup.",
     "description": "Notification body when auth fails"
+  },
+  "popupAutoIntercept": {
+    "message": "Auto-intercept downloads",
+    "description": "Popup toggle for auto-intercepting downloads"
+  },
+  "popupShowVideoButton": {
+    "message": "Show video download button on hover",
+    "description": "Popup toggle for hover-only floating video download button"
+  },
+  "popupOpenHdm": {
+    "message": "Open HDM",
+    "description": "Popup button to open HDM main window"
+  },
+  "popupStatusConnected": {
+    "message": "Connected",
+    "description": "Popup status when HDM is connected"
+  },
+  "popupStatusOffline": {
+    "message": "Offline",
+    "description": "Popup status when HDM is offline"
   }
 }

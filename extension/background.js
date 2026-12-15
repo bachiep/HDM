@@ -7,6 +7,7 @@ const DEFAULT_CONFIG = {
   wsPort: 45890,
   wsToken: "",
   autoIntercept: true,
+  showVideoButton: true,
   interceptExtensions: DEFAULT_EXTENSIONS,
   excludedDomains: ["localhost", "127.0.0.1"],
   language:
@@ -51,6 +52,36 @@ const recentRequestHeaders = new Map();
 const MAX_HEADER_CACHE = 150;
 const HEADER_TTL_MS = 5 * 60 * 1000;
 
+// Bounded LRU cache for onHeadersReceived metadata: Map<url, { contentLength, contentType, filename, isAttachment, statusCode, ts }>
+const responseMetadataCache = new Map();
+const MAX_METADATA_CACHE = 200;
+
+// Pre-existing download ID filtering (cold-wake race-safe)
+const swInitTimeMs = Date.now();
+const preExistingDownloadIds = new Set();
+
+function recordPreExistingDownloads(searchFn = chrome.downloads?.search) {
+  if (typeof searchFn !== "function") return;
+  try {
+    searchFn({}, (items) => {
+      if (chrome.runtime?.lastError || !Array.isArray(items)) return;
+      for (const item of items) {
+        if (!item || typeof item.id !== "number") continue;
+        const startMs = item.startTime ? Date.parse(item.startTime) : NaN;
+        const isOldInProgress =
+          Number.isFinite(startMs) && startMs < swInitTimeMs - 2000;
+        if (item.state !== "in_progress" || isOldInProgress) {
+          preExistingDownloadIds.add(item.id);
+        }
+      }
+    });
+  } catch {
+    // ignore
+  }
+}
+
+recordPreExistingDownloads();
+
 function isValidHttpUrl(rawUrl) {
   if (!rawUrl || typeof rawUrl !== "string") return false;
   try {
@@ -88,6 +119,90 @@ function parseExtensionList(extStr) {
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean)
     .map((s) => (s.startsWith(".") ? s : `.${s}`));
+}
+
+function isDirectGDriveDownloadUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== "string") return false;
+  try {
+    const u = new URL(rawUrl);
+    return (
+      u.hostname.toLowerCase() === "drive.usercontent.google.com" &&
+      u.pathname.startsWith("/download")
+    );
+  } catch {
+    return false;
+  }
+}
+
+function parseContentDisposition(headerValue) {
+  if (!headerValue || typeof headerValue !== "string") {
+    return { isAttachment: false, filename: "" };
+  }
+  const lower = headerValue.trim().toLowerCase();
+  const isAttachment = lower.startsWith("attachment");
+  let filename = "";
+  const extMatch = headerValue.match(
+    /filename\*\s*=\s*["']?[^;'"\r\n]*'[^']*'([^;"'\r\n]+)["']?/i
+  );
+  if (extMatch && extMatch[1]) {
+    const raw = extMatch[1].trim().replace(/^["']|["']$/g, "");
+    let decoded = raw;
+    try {
+      decoded = decodeURIComponent(raw);
+    } catch {
+      decoded = raw;
+    }
+    filename = decoded.split(/[\\/]/).pop().trim().slice(0, 180);
+  }
+  if (!filename) {
+    const stdMatch =
+      headerValue.match(/filename\s*=\s*"([^"]+)"/i) ||
+      headerValue.match(/filename\s*=\s*([^;\r\n]+)/i);
+    if (stdMatch && stdMatch[1]) {
+      filename = stdMatch[1]
+        .trim()
+        .replace(/^["']|["']$/g, "")
+        .split(/[\\/]/)
+        .pop()
+        .trim()
+        .slice(0, 180);
+    }
+  }
+  return { isAttachment, filename };
+}
+
+function setCachedResponseMetadata(url, meta) {
+  if (!url || !meta || typeof meta !== "object") return;
+  if (responseMetadataCache.has(url)) {
+    responseMetadataCache.delete(url);
+  }
+  while (responseMetadataCache.size >= MAX_METADATA_CACHE) {
+    const oldestKey = responseMetadataCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    responseMetadataCache.delete(oldestKey);
+  }
+  responseMetadataCache.set(url, {
+    contentLength: typeof meta.contentLength === "number" ? meta.contentLength : 0,
+    contentType: String(meta.contentType || "").toLowerCase(),
+    filename: String(meta.filename || ""),
+    isAttachment: Boolean(meta.isAttachment),
+    statusCode: Number(meta.statusCode) || 200,
+    ts: Date.now(),
+  });
+}
+
+function getCachedResponseMetadata(url) {
+  if (!url) return null;
+  const entry = responseMetadataCache.get(url);
+  if (!entry) return null;
+  if (Date.now() - entry.ts >= HEADER_TTL_MS) {
+    responseMetadataCache.delete(url);
+    return null;
+  }
+  // Refresh LRU order
+  responseMetadataCache.delete(url);
+  responseMetadataCache.set(url, entry);
+  return entry;
 }
 
 function isGoogleDriveUrl(rawUrl) {
@@ -218,32 +333,22 @@ function scheduleReconnect() {
   }, delayMs);
 }
 
-function isDesktopBridgeRunning() {
-  return new Promise((resolve) => {
-    if (!chrome.runtime || typeof chrome.runtime.sendNativeMessage !== "function") {
-      resolve({ status: "unavailable" });
-      return;
-    }
-    try {
-      chrome.runtime.sendNativeMessage(
-        "com.bachiep.hdm",
-        { action: "ping" },
-        (resp) => {
-          if (chrome.runtime.lastError || !resp) {
-            resolve({ status: "unavailable" });
-            return;
-          }
-          if (resp.ok && resp.running === true) {
-            resolve({ status: "running" });
-          } else {
-            resolve({ status: "stopped" });
-          }
-        }
-      );
-    } catch {
-      resolve({ status: "unavailable" });
-    }
-  });
+async function isDesktopBridgeRunning() {
+  if (
+    !chrome.runtime ||
+    (typeof chrome.runtime.connectNative !== "function" &&
+      typeof chrome.runtime.sendNativeMessage !== "function")
+  ) {
+    return { status: "unavailable" };
+  }
+  const resp = await sendViaNativeHost({ action: "ping" }, { reconnectWs: false });
+  if (!resp || !resp.ok) {
+    return { status: "unavailable" };
+  }
+  if (resp.running === true) {
+    return { status: "running" };
+  }
+  return { status: "stopped" };
 }
 
 function flushPendingQueue() {
@@ -456,7 +561,13 @@ function getCachedHeadersForUrl(url, fallbackReferrer) {
   const out = {};
   const cached = recentRequestHeaders.get(url);
   if (cached && Date.now() - cached.ts < HEADER_TTL_MS) {
-    Object.assign(out, cached.headers);
+    for (const [k, v] of Object.entries(cached.headers)) {
+      const lower = k.toLowerCase();
+      if (lower === "referer") out["Referer"] = v;
+      else if (lower === "user-agent") out["User-Agent"] = v;
+      else if (lower === "cookie") out["Cookie"] = v;
+      else out[k] = v;
+    }
   }
   if (!out["Referer"] && fallbackReferrer && isValidHttpUrl(fallbackReferrer)) {
     out["Referer"] = fallbackReferrer;
@@ -467,7 +578,147 @@ function getCachedHeadersForUrl(url, fallbackReferrer) {
   return out;
 }
 
-function sendViaNativeHost(payload) {
+async function buildHeadersWithCookies(url, fallbackReferrer, extraHeaders = null) {
+  const headers = getCachedHeadersForUrl(url, fallbackReferrer);
+  if (extraHeaders && typeof extraHeaders === "object") {
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      if (v !== undefined && v !== null && String(v).length > 0) {
+        headers[k] = String(v);
+      }
+    }
+  }
+  if (chrome.cookies && typeof chrome.cookies.getAll === "function") {
+    try {
+      const cookies = await new Promise((resolve) => {
+        chrome.cookies.getAll({ url }, (list) => {
+          if (chrome.runtime?.lastError || !Array.isArray(list)) {
+            resolve([]);
+          } else {
+            resolve(list);
+          }
+        });
+      });
+      if (cookies.length > 0) {
+        const cookieStr = cookies
+          .filter((c) => c && c.name)
+          .map((c) => `${c.name}=${c.value ?? ""}`)
+          .join("; ");
+        if (cookieStr) {
+          headers["Cookie"] = cookieStr;
+        }
+      }
+    } catch {
+      // ignore cookie read failure
+    }
+  }
+  return headers;
+}
+
+let nativePort = null;
+let nativeReqSeq = 0;
+const pendingNativeRequests = new Map();
+
+function ensureNativePort() {
+  if (nativePort) return nativePort;
+  if (!chrome.runtime || typeof chrome.runtime.connectNative !== "function") {
+    return null;
+  }
+  try {
+    const port = chrome.runtime.connectNative("com.bachiep.hdm");
+    port.onMessage.addListener((resp) => {
+      if (!resp || typeof resp !== "object") return;
+      const reqId = resp.requestId !== undefined ? String(resp.requestId) : "";
+      let entry = reqId ? pendingNativeRequests.get(reqId) : null;
+      let resolvedKey = reqId;
+      if (!entry && pendingNativeRequests.size === 1) {
+        const first = pendingNativeRequests.entries().next().value;
+        if (first) {
+          resolvedKey = first[0];
+          entry = first[1];
+        }
+      }
+      if (!entry) return;
+      pendingNativeRequests.delete(resolvedKey);
+      clearTimeout(entry.timer);
+      if (resp.ok === false) {
+        entry.resolve({
+          ok: false,
+          error: resp.error || "Native host failed",
+          ...resp,
+        });
+      } else {
+        entry.resolve({ ok: true, via: "native", ...resp });
+      }
+    });
+    port.onDisconnect.addListener(() => {
+      const errMsg = chrome.runtime?.lastError?.message || "Native host disconnected";
+      if (nativePort === port) {
+        nativePort = null;
+      }
+      for (const [key, entry] of pendingNativeRequests.entries()) {
+        clearTimeout(entry.timer);
+        pendingNativeRequests.delete(key);
+        entry.resolve({ ok: false, error: errMsg });
+      }
+    });
+    nativePort = port;
+    return nativePort;
+  } catch {
+    nativePort = null;
+    return null;
+  }
+}
+
+function sendViaNativeHost(payload, { reconnectWs = true, timeoutMs = 8000 } = {}) {
+  const handleSuccess = (resp) => {
+    if (reconnectWs && payload?.action !== "ping") {
+      reconnectAttempts = 0;
+      setTimeout(() => connectWebSocket({ skipPing: true }), 400);
+    }
+    return { ok: true, via: "native", ...resp };
+  };
+
+  const port = ensureNativePort();
+  if (port) {
+    return new Promise((resolve) => {
+      const requestId = `hdm_${++nativeReqSeq}_${Date.now()}`;
+      const timer = setTimeout(() => {
+        pendingNativeRequests.delete(requestId);
+        resolve({ ok: false, error: "Native host timed out" });
+      }, timeoutMs);
+
+      pendingNativeRequests.set(requestId, {
+        timer,
+        resolve: (res) => {
+          if (res && res.ok) {
+            resolve(handleSuccess(res));
+          } else {
+            resolve({
+              ok: false,
+              error: res?.error || "Native host failed",
+            });
+          }
+        },
+      });
+
+      try {
+        port.postMessage({ ...payload, requestId });
+      } catch (err) {
+        clearTimeout(timer);
+        pendingNativeRequests.delete(requestId);
+        if (nativePort === port) {
+          nativePort = null;
+        }
+        // Fallback to one-shot sendNativeMessage if port died synchronously
+        sendOneShotNative(payload, handleSuccess).then(resolve);
+      }
+    });
+  }
+
+  return sendOneShotNative(payload, handleSuccess);
+}
+
+function sendOneShotNative(payload, onSuccess) {
   return new Promise((resolve) => {
     if (!chrome.runtime || typeof chrome.runtime.sendNativeMessage !== "function") {
       resolve({ ok: false, error: "nativeMessaging unavailable" });
@@ -475,16 +726,16 @@ function sendViaNativeHost(payload) {
     }
     try {
       chrome.runtime.sendNativeMessage("com.bachiep.hdm", payload, (resp) => {
-        if (chrome.runtime.lastError || !resp || !resp.ok) {
+        if (chrome.runtime.lastError || !resp || resp.ok === false) {
           resolve({
             ok: false,
-            error: chrome.runtime.lastError?.message || resp?.error || "Native host failed",
+            error:
+              chrome.runtime.lastError?.message ||
+              resp?.error ||
+              "Native host failed",
           });
         } else {
-          // Reconnect WS shortly since HDM desktop is now running
-          reconnectAttempts = 0;
-          setTimeout(() => connectWebSocket({ skipPing: true }), 500);
-          resolve({ ok: true, via: "native" });
+          resolve(onSuccess(resp));
         }
       });
     } catch (err) {
@@ -493,49 +744,77 @@ function sendViaNativeHost(payload) {
   });
 }
 
+function dispatchDownloadPayload(payload, { silent = false } = {}) {
+  if (ws && ws.readyState === WebSocket.OPEN && connectionState === "connected") {
+    try {
+      ws.send(JSON.stringify(payload));
+      if (!silent) {
+        notify("notifSentTitle", "notifSentBody", [payload.filename || "download"]);
+      }
+      return Promise.resolve({ ok: true, via: "ws" });
+    } catch {
+      // Fall through to Native Messaging
+    }
+  }
+
+  return sendViaNativeHost(payload).then((nativeRes) => {
+    if (nativeRes.ok) {
+      if (!silent) {
+        notify("notifSentTitle", "notifSentBody", [payload.filename || "download"]);
+      }
+    } else if (!silent) {
+      notify("notifDisconnectedTitle", "notifDisconnectedBody");
+    }
+    return nativeRes;
+  });
+}
+
 function sendDownloadToHdm({
   url,
   filename = "",
   headers = {},
   isMedia = false,
+  fileSize = null,
+  contentType = null,
+  referer = null,
   silent = false,
 }) {
   if (!isValidHttpUrl(url)) {
     return { ok: false, error: "Only http:// and https:// URLs are supported" };
   }
 
-  const finalFilename = filename || extractFilenameFromUrl(url);
-  const payload = {
-    type: "add_download",
-    url,
-    filename: finalFilename,
-    headers: headers && typeof headers === "object" ? headers : {},
-    isMedia: Boolean(isMedia),
-  };
+  const meta = getCachedResponseMetadata(url);
+  const finalFilename = filename || meta?.filename || extractFilenameFromUrl(url);
+  const finalSize =
+    typeof fileSize === "number" && fileSize > 0
+      ? fileSize
+      : meta && meta.contentLength > 0
+        ? meta.contentLength
+        : null;
+  const finalMime = contentType || (meta?.contentType ? meta.contentType : null);
+  const fallbackReferer = referer || headers?.Referer || headers?.referer || null;
 
-  if (ws && ws.readyState === WebSocket.OPEN && connectionState === "connected") {
-    try {
-      ws.send(JSON.stringify(payload));
-      if (!silent) {
-        notify("notifSentTitle", "notifSentBody", [finalFilename]);
-      }
-      return { ok: true };
-    } catch (err) {
-      return { ok: false, error: String(err?.message || err) };
-    }
-  }
-
-  // HDM is offline or WS is asleep: wake HDM via Chrome/Edge Native Messaging host (like IDMMsgHost)
-  sendViaNativeHost(payload).then((nativeRes) => {
-    if (nativeRes.ok) {
-      if (!silent) {
-        notify("notifSentTitle", "notifSentBody", [finalFilename]);
-      }
-    } else if (!silent) {
-      notify("notifDisconnectedTitle", "notifDisconnectedBody");
-    }
+  void buildHeadersWithCookies(url, fallbackReferer, headers).then((mergedHeaders) => {
+    const payload = {
+      type: "add_download",
+      url,
+      filename: finalFilename,
+      headers: mergedHeaders,
+      isMedia: Boolean(isMedia),
+      fileSize: finalSize,
+      contentType: finalMime,
+      referer: fallbackReferer || mergedHeaders["Referer"] || null,
+    };
+    return dispatchDownloadPayload(payload, { silent });
   });
-  return { ok: true, via: "native_pending" };
+
+  return {
+    ok: true,
+    via:
+      ws && ws.readyState === WebSocket.OPEN && connectionState === "connected"
+        ? "ws"
+        : "native_pending",
+  };
 }
 
 function sendAllTabMedia(tabId, referrer = "", pageTitle = "") {
@@ -592,7 +871,8 @@ async function loadConfig() {
   config = {
     ...DEFAULT_CONFIG,
     ...stored,
-    autoIntercept: true,
+    autoIntercept: stored.autoIntercept !== false,
+    showVideoButton: stored.showVideoButton !== false,
     wsPort: sanitizePort(stored.wsPort ?? DEFAULT_CONFIG.wsPort),
   };
   chrome.action?.setBadgeText?.({ text: "" }).catch?.(() => {});
@@ -688,8 +968,12 @@ chrome.webRequest.onBeforeSendHeaders.addListener(
     const captured = {};
     for (const h of details.requestHeaders) {
       const lower = h.name.toLowerCase();
-      if (lower === "referer" || lower === "user-agent" || lower === "cookie") {
-        if (h.value) captured[h.name] = h.value;
+      if (lower === "referer" && h.value) {
+        captured["Referer"] = h.value;
+      } else if (lower === "user-agent" && h.value) {
+        captured["User-Agent"] = h.value;
+      } else if (lower === "cookie" && h.value) {
+        captured["Cookie"] = h.value;
       }
     }
     if (Object.keys(captured).length > 0) {
@@ -707,59 +991,75 @@ chrome.webRequest.onBeforeSendHeaders.addListener(
   ["requestHeaders"]
 );
 
-// Media sniffer via webRequest.onHeadersReceived
-chrome.webRequest.onHeadersReceived.addListener(
-  (details) => {
-    if (details.tabId < 0 || !isValidHttpUrl(details.url)) return;
-    if (details.statusCode && details.statusCode >= 400) return;
+function handleHeadersReceivedDetails(details) {
+  if (!details || !isValidHttpUrl(details.url)) return;
+  if (details.statusCode && details.statusCode >= 400) return;
 
-    let contentType = "";
-    let contentLength = 0;
+  let contentType = "";
+  let contentLength = 0;
+  let contentDispositionRaw = "";
 
-    if (Array.isArray(details.responseHeaders)) {
-      for (const h of details.responseHeaders) {
-        const name = h.name.toLowerCase();
-        if (name === "content-type" && h.value) {
-          contentType = h.value.split(";")[0].trim().toLowerCase();
-        } else if (name === "content-length" && h.value) {
-          contentLength = parseInt(h.value, 10) || 0;
-        }
+  if (Array.isArray(details.responseHeaders)) {
+    for (const h of details.responseHeaders) {
+      const name = String(h.name || "").toLowerCase();
+      if (name === "content-type" && h.value) {
+        contentType = h.value.split(";")[0].trim().toLowerCase();
+      } else if (name === "content-length" && h.value) {
+        contentLength = parseInt(h.value, 10) || 0;
+      } else if (name === "content-disposition" && h.value) {
+        contentDispositionRaw = h.value;
       }
     }
+  }
 
-    const isStreamManifest = STREAM_MANIFEST_REGEX.test(details.url);
-    const isMediaMime = MEDIA_CONTENT_TYPES.some((prefix) =>
-      contentType.startsWith(prefix)
-    );
-    const isMediaUrl = MEDIA_URL_REGEX.test(details.url);
+  const disp = parseContentDisposition(contentDispositionRaw);
+  setCachedResponseMetadata(details.url, {
+    contentLength,
+    contentType,
+    filename: disp.filename,
+    isAttachment: disp.isAttachment,
+    statusCode: details.statusCode || 200,
+  });
 
-    if (!isStreamManifest && !isMediaMime && !isMediaUrl) return;
+  if (details.tabId < 0) return;
 
-    // Ignore tiny non-manifest segments (< 64KB) like short HLS .ts chunks unless it's a manifest
-    if (!isStreamManifest && contentLength > 0 && contentLength < 65536) {
-      return;
-    }
+  const isStreamManifest = STREAM_MANIFEST_REGEX.test(details.url);
+  const isMediaMime = MEDIA_CONTENT_TYPES.some((prefix) =>
+    contentType.startsWith(prefix)
+  );
+  const isMediaUrl = MEDIA_URL_REGEX.test(details.url);
 
-    let kind = "media";
-    if (details.url.toLowerCase().includes(".m3u8") || contentType.includes("mpegurl")) {
-      kind = "HLS";
-    } else if (details.url.toLowerCase().includes(".mpd") || contentType.includes("dash+xml")) {
-      kind = "DASH";
-    } else if (contentType.startsWith("video/")) {
-      kind = "VIDEO";
-    } else if (contentType.startsWith("audio/")) {
-      kind = "AUDIO";
-    }
+  if (!isStreamManifest && !isMediaMime && !isMediaUrl) return;
 
-    recordTabMedia(details.tabId, {
-      url: details.url,
-      type: kind,
-      mimeType: contentType,
-      size: contentLength,
-      filename: extractFilenameFromUrl(details.url),
-      source: "network",
-    });
-  },
+  // Ignore tiny non-manifest segments (< 64KB) like short HLS .ts chunks unless it's a manifest
+  if (!isStreamManifest && contentLength > 0 && contentLength < 65536) {
+    return;
+  }
+
+  let kind = "media";
+  if (details.url.toLowerCase().includes(".m3u8") || contentType.includes("mpegurl")) {
+    kind = "HLS";
+  } else if (details.url.toLowerCase().includes(".mpd") || contentType.includes("dash+xml")) {
+    kind = "DASH";
+  } else if (contentType.startsWith("video/")) {
+    kind = "VIDEO";
+  } else if (contentType.startsWith("audio/")) {
+    kind = "AUDIO";
+  }
+
+  recordTabMedia(details.tabId, {
+    url: details.url,
+    type: kind,
+    mimeType: contentType,
+    size: contentLength,
+    filename: disp.filename || extractFilenameFromUrl(details.url),
+    source: "network",
+  });
+}
+
+// Metadata cache + Media sniffer via webRequest.onHeadersReceived
+chrome.webRequest.onHeadersReceived.addListener(
+  handleHeadersReceivedDetails,
   { urls: ["<all_urls>"] },
   ["responseHeaders"]
 );
@@ -809,6 +1109,8 @@ function isExcludedDomain(rawUrl, excludedList = config.excludedDomains) {
 const interceptedDownloadIds = new Set();
 const recentInterceptedUrls = new Map();
 let startupIgnoreUntil = 0;
+let altBypassUntil = 0;
+let restoreUiTimer = null;
 
 if (chrome.runtime && chrome.runtime.onStartup) {
   chrome.runtime.onStartup.addListener(() => {
@@ -817,10 +1119,113 @@ if (chrome.runtime && chrome.runtime.onStartup) {
   });
 }
 
-function tryInterceptBrowserDownload(downloadItem, resolvedFilename) {
+function isWebDocumentMime(mime) {
+  const m = String(mime || "").toLowerCase();
+  return (
+    m === "text/html" ||
+    m === "application/xhtml+xml" ||
+    m === "text/css" ||
+    m === "text/javascript" ||
+    m === "application/javascript" ||
+    m === "application/json" ||
+    m === "image/svg+xml"
+  );
+}
+
+function isBinaryArchiveOrMediaMime(mime) {
+  const m = String(mime || "").toLowerCase();
+  if (!m) return false;
+  return (
+    m.startsWith("application/zip") ||
+    m.startsWith("application/x-zip") ||
+    m.startsWith("application/x-rar") ||
+    m.startsWith("application/vnd.rar") ||
+    m.startsWith("application/x-7z") ||
+    m.startsWith("application/x-tar") ||
+    m.startsWith("application/gzip") ||
+    m.startsWith("application/x-gzip") ||
+    m.startsWith("application/x-bzip2") ||
+    m.startsWith("application/x-xz") ||
+    m.startsWith("application/x-msdownload") ||
+    m.startsWith("application/x-msi") ||
+    m.startsWith("application/x-iso") ||
+    m.startsWith("application/x-apple-diskimage") ||
+    m.startsWith("application/vnd.android.package-archive") ||
+    m.startsWith("application/vnd.microsoft") ||
+    m.startsWith("application/octet-stream") ||
+    m.startsWith("application/x-bittorrent") ||
+    m.startsWith("application/pdf") ||
+    m.startsWith("video/") ||
+    m.startsWith("audio/")
+  );
+}
+
+function matchesCachedMetadata(meta) {
+  if (!meta || typeof meta !== "object") return false;
+  if (meta.isAttachment) return true;
+  const mime = String(meta.contentType || "").toLowerCase();
+  if (isWebDocumentMime(mime)) return false;
+  if (isBinaryArchiveOrMediaMime(mime)) return true;
+  if (typeof meta.contentLength === "number" && meta.contentLength >= 256 * 1024) {
+    return true;
+  }
+  return false;
+}
+
+function suppressDownloadUiTemporarily() {
+  if (chrome.downloads && typeof chrome.downloads.setUiOptions === "function") {
+    try {
+      chrome.downloads.setUiOptions({ enabled: false }, () => {
+        void chrome.runtime?.lastError;
+      });
+    } catch {
+      // ignore
+    }
+    if (restoreUiTimer) {
+      clearTimeout(restoreUiTimer);
+    }
+    restoreUiTimer = setTimeout(() => {
+      restoreUiTimer = null;
+      try {
+        chrome.downloads.setUiOptions({ enabled: true }, () => {
+          void chrome.runtime?.lastError;
+        });
+      } catch {
+        // ignore
+      }
+    }, 1500);
+  }
+}
+
+async function dispatchInterceptedDownload({
+  targetUrl,
+  filename,
+  referrer,
+  fileSize,
+  contentType,
+}) {
+  const headers = await buildHeadersWithCookies(targetUrl, referrer);
+  const payload = {
+    type: "add_download",
+    url: targetUrl,
+    filename,
+    headers,
+    isMedia: false,
+    fileSize: typeof fileSize === "number" && fileSize > 0 ? fileSize : null,
+    contentType: contentType || null,
+    referer: referrer || headers["Referer"] || null,
+  };
+  await dispatchDownloadPayload(payload, { silent: true });
+}
+
+function tryInterceptBrowserDownload(downloadItem, resolvedFilename, options = {}) {
+  const phase = options.phase || "determining";
   if (!config.autoIntercept) return false;
   if (!downloadItem || typeof downloadItem !== "object") return false;
   if (Date.now() < startupIgnoreUntil) return false;
+  if (Date.now() < altBypassUntil) return false;
+  if (preExistingDownloadIds.has(downloadItem.id)) return false;
+  if (downloadItem.byExtensionId) return false;
   if (interceptedDownloadIds.has(downloadItem.id)) return true;
 
   // Never intercept historical completed/interrupted/paused downloads replayed by Chromium
@@ -841,40 +1246,66 @@ function tryInterceptBrowserDownload(downloadItem, resolvedFilename) {
   if (!isValidHttpUrl(targetUrl)) return false;
   if (isExcludedDomain(targetUrl, config.excludedDomains)) return false;
 
+  const meta =
+    getCachedResponseMetadata(targetUrl) ||
+    (downloadItem.url && downloadItem.url !== targetUrl
+      ? getCachedResponseMetadata(downloadItem.url)
+      : null);
+
   const filename = (
     resolvedFilename ||
+    meta?.filename ||
     (downloadItem.filename ? downloadItem.filename.split(/[\\/]/).pop() : "") ||
     extractFilenameFromUrl(targetUrl)
   ).trim();
 
-  const fileSize = typeof downloadItem.fileSize === "number" ? downloadItem.fileSize : -1;
-  const mime = String(downloadItem.mime || "").toLowerCase();
-  const hasKnownExt = matchesInterceptExtension(targetUrl, filename);
-  const isSpecificArchiveOrAppMime =
-    mime.startsWith("application/zip") ||
-    mime.startsWith("application/x-zip") ||
-    mime.startsWith("application/x-rar") ||
-    mime.startsWith("application/x-7z") ||
-    mime.startsWith("application/x-msdownload") ||
-    mime.startsWith("application/x-iso") ||
-    mime.startsWith("application/vnd.microsoft") ||
-    mime.startsWith("video/") ||
-    mime.startsWith("audio/");
-  const isGenericBinaryLarge =
-    (mime.startsWith("application/octet-stream") || mime.startsWith("application/pdf")) &&
-    fileSize >= 256 * 1024;
-  const isLargeFile = fileSize >= 1024 * 1024;
-  const isGDrive =
-    isGoogleDriveUrl(targetUrl) || isGoogleDriveUrl(downloadItem.url);
+  const itemSize = typeof downloadItem.fileSize === "number" ? downloadItem.fileSize : -1;
+  const effectiveSize =
+    itemSize > 0
+      ? itemSize
+      : meta && typeof meta.contentLength === "number" && meta.contentLength > 0
+        ? meta.contentLength
+        : -1;
+  const effectiveMime = String(downloadItem.mime || meta?.contentType || "").toLowerCase();
 
-  if (
-    !hasKnownExt &&
-    !isSpecificArchiveOrAppMime &&
-    !isGenericBinaryLarge &&
-    !isLargeFile &&
-    !isGDrive
-  ) {
-    return false;
+  if (phase === "created") {
+    const hasUrlPathExt = matchesInterceptExtension(targetUrl, "");
+    const isDirectGDrive =
+      isDirectGDriveDownloadUrl(targetUrl) ||
+      isDirectGDriveDownloadUrl(downloadItem.url);
+    const hasMetaMatch =
+      matchesCachedMetadata(meta) ||
+      Boolean(meta?.filename && matchesInterceptExtension(targetUrl, meta.filename));
+
+    if (!hasUrlPathExt && !isDirectGDrive && !hasMetaMatch) {
+      return false;
+    }
+  } else {
+    const hasKnownExt = matchesInterceptExtension(targetUrl, filename);
+    const isSpecificArchiveOrAppMime =
+      isBinaryArchiveOrMediaMime(effectiveMime) &&
+      !effectiveMime.startsWith("application/octet-stream") &&
+      !effectiveMime.startsWith("application/pdf");
+    const isGenericBinaryLarge =
+      (effectiveMime.startsWith("application/octet-stream") ||
+        effectiveMime.startsWith("application/pdf")) &&
+      (effectiveSize >= 256 * 1024 || Boolean(meta?.isAttachment));
+    const isLargeFile =
+      !isWebDocumentMime(effectiveMime) && effectiveSize >= 1024 * 1024;
+    const isGDrive =
+      isGoogleDriveUrl(targetUrl) || isGoogleDriveUrl(downloadItem.url);
+    const hasMetaMatch = matchesCachedMetadata(meta);
+
+    if (
+      !hasKnownExt &&
+      !isSpecificArchiveOrAppMime &&
+      !isGenericBinaryLarge &&
+      !isLargeFile &&
+      !isGDrive &&
+      !hasMetaMatch
+    ) {
+      return false;
+    }
   }
 
   // Deduplicate rapid redirect / double-event triggers for the same URL within 3 seconds
@@ -890,69 +1321,54 @@ function tryInterceptBrowserDownload(downloadItem, resolvedFilename) {
     }
   }
 
+  // Synchronous First-Tick Takeover (0ms, BEFORE any await):
+  // 1. Suppress download bubble temporarily
+  suppressDownloadUiTemporarily();
+
+  // 2. Cancel & erase browser download immediately before it finishes
+  if (chrome.downloads && typeof chrome.downloads.cancel === "function") {
+    chrome.downloads.cancel(downloadItem.id, () => {
+      void chrome.runtime?.lastError;
+    });
+  }
+  if (chrome.downloads && typeof chrome.downloads.erase === "function") {
+    chrome.downloads.erase({ id: downloadItem.id }, () => {
+      void chrome.runtime?.lastError;
+    });
+  }
+
+  // 3. Track intercepted ID synchronously
   interceptedDownloadIds.add(downloadItem.id);
   if (interceptedDownloadIds.size > 200) {
     const first = interceptedDownloadIds.values().next().value;
     if (first !== undefined) interceptedDownloadIds.delete(first);
   }
 
-  const headers = getCachedHeadersForUrl(targetUrl, downloadItem.referrer);
-  const payload = {
-    type: "add_download",
-    url: targetUrl,
+  // 4. Asynchronously gather cookies & forward payload with pre-captured metadata
+  void dispatchInterceptedDownload({
+    targetUrl,
     filename,
-    headers,
-    isMedia: false,
-  };
-
-  // Path 1: WS is already connected -> send immediately and take over download cleanly
-  if (ws && ws.readyState === WebSocket.OPEN && connectionState === "connected") {
-    try {
-      ws.send(JSON.stringify(payload));
-      chrome.downloads.cancel(downloadItem.id, () => {
-        chrome.downloads.erase({ id: downloadItem.id }, () => {});
-      });
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  // Path 2: HDM is closed -> pause Edge download immediately while waking HDM via Native Messaging!
-  if (chrome.downloads && typeof chrome.downloads.pause === "function") {
-    chrome.downloads.pause(downloadItem.id, () => {
-      void chrome.runtime.lastError;
-    });
-  }
-  sendViaNativeHost(payload).then((nativeRes) => {
-    if (nativeRes.ok) {
-      chrome.downloads.cancel(downloadItem.id, () => {
-        void chrome.runtime.lastError;
-        chrome.downloads.erase({ id: downloadItem.id }, () => {
-          void chrome.runtime.lastError;
-        });
-      });
-    } else {
-      interceptedDownloadIds.delete(downloadItem.id);
-      if (chrome.downloads && typeof chrome.downloads.resume === "function") {
-        chrome.downloads.resume(downloadItem.id, () => {
-          void chrome.runtime.lastError;
-        });
-      }
-    }
+    referrer: downloadItem.referrer || "",
+    fileSize: effectiveSize > 0 ? effectiveSize : null,
+    contentType: effectiveMime || null,
   });
+
   return true;
 }
 
-// Intercept browser downloads both onCreated (fast URL match) and onDeterminingFilename
+// Intercept browser downloads both onCreated (fast URL/metadata match) and onDeterminingFilename
 // (after Chrome/Edge resolves Content-Disposition filename & MIME type, like GitHub/GDrive/CDNs)
 chrome.downloads.onCreated.addListener((downloadItem) => {
-  tryInterceptBrowserDownload(downloadItem, "");
+  tryInterceptBrowserDownload(downloadItem, "", { phase: "created" });
 });
 
 if (chrome.downloads && chrome.downloads.onDeterminingFilename) {
   chrome.downloads.onDeterminingFilename.addListener((downloadItem, suggest) => {
-    const intercepted = tryInterceptBrowserDownload(downloadItem, downloadItem.filename || "");
+    const intercepted = tryInterceptBrowserDownload(
+      downloadItem,
+      downloadItem.filename || "",
+      { phase: "determining" }
+    );
     if (!intercepted && typeof suggest === "function") {
       suggest();
     }
@@ -1062,13 +1478,38 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
+  if (msg.type === "alt_bypass") {
+    altBypassUntil = Date.now() + 3000;
+    sendResponse({ ok: true, altBypassUntil });
+    return false;
+  }
+
+  if (msg.type === "open_hdm_main") {
+    sendViaNativeHost({ action: "show_main" }).then((res) => {
+      sendResponse(res);
+    });
+    return true;
+  }
+
+  if (msg.type === "get_video_button_pref") {
+    sendResponse({ showVideoButton: config.showVideoButton !== false });
+    return false;
+  }
+
   if (msg.type === "update_config") {
     const patch = msg.config && typeof msg.config === "object" ? msg.config : {};
     const nextConfig = {
       ...config,
       wsPort: sanitizePort(patch.wsPort ?? config.wsPort),
       wsToken: String(patch.wsToken ?? config.wsToken).trim(),
-      autoIntercept: Boolean(patch.autoIntercept ?? config.autoIntercept),
+      autoIntercept:
+        patch.autoIntercept !== undefined
+          ? Boolean(patch.autoIntercept)
+          : config.autoIntercept !== false,
+      showVideoButton:
+        patch.showVideoButton !== undefined
+          ? Boolean(patch.showVideoButton)
+          : config.showVideoButton !== false,
       interceptExtensions: String(
         patch.interceptExtensions ?? config.interceptExtensions
       ),
@@ -1288,3 +1729,27 @@ if (chrome.action && chrome.action.onClicked) {
   await loadConfig();
   connectWebSocket();
 })();
+
+if (typeof globalThis !== "undefined") {
+  globalThis.__HDM_BG_TEST_EXPORTS__ = {
+    getConfig: () => ({ ...config }),
+    setConfig: (patch) => {
+      config = { ...config, ...patch };
+    },
+    loadConfig,
+    recordPreExistingDownloads,
+    preExistingDownloadIds,
+    interceptedDownloadIds,
+    recentInterceptedUrls,
+    parseContentDisposition,
+    setCachedResponseMetadata,
+    getCachedResponseMetadata,
+    handleHeadersReceivedDetails,
+    tryInterceptBrowserDownload,
+    setAltBypassUntil: (ts) => {
+      altBypassUntil = ts;
+    },
+    getAltBypassUntil: () => altBypassUntil,
+    swInitTimeMs,
+  };
+}
