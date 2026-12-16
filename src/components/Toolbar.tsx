@@ -34,6 +34,7 @@ interface ToolbarProps {
   onStartQueue: () => void;
   onStopQueue: () => void;
   onClearCompleted: () => void;
+  onCleanupMissing: () => void;
   onDeleteSelected: () => void;
   searchQuery: string;
   onSearchChange: (q: string) => void;
@@ -67,6 +68,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   onStartQueue,
   onStopQueue,
   onClearCompleted,
+  onCleanupMissing,
   onDeleteSelected,
   searchQuery,
   onSearchChange,
@@ -118,6 +120,9 @@ export const Toolbar: React.FC<ToolbarProps> = ({
               <div className="idm-ctx-sep" />
               <button type="button" onClick={() => runAndClose(onOpenSiteGrabber)}>
                 {t("siteGrabber")}…
+              </button>
+              <button type="button" onClick={() => runAndClose(onCleanupMissing)}>
+                {t("cleanMissingFiles")}
               </button>
               <div className="idm-ctx-sep" />
               <button type="button" onClick={() => runAndClose(onImportFromFile)}>

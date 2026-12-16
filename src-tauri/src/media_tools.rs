@@ -38,7 +38,7 @@ pub fn validate_subtitle_target_format(raw: &str, allow_txt: bool) -> Result<Str
     let lower = raw.trim().to_ascii_lowercase();
     match lower.as_str() {
         "srt" | "vtt" => Ok(lower),
-        "txt" if allow_txt => Ok(lower),
+        "ass" | "lrc" | "txt" if allow_txt => Ok(lower),
         _ => Err(format!("Unsupported subtitle format '{}'", raw)),
     }
 }
@@ -125,56 +125,160 @@ fn strip_html_tags(s: &str) -> String {
     out
 }
 
-fn normalize_vtt_timestamp_to_srt(ts: &str) -> String {
-    let trimmed = ts.trim();
-    // Drop trailing VTT cue settings (e.g. `align:start position:0%`)
-    let time_only = trimmed.split_whitespace().next().unwrap_or(trimmed);
-    let parts: Vec<&str> = time_only.split(':').collect();
-    let with_hours = if parts.len() == 2 {
-        format!("00:{}", time_only)
-    } else {
-        time_only.to_string()
+fn parse_ts_to_ms(ts: &str) -> Option<i64> {
+    let time_only = ts.trim().split_whitespace().next().unwrap_or(ts.trim());
+    let norm = time_only.replace(',', ".");
+    let (hms, frac) = match norm.split_once('.') {
+        Some((l, r)) => (l, r),
+        None => (norm.as_str(), "0"),
     };
-    with_hours.replace('.', ",")
+    let parts: Vec<&str> = hms.split(':').collect();
+    let (h, m, s) = match parts.as_slice() {
+        [mm, ss] => (0i64, mm.parse::<i64>().ok()?, ss.parse::<i64>().ok()?),
+        [hh, mm, ss] => (
+            hh.parse::<i64>().ok()?,
+            mm.parse::<i64>().ok()?,
+            ss.parse::<i64>().ok()?,
+        ),
+        _ => return None,
+    };
+    let mut ms_str = frac.chars().take(3).collect::<String>();
+    while ms_str.len() < 3 {
+        ms_str.push('0');
+    }
+    let ms = ms_str.parse::<i64>().ok()?;
+    Some(((h * 3600) + (m * 60) + s) * 1000 + ms)
 }
 
-fn normalize_srt_timestamp_to_vtt(ts: &str) -> String {
-    let trimmed = ts.trim();
-    let time_only = trimmed.split_whitespace().next().unwrap_or(trimmed);
-    time_only.replace(',', ".")
+fn format_ms_srt(ms: i64) -> String {
+    let clamped = ms.max(0);
+    let h = clamped / 3_600_000;
+    let m = (clamped % 3_600_000) / 60_000;
+    let s = (clamped % 60_000) / 1000;
+    let rem = clamped % 1000;
+    format!("{:02}:{:02}:{:02},{:03}", h, m, s, rem)
 }
 
-/// Pure-Rust subtitle converter supporting `.srt`, `.vtt`, and plain `.txt` transcript.
-pub fn convert_subtitle_content(raw: &str, target_fmt: &str) -> Result<String, String> {
+fn format_ms_vtt(ms: i64) -> String {
+    format_ms_srt(ms).replace(',', ".")
+}
+
+fn format_ms_ass(ms: i64) -> String {
+    let clamped = ms.max(0);
+    let h = clamped / 3_600_000;
+    let m = (clamped % 3_600_000) / 60_000;
+    let s = (clamped % 60_000) / 1000;
+    let cs = (clamped % 1000) / 10;
+    format!("{}:{:02}:{:02}.{:02}", h, m, s, cs)
+}
+
+fn format_ms_lrc(ms: i64) -> String {
+    let clamped = ms.max(0);
+    let total_m = clamped / 60_000;
+    let s = (clamped % 60_000) / 1000;
+    let cs = (clamped % 1000) / 10;
+    format!("{:02}:{:02}.{:02}", total_m, s, cs)
+}
+
+fn strip_ass_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_brace = false;
+    for c in s.chars() {
+        match c {
+            '{' => in_brace = true,
+            '}' => in_brace = false,
+            _ if !in_brace => out.push(c),
+            _ => {}
+        }
+    }
+    out.replace(r"\N", "\n").replace(r"\n", "\n")
+}
+
+/// Pure-Rust subtitle converter supporting `.srt`, `.vtt`, `.ass`, `.lrc`, and plain `.txt` transcript,
+/// with optional timestamp shift (`offset_ms`, clamped at `0 ms`).
+pub fn convert_subtitle_content_with_offset(
+    raw: &str,
+    target_fmt: &str,
+    offset_ms: Option<i64>,
+) -> Result<String, String> {
     let fmt = validate_subtitle_target_format(target_fmt, true)?;
     let clean = raw.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+    let shift = offset_ms.unwrap_or(0);
 
-    // Parse cues as `(start_and_end_line, text_lines)`
-    let mut cues: Vec<(String, Vec<String>)> = Vec::new();
-    let mut blocks = clean.split("\n\n");
-    for block in &mut blocks {
-        let lines: Vec<&str> = block.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-        if lines.is_empty() {
-            continue;
+    // Parse cues as `(start_ms, end_ms, text_lines)`
+    let mut cues: Vec<(i64, i64, Vec<String>)> = Vec::new();
+
+    if clean.lines().any(|l| l.trim_start().starts_with("Dialogue:")) {
+        for line in clean.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("Dialogue:") {
+                let parts: Vec<&str> = rest.splitn(10, ',').collect();
+                if parts.len() == 10 {
+                    if let (Some(s), Some(e)) = (parse_ts_to_ms(parts[1]), parse_ts_to_ms(parts[2])) {
+                        let body: Vec<String> = strip_ass_tags(parts[9])
+                            .lines()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty())
+                            .map(String::from)
+                            .collect();
+                        if !body.is_empty() {
+                            cues.push(((s + shift).max(0), (e + shift).max(0), body));
+                        }
+                    }
+                }
+            }
         }
-        let first = lines[0];
-        if first.starts_with("WEBVTT")
-            || first.starts_with("NOTE")
-            || first.starts_with("STYLE")
-            || first.starts_with("REGION")
-        {
-            continue;
+    } else if clean.lines().any(|l| {
+        let t = l.trim();
+        t.starts_with('[') && t.contains(']') && !t.starts_with("[Script") && !t.starts_with("[V4") && !t.starts_with("[Events")
+    }) && !clean.contains("-->")
+    {
+        let mut raw_lrc: Vec<(i64, String)> = Vec::new();
+        for line in clean.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix('[') {
+                if let Some((tag, txt)) = rest.split_once(']') {
+                    if let Some(ms) = parse_ts_to_ms(tag) {
+                        let body = txt.trim().to_string();
+                        if !body.is_empty() {
+                            raw_lrc.push(((ms + shift).max(0), body));
+                        }
+                    }
+                }
+            }
         }
-        let ts_idx = lines.iter().position(|l| is_timestamp_line(l));
-        if let Some(idx) = ts_idx {
-            let ts_line = lines[idx].to_string();
-            let body: Vec<String> = lines[idx + 1..]
-                .iter()
-                .map(|l| strip_html_tags(l).trim().to_string())
-                .filter(|l| !l.is_empty())
-                .collect();
-            if !body.is_empty() {
-                cues.push((ts_line, body));
+        for i in 0..raw_lrc.len() {
+            let start = raw_lrc[i].0;
+            let end = raw_lrc.get(i + 1).map(|x| x.0).unwrap_or(start + 3000).max(start + 500);
+            cues.push((start, end, vec![raw_lrc[i].1.clone()]));
+        }
+    } else {
+        for block in clean.split("\n\n") {
+            let lines: Vec<&str> = block.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+            if lines.is_empty() {
+                continue;
+            }
+            let first = lines[0];
+            if first.starts_with("WEBVTT")
+                || first.starts_with("NOTE")
+                || first.starts_with("STYLE")
+                || first.starts_with("REGION")
+            {
+                continue;
+            }
+            if let Some(idx) = lines.iter().position(|l| is_timestamp_line(l)) {
+                if let Some((s_str, e_str)) = lines[idx].split_once("-->") {
+                    if let (Some(s), Some(e)) = (parse_ts_to_ms(s_str), parse_ts_to_ms(e_str)) {
+                        let body: Vec<String> = lines[idx + 1..]
+                            .iter()
+                            .map(|l| strip_html_tags(l).trim().to_string())
+                            .filter(|l| !l.is_empty())
+                            .collect();
+                        if !body.is_empty() {
+                            cues.push(((s + shift).max(0), (e + shift).max(0), body));
+                        }
+                    }
+                }
             }
         }
     }
@@ -182,44 +286,52 @@ pub fn convert_subtitle_content(raw: &str, target_fmt: &str) -> Result<String, S
     match fmt.as_str() {
         "vtt" => {
             let mut out = String::from("WEBVTT\n\n");
-            for (ts, body) in cues {
-                if let Some((s, e)) = ts.split_once("-->") {
-                    out.push_str(&format!(
-                        "{} --> {}\n",
-                        normalize_srt_timestamp_to_vtt(s),
-                        normalize_srt_timestamp_to_vtt(e)
-                    ));
-                    for line in body {
-                        out.push_str(&line);
-                        out.push('\n');
-                    }
+            for (s, e, body) in cues {
+                out.push_str(&format!("{} --> {}\n", format_ms_vtt(s), format_ms_vtt(e)));
+                for line in body {
+                    out.push_str(&line);
                     out.push('\n');
                 }
+                out.push('\n');
             }
             Ok(out)
         }
         "srt" => {
             let mut out = String::new();
-            for (i, (ts, body)) in cues.into_iter().enumerate() {
-                if let Some((s, e)) = ts.split_once("-->") {
-                    out.push_str(&format!(
-                        "{}\n{} --> {}\n",
-                        i + 1,
-                        normalize_vtt_timestamp_to_srt(s),
-                        normalize_vtt_timestamp_to_srt(e)
-                    ));
-                    for line in body {
-                        out.push_str(&line);
-                        out.push('\n');
-                    }
+            for (i, (s, e, body)) in cues.into_iter().enumerate() {
+                out.push_str(&format!("{}\n{} --> {}\n", i + 1, format_ms_srt(s), format_ms_srt(e)));
+                for line in body {
+                    out.push_str(&line);
                     out.push('\n');
                 }
+                out.push('\n');
+            }
+            Ok(out)
+        }
+        "ass" => {
+            let mut out = String::from(
+                "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,2,1,2,20,20,24,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+            );
+            for (s, e, body) in cues {
+                out.push_str(&format!(
+                    "Dialogue: 0,{},{},Default,,0,0,0,,{}\n",
+                    format_ms_ass(s),
+                    format_ms_ass(e),
+                    body.join(r"\N")
+                ));
+            }
+            Ok(out)
+        }
+        "lrc" => {
+            let mut out = String::new();
+            for (s, _e, body) in cues {
+                out.push_str(&format!("[{}]{}\n", format_ms_lrc(s), body.join(" ")));
             }
             Ok(out)
         }
         "txt" => {
             let mut lines_out: Vec<String> = Vec::new();
-            for (_ts, body) in cues {
+            for (_s, _e, body) in cues {
                 for line in body {
                     if lines_out.last() != Some(&line) {
                         lines_out.push(line);
@@ -230,6 +342,10 @@ pub fn convert_subtitle_content(raw: &str, target_fmt: &str) -> Result<String, S
         }
         _ => Err(format!("Unsupported target format '{}'", fmt)),
     }
+}
+
+pub fn convert_subtitle_content(raw: &str, target_fmt: &str) -> Result<String, String> {
+    convert_subtitle_content_with_offset(raw, target_fmt, None)
 }
 
 fn unique_sibling_path(input: &Path, suffix_tag: Option<&str>, new_ext: &str) -> PathBuf {
@@ -258,10 +374,11 @@ fn unique_sibling_path(input: &Path, suffix_tag: Option<&str>, new_ext: &str) ->
     ))
 }
 
-/// Converts a local `.srt`/`.vtt` file to `.srt`, `.vtt`, or `.txt` using pure Rust.
+/// Converts a local `.srt`/`.vtt`/`.ass`/`.lrc` file to `.srt`, `.vtt`, `.ass`, `.lrc`, or `.txt` using pure Rust.
 pub async fn convert_subtitle_file(
     input_path: String,
     target_format: String,
+    offset_ms: Option<i64>,
 ) -> Result<String, String> {
     let fmt = validate_subtitle_target_format(&target_format, true)?;
     let in_path = tokio::fs::canonicalize(input_path.trim())
@@ -277,7 +394,7 @@ pub async fn convert_subtitle_file(
     let raw = tokio::fs::read_to_string(&in_path)
         .await
         .map_err(|e| format!("Failed reading subtitle file: {}", e))?;
-    let converted = convert_subtitle_content(&raw, &fmt)?;
+    let converted = convert_subtitle_content_with_offset(&raw, &fmt, offset_ms)?;
     let out_path = unique_sibling_path(&in_path, None, &fmt);
     tokio::fs::write(&out_path, converted.as_bytes())
         .await
@@ -1596,7 +1713,7 @@ mod tests {
         let src = dir.join("sample.srt");
         std::fs::write(&src, "1\n00:00:01,000 --> 00:00:02,000\nHello World\n").unwrap();
 
-        let out_vtt = convert_subtitle_file(src.to_string_lossy().to_string(), "vtt".to_string())
+        let out_vtt = convert_subtitle_file(src.to_string_lossy().to_string(), "vtt".to_string(), None)
             .await
             .unwrap();
         assert!(out_vtt.ends_with(".vtt"));
@@ -1744,5 +1861,22 @@ mod tests {
         let esc_concat = escape_ffmpeg_concat_path(concat_evil);
         assert!(!esc_concat.contains('\n'));
         assert!(!esc_concat.contains('\r'));
+    }
+
+    #[test]
+    fn test_subtitle_ass_lrc_and_offset_ms() {
+        let srt = "1\n00:00:01,500 --> 00:00:04,250\nHello World\n\n2\n00:00:05,000 --> 00:00:07,000\nLine 2\n";
+        let ass = convert_subtitle_content_with_offset(srt, "ass", Some(-2000)).unwrap();
+        assert!(ass.contains("[Events]"));
+        assert!(ass.contains("Dialogue: 0,0:00:00.00,0:00:02.25,Default,,0,0,0,,Hello World"));
+        assert!(ass.contains("Dialogue: 0,0:00:03.00,0:00:05.00,Default,,0,0,0,,Line 2"));
+
+        let lrc = convert_subtitle_content_with_offset(srt, "lrc", Some(500)).unwrap();
+        assert!(lrc.contains("[00:02.00]Hello World"));
+        assert!(lrc.contains("[00:05.50]Line 2"));
+
+        let back = convert_subtitle_content(&lrc, "srt").unwrap();
+        assert!(back.contains("00:00:02,000 --> 00:00:05,500"));
+        assert!(back.contains("Hello World"));
     }
 }

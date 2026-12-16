@@ -61,8 +61,11 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
   const [limiterSaved, setLimiterSaved] = useState(false);
   const [limiterError, setLimiterError] = useState<string | null>(null);
 
-  // Options tab state synced with AppSettings.closeProgressOnComplete
+  // Options tab state synced with AppSettings
   const [closeOnComplete, setCloseOnComplete] = useState(false);
+  const [openOnComplete, setOpenOnComplete] = useState(false);
+  const [scanWithDefender, setScanWithDefender] = useState(false);
+  const [onAllCompleteAction, setOnAllCompleteAction] = useState<string>("notify");
   const prevStatusRef = useRef<string | null>(null);
   const completeSizedRef = useRef(false);
 
@@ -89,6 +92,8 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
         if (!active) return;
         setSettings(loadedSettings);
         setCloseOnComplete(Boolean(loadedSettings.closeProgressOnComplete ?? false));
+        setScanWithDefender(Boolean(loadedSettings.scanWithDefender ?? false));
+        setOnAllCompleteAction(loadedSettings.scheduler?.onComplete || "notify");
         const found = list.find((d) => d.id === downloadId) ?? null;
         setItem(found);
         if (found?.speedLimitKbps && found.speedLimitKbps > 0) {
@@ -145,9 +150,14 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
     const prev = prevStatusRef.current;
     prevStatusRef.current = item.status;
 
-    if (closeOnComplete && prev !== "completed" && item.status === "completed") {
-      void closeCurrentWindow();
-      return;
+    if (prev !== "completed" && item.status === "completed") {
+      if (openOnComplete) {
+        void openDownloadedFile(item.id);
+      }
+      if (closeOnComplete) {
+        void closeCurrentWindow();
+        return;
+      }
     }
 
     if (item.status === "completed" && !closeOnComplete && !completeSizedRef.current) {
@@ -157,7 +167,7 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
       completeSizedRef.current = false;
       void setCurrentWindowSize(560, showDetails ? 460 : 285);
     }
-  }, [item, closeOnComplete, showDetails]);
+  }, [item, closeOnComplete, openOnComplete, showDetails]);
 
   // Keyboard shortcuts for Download Complete view (Enter = Open, Escape = Close)
   useEffect(() => {
@@ -188,6 +198,40 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
       const updated = await updateSettings({
         ...fresh,
         closeProgressOnComplete: checked,
+      });
+      setSettings(updated);
+    } catch {
+      // Non-fatal
+    }
+  };
+
+  const handleToggleScanDefender = async (checked: boolean) => {
+    setScanWithDefender(checked);
+    try {
+      const fresh = await getSettings();
+      const updated = await updateSettings({
+        ...fresh,
+        scanWithDefender: checked,
+      });
+      setSettings(updated);
+    } catch {
+      // Non-fatal
+    }
+  };
+
+  const handleChangeOnAllComplete = async (action: string) => {
+    setOnAllCompleteAction(action);
+    try {
+      const fresh = await getSettings();
+      const sched = fresh.scheduler ?? {
+        enabled: false,
+        startTime: "01:00",
+        stopTime: "07:00",
+        onComplete: "notify",
+      };
+      const updated = await updateSettings({
+        ...fresh,
+        scheduler: { ...sched, onComplete: action },
       });
       setSettings(updated);
     } catch {
@@ -587,6 +631,41 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
               />
               <span>{t("closeOnCompleteLabel")}</span>
             </label>
+
+            <label className="idm-check-row">
+              <input
+                type="checkbox"
+                checked={openOnComplete}
+                onChange={(e) => setOpenOnComplete(e.target.checked)}
+              />
+              <span>{t("openOnComplete")}</span>
+            </label>
+
+            <label className="idm-check-row">
+              <input
+                type="checkbox"
+                checked={scanWithDefender}
+                onChange={(e) => void handleToggleScanDefender(e.target.checked)}
+              />
+              <span>{t("scanDefenderOnComplete")}</span>
+            </label>
+
+            <div className="idm-confirm-row" style={{ marginTop: 4 }}>
+              <label className="idm-confirm-label" htmlFor="sp-all-complete">
+                {t("schedulerOnComplete")}
+              </label>
+              <select
+                id="sp-all-complete"
+                className="idm-standalone-input"
+                value={onAllCompleteAction}
+                onChange={(e) => void handleChangeOnAllComplete(e.target.value)}
+              >
+                <option value="none">{t("schedulerActionNone")}</option>
+                <option value="notify">{t("schedulerActionNotify")}</option>
+                <option value="sleep">{t("schedulerActionSleep")}</option>
+                <option value="shutdown">{t("schedulerActionShutdown")}</option>
+              </select>
+            </div>
           </div>
         )}
       </div>

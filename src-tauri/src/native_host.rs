@@ -277,6 +277,11 @@ pub fn is_add_download_action(msg: &Value) -> bool {
         || msg.get("action").and_then(|v| v.as_str()) == Some("add_download")
 }
 
+pub fn is_add_batch_links_action(msg: &Value) -> bool {
+    msg.get("type").and_then(|v| v.as_str()) == Some("add_batch_links")
+        || msg.get("action").and_then(|v| v.as_str()) == Some("add_batch_links")
+}
+
 pub fn unsupported_action_reply(request_id: Option<&Value>) -> Value {
     with_request_id(
         json!({ "ok": false, "error": "Unsupported action" }),
@@ -374,7 +379,7 @@ async fn connect_and_auth_bridge(port: u16, token: &str) -> Result<CachedBridgeW
 
 async fn send_on_ws(ws: &mut BridgeWsStream, msg: &Value) -> Result<Value, String> {
     let msg_type = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    if msg_type == "add_download" || msg_type == "show_main" {
+    if msg_type == "add_download" || msg_type == "show_main" || msg_type == "add_batch_links" {
         ws.send(Message::Text(msg.to_string()))
             .await
             .map_err(|e| format!("WS forward failed: {}", e))?;
@@ -477,6 +482,68 @@ pub fn run_native_host() {
                     Err(e) => json!({ "ok": false, "error": e }),
                 }
             };
+            let out = with_request_id(reply, request_id.as_ref());
+            if write_native_message(&out).is_err() {
+                break;
+            }
+            continue;
+        }
+
+        if is_add_batch_links_action(&msg) {
+            let was_running = is_bridge_running(settings.ws_port);
+            if !was_running {
+                ws_cache = None;
+                if let Err(e) = launch_hdm_main_gui(settings.ws_port) {
+                    let out =
+                        with_request_id(json!({ "ok": false, "error": e }), request_id.as_ref());
+                    if write_native_message(&out).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+            }
+
+            let fresh_settings = if was_running {
+                settings
+            } else {
+                storage::load_settings()
+            };
+
+            let mut forward_msg = msg;
+            if forward_msg.get("type").and_then(|v| v.as_str()).is_none() {
+                if let Some(obj) = forward_msg.as_object_mut() {
+                    obj.insert("type".to_string(), json!("add_batch_links"));
+                }
+            }
+
+            let reply = match rt.block_on(send_via_cached_ws(
+                &mut ws_cache,
+                fresh_settings.ws_port,
+                &fresh_settings.ws_token,
+                &forward_msg,
+            )) {
+                Ok(r) => {
+                    let count = r.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
+                    json!({ "ok": true, "count": count, "reply": r })
+                }
+                Err(first_err) => {
+                    let reloaded = storage::load_settings();
+                    ws_cache = None;
+                    match rt.block_on(send_via_cached_ws(
+                        &mut ws_cache,
+                        reloaded.ws_port,
+                        &reloaded.ws_token,
+                        &forward_msg,
+                    )) {
+                        Ok(r) => {
+                            let count = r.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
+                            json!({ "ok": true, "count": count, "reply": r })
+                        }
+                        Err(_) => json!({ "ok": false, "error": first_err }),
+                    }
+                }
+            };
+
             let out = with_request_id(reply, request_id.as_ref());
             if write_native_message(&out).is_err() {
                 break;

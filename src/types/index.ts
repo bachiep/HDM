@@ -211,6 +211,8 @@ export interface AppSettings {
   embedMetadata?: boolean;
   embedThumbnail?: boolean;
   sponsorblock?: boolean;
+  preserveServerTimestamp?: boolean;
+  scanWithDefender?: boolean;
 }
 
 export interface ToolCapabilities {
@@ -315,4 +317,32 @@ export interface TurboBenchmarkResult {
   turboMbPerSec: number;
   speedupRatio: number;
   verifiedOk: boolean;
+}
+
+export interface ZipPreviewEntry {
+  name: string;
+  packedSize: number;
+  uncompressedSize: number;
+  modified: string | null;
+  isDir: boolean;
+}
+
+export interface ZipPreviewResult {
+  totalEntries: number;
+  totalUnpackedSize: number;
+  entries: ZipPreviewEntry[];
+  truncated: boolean;
+}
+
+export interface BatchLinkEntry {
+  url: string;
+  filename?: string | null;
+  label?: string | null;
+}
+
+export interface IncomingBatchLinks {
+  pageUrl?: string | null;
+  pageTitle?: string | null;
+  links: BatchLinkEntry[];
+  headers?: Record<string, string> | null;
 }

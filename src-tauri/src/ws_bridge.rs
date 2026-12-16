@@ -42,8 +42,42 @@ enum IncomingWsMessage {
     },
     #[serde(rename = "show_main")]
     ShowMain,
+    #[serde(rename = "add_batch_links")]
+    AddBatchLinks {
+        #[serde(default, rename = "pageUrl")]
+        page_url: Option<String>,
+        #[serde(default, rename = "pageTitle")]
+        page_title: Option<String>,
+        #[serde(default)]
+        links: Vec<crate::models::BatchLinkEntry>,
+        #[serde(default)]
+        headers: Option<HashMap<String, String>>,
+    },
     #[serde(rename = "ping")]
     Ping,
+}
+
+pub fn sanitize_batch_links(
+    links: Vec<crate::models::BatchLinkEntry>,
+) -> Vec<crate::models::BatchLinkEntry> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for entry in links {
+        if let Ok(parsed) = crate::engine::validate_url(&entry.url) {
+            let norm = parsed.to_string();
+            if seen.insert(norm.clone()) {
+                out.push(crate::models::BatchLinkEntry {
+                    url: norm,
+                    filename: entry.filename.map(|f| crate::engine::sanitize_filename(&f)),
+                    label: entry.label,
+                });
+                if out.len() >= 500 {
+                    break;
+                }
+            }
+        }
+    }
+    out
 }
 
 pub struct WsBridge {
@@ -393,6 +427,30 @@ impl WsBridge {
                                 break;
                             }
                         }
+                        Ok(IncomingWsMessage::AddBatchLinks {
+                            page_url,
+                            page_title,
+                            links,
+                            headers,
+                        }) => {
+                            let valid_links = sanitize_batch_links(links);
+                            let count = valid_links.len();
+                            let reply = if let Some(app) = self.app_handle.read().await.clone() {
+                                let batch = crate::models::IncomingBatchLinks {
+                                    page_url,
+                                    page_title,
+                                    links: valid_links,
+                                    headers,
+                                };
+                                crate::store_pending_batch_links(&app, batch).await;
+                                json!({ "type": "batch_links_received", "count": count })
+                            } else {
+                                json!({ "type": "error", "message": "Main window unavailable" })
+                            };
+                            if write.send(Message::Text(reply.to_string())).await.is_err() {
+                                break;
+                            }
+                        }
                         Ok(IncomingWsMessage::Ping) => {
                             if write
                                 .send(Message::Text(json!({ "type": "pong" }).to_string()))
@@ -661,6 +719,35 @@ mod tests {
 
         match serde_json::from_str::<IncomingWsMessage>(r#"{"type":"show_main"}"#).unwrap() {
             IncomingWsMessage::ShowMain => {}
+            other => panic!("unexpected variant: {:?}", other),
+        }
+
+        let batch_json = r#"{
+            "type": "add_batch_links",
+            "pageUrl": "https://example.com/gallery",
+            "pageTitle": "Gallery",
+            "links": [
+                {"url": "https://example.com/a.zip", "filename": "../../a.zip", "label": "Archive A"},
+                {"url": "javascript:alert(1)", "filename": "xss.js"},
+                {"url": "https://example.com/a.zip", "filename": "dup.zip"}
+            ],
+            "headers": {"Referer": "https://example.com/gallery"}
+        }"#;
+        match serde_json::from_str::<IncomingWsMessage>(batch_json).unwrap() {
+            IncomingWsMessage::AddBatchLinks {
+                page_url,
+                page_title,
+                links,
+                headers,
+            } => {
+                assert_eq!(page_url.as_deref(), Some("https://example.com/gallery"));
+                assert_eq!(page_title.as_deref(), Some("Gallery"));
+                assert!(headers.is_some());
+                let clean = sanitize_batch_links(links);
+                assert_eq!(clean.len(), 1);
+                assert_eq!(clean[0].url, "https://example.com/a.zip");
+                assert_eq!(clean[0].filename.as_deref(), Some("a.zip"));
+            }
             other => panic!("unexpected variant: {:?}", other),
         }
     }

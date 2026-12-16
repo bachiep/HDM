@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   AlertTriangle,
+  Archive,
   CheckSquare,
   ChevronDown,
   ChevronRight,
@@ -25,6 +26,7 @@ import type {
   PlaylistEntry,
   ProbeUrlResult,
   ThemeMode,
+  ZipPreviewResult,
 } from "../types";
 import type { TranslationKey } from "../i18n";
 import { getTranslator, normalizeLanguage } from "../i18n";
@@ -48,6 +50,7 @@ import {
   isTauriRuntime,
   openProgressWindow,
   pickDirectory,
+  previewZipUrl,
   probeMediaInfo,
   probePlaylist,
   probeUrl,
@@ -56,6 +59,7 @@ import {
   setCurrentWindowTitle,
   setDownloadSpeedLimit,
 } from "../lib/tauri";
+import { ZipPreviewModal } from "./ZipPreviewModal";
 
 interface StandaloneConfirmWindowProps {
   promptId: string;
@@ -143,6 +147,12 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
   const [probe, setProbe] = useState<ProbeUrlResult | null>(null);
   const [duplicateItem, setDuplicateItem] = useState<DownloadItem | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  // ZIP preview state
+  const [zipPreviewOpen, setZipPreviewOpen] = useState(false);
+  const [zipPreviewLoading, setZipPreviewLoading] = useState(false);
+  const [zipPreviewError, setZipPreviewError] = useState<string | null>(null);
+  const [zipPreviewResult, setZipPreviewResult] = useState<ZipPreviewResult | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   // XGetter-class Media Picker state (ONLY active for media platform URLs)
@@ -598,6 +608,28 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
       setSubmitting(false);
     }
   };
+
+  const handleOpenZipPreview = async () => {
+    if (!prompt) return;
+    setZipPreviewOpen(true);
+    setZipPreviewLoading(true);
+    setZipPreviewError(null);
+    setZipPreviewResult(null);
+    try {
+      const res = await previewZipUrl(prompt.url, prompt.headers ?? null);
+      setZipPreviewResult(res);
+    } catch (err) {
+      setZipPreviewError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setZipPreviewLoading(false);
+    }
+  };
+
+  const isZipTarget = useMemo(() => {
+    const f = filename.trim().toLowerCase();
+    const u = (prompt?.url ?? "").split(/[?#]/)[0].toLowerCase();
+    return f.endsWith(".zip") || u.endsWith(".zip");
+  }, [filename, prompt]);
 
   const showFfmpegWarning =
     isMediaUrl &&
@@ -1091,14 +1123,26 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
 
       {/* Bottom Bar: 1:1 IDM */}
       <div className="idm-standalone-footer">
-        <button
-          type="button"
-          className="idm-mini-btn"
-          disabled={submitting || !prompt}
-          onClick={() => void handleConfirm(true)}
-        >
-          <Clock size={13} /> {t("btnDownloadLater")}
-        </button>
+        <div className="idm-standalone-footer-right">
+          <button
+            type="button"
+            className="idm-mini-btn"
+            disabled={submitting || !prompt}
+            onClick={() => void handleConfirm(true)}
+          >
+            <Clock size={13} /> {t("btnDownloadLater")}
+          </button>
+          {isZipTarget && (
+            <button
+              type="button"
+              className="idm-mini-btn"
+              disabled={submitting || !prompt}
+              onClick={() => void handleOpenZipPreview()}
+            >
+              <Archive size={13} /> {t("zipPreviewBtn")}
+            </button>
+          )}
+        </div>
         <div className="idm-standalone-footer-right">
           {playlistOpen && playlistEntries.length > 0 ? (
             <button
@@ -1129,6 +1173,16 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
           </button>
         </div>
       </div>
+
+      <ZipPreviewModal
+        open={zipPreviewOpen}
+        filename={filename}
+        loading={zipPreviewLoading}
+        error={zipPreviewError}
+        result={zipPreviewResult}
+        onClose={() => setZipPreviewOpen(false)}
+        t={t}
+      />
     </div>
   );
 };

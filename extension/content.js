@@ -12,6 +12,7 @@
   let scanTimer = null;
   let rafId = null;
   let cachedTabHasSniffedMedia = false;
+  let cachedTabStreams = [];
   let showVideoButton = true;
 
   if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
@@ -384,6 +385,10 @@
     clearEntryTimers(entry);
     entry.hovered = false;
     entry.btnHovered = false;
+    entry.menuOpen = false;
+    if (entry.streamMenu) {
+      entry.streamMenu.style.display = "none";
+    }
     entry.visible = false;
     entry.host.style.opacity = "0";
     entry.host.style.display = "none";
@@ -430,6 +435,17 @@
       return;
     }
     clearEntryTimers(entry);
+    if (entry.chevronBtn) {
+      let showChevron = cachedTabStreams.length > 0 || cachedTabHasSniffedMedia;
+      if (!showChevron) {
+        try {
+          showChevron = isKnownVideoSite(new URL(window.location.href).hostname);
+        } catch {
+          showChevron = false;
+        }
+      }
+      entry.chevronBtn.style.display = showChevron ? "inline-flex" : "none";
+    }
     entry.host.style.top = `${pos.top}px`;
     entry.host.style.right = `${pos.right}px`;
     entry.host.style.display = "block";
@@ -438,20 +454,32 @@
   }
 
   function scheduleHideFloatingIcon(video, entry) {
-    if (!entry || entry.hovered || entry.btnHovered) return;
+    if (!entry || entry.hovered || entry.btnHovered || entry.menuOpen) return;
     clearEntryTimers(entry);
     entry.hideTimer = setTimeout(() => {
       entry.hideTimer = null;
-      if (entry.hovered || entry.btnHovered) return;
+      if (entry.hovered || entry.btnHovered || entry.menuOpen) return;
       entry.host.style.opacity = "0";
       entry.fadeTimer = setTimeout(() => {
         entry.fadeTimer = null;
-        if (!entry.hovered && !entry.btnHovered) {
+        if (!entry.hovered && !entry.btnHovered && !entry.menuOpen) {
           entry.visible = false;
           entry.host.style.display = "none";
         }
       }, 200);
     }, HIDE_DELAY_MS);
+  }
+
+  function formatStreamSize(bytes) {
+    if (typeof bytes !== "number" || bytes <= 0) return "";
+    const units = ["B", "KB", "MB", "GB"];
+    let idx = 0;
+    let val = bytes;
+    while (val >= 1024 && idx < units.length - 1) {
+      val /= 1024;
+      idx += 1;
+    }
+    return `${val.toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`;
   }
 
   function createFloatingIcon(video) {
@@ -467,6 +495,7 @@
         position: relative;
         display: inline-flex;
         align-items: center;
+        gap: 2px;
       }
       .dl-btn {
         width: 30px;
@@ -484,10 +513,76 @@
         opacity: 0.9;
         transition: transform 120ms ease, opacity 120ms ease, background 120ms ease;
       }
-      .dl-btn:hover {
+      .dl-btn:hover, .chevron-btn:hover {
         opacity: 1;
         transform: scale(1.06);
         background: rgba(14, 110, 194, 0.92);
+      }
+      .chevron-btn {
+        width: 18px;
+        height: 30px;
+        border-radius: 6px;
+        border: 1px solid rgba(255, 255, 255, 0.24);
+        background: rgba(15, 23, 42, 0.78);
+        backdrop-filter: blur(8px);
+        box-shadow: 0 3px 10px rgba(0, 0, 0, 0.32);
+        color: #e2e8f0;
+        font: 700 10px/1 system-ui, sans-serif;
+        display: none;
+        align-items: center;
+        justify-content: center;
+        cursor: pointer;
+        padding: 0;
+        opacity: 0.9;
+        transition: transform 120ms ease, opacity 120ms ease, background 120ms ease;
+      }
+      .stream-menu {
+        position: absolute;
+        top: 34px;
+        right: 0;
+        min-width: 220px;
+        max-width: 290px;
+        max-height: 240px;
+        overflow-y: auto;
+        border-radius: 9px;
+        border: 1px solid rgba(255, 255, 255, 0.2);
+        background: rgba(15, 23, 42, 0.94);
+        backdrop-filter: blur(12px);
+        box-shadow: 0 10px 26px rgba(0, 0, 0, 0.45);
+        padding: 4px;
+        display: none;
+        flex-direction: column;
+        gap: 2px;
+        z-index: 2147483647;
+      }
+      .stream-item {
+        width: 100%;
+        border: none;
+        background: transparent;
+        color: #f8fafc;
+        font: 500 11.5px/1.35 system-ui, sans-serif;
+        text-align: left;
+        padding: 6px 8px;
+        border-radius: 6px;
+        cursor: pointer;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .stream-item:hover {
+        background: rgba(14, 165, 233, 0.25);
+      }
+      .stream-item.divider {
+        border-top: 1px solid rgba(255, 255, 255, 0.12);
+        margin-top: 2px;
+        padding-top: 7px;
+        color: #7dd3fc;
+      }
+      .stream-size {
+        font-size: 10.5px;
+        color: #94a3b8;
+        flex-shrink: 0;
       }
       .dl-btn img {
         width: 20px;
@@ -552,11 +647,114 @@
     const badge = document.createElement("span");
     badge.className = "badge";
 
+    const chevronBtn = document.createElement("button");
+    chevronBtn.type = "button";
+    chevronBtn.className = "chevron-btn";
+    chevronBtn.textContent = "▾";
+    chevronBtn.title = "Select stream / quality";
+
+    const streamMenu = document.createElement("div");
+    streamMenu.className = "stream-menu";
+
     const closeBtn = document.createElement("button");
     closeBtn.type = "button";
     closeBtn.className = "close-btn";
     closeBtn.textContent = "×";
     closeBtn.title = "Hide";
+
+    const triggerDownloadFeedback = (resp) => {
+      if ((typeof chrome !== "undefined" && chrome.runtime?.lastError) || (resp && resp.ok === false)) {
+        badge.className = "badge err";
+        badge.textContent = "!";
+      } else {
+        badge.className = "badge ok";
+        badge.textContent = "✓";
+      }
+      setTimeout(() => {
+        badge.className = "badge";
+        badge.textContent = "";
+      }, 2200);
+    };
+
+    const populateStreamMenu = (streams) => {
+      streamMenu.textContent = "";
+      const list = Array.isArray(streams) ? streams : [];
+      for (const s of list) {
+        const itemBtn = document.createElement("button");
+        itemBtn.type = "button";
+        itemBtn.className = "stream-item";
+
+        const labelSpan = document.createElement("span");
+        labelSpan.textContent = s.label || (s.isManifest ? "Stream" : "Video");
+        itemBtn.appendChild(labelSpan);
+
+        const sizeStr = formatStreamSize(s.size);
+        if (sizeStr) {
+          const sizeSpan = document.createElement("span");
+          sizeSpan.className = "stream-size";
+          sizeSpan.textContent = sizeStr;
+          itemBtn.appendChild(sizeSpan);
+        }
+
+        itemBtn.addEventListener("click", (ev) => {
+          if (ev && ev.isTrusted === false) return;
+          ev.preventDefault();
+          ev.stopPropagation();
+          entry.menuOpen = false;
+          streamMenu.style.display = "none";
+
+          const target = resolveRealVideoTarget(video, cachedTabHasSniffedMedia);
+          const baseTitle = (target && target.title) || cleanDocumentTitle() || "video";
+          const ext = s.contentType && s.contentType.includes("webm") ? "webm" : "mp4";
+          if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.id) {
+            chrome.runtime.sendMessage(
+              {
+                type: "download_best_video",
+                resolvedUrl: s.url,
+                pageUrl: window.location.href,
+                filename: `${baseTitle}.${ext}`,
+                isMedia: Boolean(s.isManifest),
+              },
+              triggerDownloadFeedback
+            );
+          }
+        });
+        streamMenu.appendChild(itemBtn);
+      }
+
+      const otherBtn = document.createElement("button");
+      otherBtn.type = "button";
+      otherBtn.className = list.length > 0 ? "stream-item divider" : "stream-item";
+      otherBtn.textContent = "Other Qualities...";
+      otherBtn.addEventListener("click", (ev) => {
+        if (ev && ev.isTrusted === false) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        entry.menuOpen = false;
+        streamMenu.style.display = "none";
+
+        const target = resolveRealVideoTarget(video, cachedTabHasSniffedMedia);
+        const targetUrl = (target && target.url) || (!isBareHomepageUrl(window.location.href) ? window.location.href : "");
+        if (!targetUrl) {
+          triggerDownloadFeedback({ ok: false });
+          return;
+        }
+        const filename = `${(target && target.title) || cleanDocumentTitle() || "video"}.mp4`;
+        if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.id) {
+          chrome.runtime.sendMessage(
+            {
+              type: "download_best_video",
+              resolvedUrl: targetUrl,
+              pageUrl: window.location.href,
+              filename,
+              isMedia: true,
+            },
+            triggerDownloadFeedback
+          );
+        }
+      });
+      streamMenu.appendChild(otherBtn);
+    };
 
     btn.addEventListener("click", (e) => {
       if (e && e.isTrusted === false) return;
@@ -602,6 +800,33 @@
       }
     });
 
+    chevronBtn.addEventListener("click", (e) => {
+      if (e && e.isTrusted === false) return;
+      e.preventDefault();
+      e.stopPropagation();
+
+      if (entry.menuOpen) {
+        entry.menuOpen = false;
+        streamMenu.style.display = "none";
+        return;
+      }
+
+      entry.menuOpen = true;
+      populateStreamMenu(cachedTabStreams);
+      streamMenu.style.display = "flex";
+
+      if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.id) {
+        chrome.runtime.sendMessage({ type: "get_tab_media_list" }, (resp) => {
+          if (!chrome.runtime.lastError && resp && resp.ok && Array.isArray(resp.streams)) {
+            cachedTabStreams = resp.streams;
+            if (entry.menuOpen) {
+              populateStreamMenu(cachedTabStreams);
+            }
+          }
+        });
+      }
+    });
+
     closeBtn.addEventListener("click", (e) => {
       if (e && e.isTrusted === false) return;
       e.preventDefault();
@@ -611,8 +836,10 @@
     });
 
     wrap.appendChild(btn);
+    wrap.appendChild(chevronBtn);
     wrap.appendChild(badge);
     wrap.appendChild(closeBtn);
+    wrap.appendChild(streamMenu);
     shadow.appendChild(style);
     shadow.appendChild(wrap);
     (document.body || document.documentElement).appendChild(host);
@@ -620,9 +847,12 @@
     const entry = {
       host,
       btn,
+      chevronBtn,
+      streamMenu,
       badge,
       hovered: false,
       btnHovered: false,
+      menuOpen: false,
       visible: false,
       hideTimer: null,
       fadeTimer: null,
@@ -756,13 +986,24 @@
 
   function refreshTabSniffedState() {
     if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.id) {
-      chrome.runtime.sendMessage({ type: "has_tab_media" }, (resp) => {
-        if (!chrome.runtime.lastError && resp && typeof resp.hasMedia === "boolean") {
-          if (cachedTabHasSniffedMedia !== resp.hasMedia) {
-            cachedTabHasSniffedMedia = resp.hasMedia;
+      chrome.runtime.sendMessage({ type: "get_tab_media_list" }, (resp) => {
+        if (!chrome.runtime.lastError && resp && resp.ok && Array.isArray(resp.streams)) {
+          cachedTabStreams = resp.streams;
+          const hasAny = resp.streams.length > 0;
+          if (cachedTabHasSniffedMedia !== hasAny) {
+            cachedTabHasSniffedMedia = hasAny;
             schedulePositionUpdate();
           }
+          return;
         }
+        chrome.runtime.sendMessage({ type: "has_tab_media" }, (fallback) => {
+          if (!chrome.runtime.lastError && fallback && typeof fallback.hasMedia === "boolean") {
+            if (cachedTabHasSniffedMedia !== fallback.hasMedia) {
+              cachedTabHasSniffedMedia = fallback.hasMedia;
+              schedulePositionUpdate();
+            }
+          }
+        });
       });
     }
   }
@@ -832,6 +1073,120 @@
     }, 500);
   }
 
+  function extractFilenameFromHref(rawUrl) {
+    try {
+      const u = new URL(rawUrl);
+      const parts = u.pathname.split("/").filter(Boolean);
+      if (parts.length > 0) {
+        return decodeURIComponent(parts[parts.length - 1]).slice(0, 180);
+      }
+      return u.hostname;
+    } catch {
+      return "download";
+    }
+  }
+
+  function pushUniqueLink(seenMap, rawUrl, label) {
+    if (seenMap.size >= 500 || !rawUrl) return;
+    const resolved = resolveUrl(rawUrl);
+    if (!resolved || !isHttpUrl(resolved)) return;
+    if (!seenMap.has(resolved)) {
+      seenMap.set(resolved, {
+        url: resolved,
+        filename: extractFilenameFromHref(resolved),
+        label: String(label || "").replace(/\s+/g, " ").trim().slice(0, 160),
+      });
+    }
+  }
+
+  function collectDomLinksFromRoot(root, seenMap, { skipSamePageHash = false } = {}) {
+    if (!root || typeof root.querySelectorAll !== "function") return;
+    const baseNoHash = String(window.location.href || "").split("#")[0];
+    const nodes = root.querySelectorAll(
+      "a[href], video[src], audio[src], source[src], area[href]"
+    );
+    for (const node of nodes) {
+      if (seenMap.size >= 500) break;
+      const rawAttr =
+        node.tagName === "A" || node.tagName === "AREA"
+          ? node.getAttribute("href") || node.href
+          : node.getAttribute("src") || node.src;
+      if (!rawAttr) continue;
+      if (skipSamePageHash && rawAttr.startsWith("#")) continue;
+      const resolved = resolveUrl(rawAttr);
+      if (!resolved || !isHttpUrl(resolved)) continue;
+      if (skipSamePageHash) {
+        const hashIdx = resolved.indexOf("#");
+        if (hashIdx >= 0 && resolved.slice(0, hashIdx) === baseNoHash) {
+          continue;
+        }
+      }
+      const label =
+        node.getAttribute("title") ||
+        node.getAttribute("aria-label") ||
+        node.textContent ||
+        "";
+      pushUniqueLink(seenMap, resolved, label);
+    }
+  }
+
+  function extractSelectedLinks() {
+    const seenMap = new Map();
+    const sel =
+      typeof window.getSelection === "function" ? window.getSelection() : null;
+    if (sel && sel.rangeCount > 0) {
+      for (let i = 0; i < sel.rangeCount; i += 1) {
+        const range = sel.getRangeAt(i);
+        if (range && typeof range.cloneContents === "function") {
+          collectDomLinksFromRoot(range.cloneContents(), seenMap);
+        }
+      }
+      const plain = String(sel.toString() || "");
+      const urlMatches = plain.match(/https?:\/\/[^\s"'<>)\]]+/gi) || [];
+      for (const rawUrl of urlMatches) {
+        if (seenMap.size >= 500) break;
+        pushUniqueLink(seenMap, rawUrl, "");
+      }
+    }
+    return {
+      ok: true,
+      pageUrl: window.location.href,
+      pageTitle: document.title || "",
+      links: Array.from(seenMap.values()),
+    };
+  }
+
+  function extractAllPageLinks() {
+    const seenMap = new Map();
+    collectDomLinksFromRoot(document, seenMap, { skipSamePageHash: true });
+    return {
+      ok: true,
+      pageUrl: window.location.href,
+      pageTitle: document.title || "",
+      links: Array.from(seenMap.values()),
+    };
+  }
+
+  if (
+    typeof chrome !== "undefined" &&
+    chrome.runtime &&
+    chrome.runtime.onMessage &&
+    typeof chrome.runtime.onMessage.addListener === "function"
+  ) {
+    chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+      if (!msg || typeof msg !== "object" || (sender && sender.tab)) return false;
+      if (msg.type === "extract_selected_links") {
+        sendResponse(extractSelectedLinks());
+        return false;
+      }
+      if (msg.type === "extract_all_page_links") {
+        sendResponse(extractAllPageLinks());
+        return false;
+      }
+      return false;
+    });
+  }
+
   // Expose resolver and hover/bypass hooks for automated Node.js unit testing
   if (typeof globalThis !== "undefined") {
     globalThis.__HDM_TEST_EXPORTS__ = {
@@ -843,6 +1198,8 @@
       handlePointerMove,
       updateFloatingPositions,
       checkSpaNavigation,
+      extractSelectedLinks,
+      extractAllPageLinks,
       dismissVideo: (v) => dismissedVideos.add(v),
       collectMediaElements,
       getVideoBars: () => videoBars,

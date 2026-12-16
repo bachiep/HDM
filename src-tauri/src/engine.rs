@@ -11,7 +11,7 @@ use chrono::Utc;
 use futures_util::StreamExt;
 use reqwest::header::{
     HeaderMap, HeaderName, HeaderValue, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH,
-    CONTENT_RANGE, CONTENT_TYPE, RANGE,
+    CONTENT_RANGE, CONTENT_TYPE, LAST_MODIFIED, RANGE,
 };
 use reqwest::Client;
 use serde::Serialize;
@@ -20,7 +20,7 @@ use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufWriter};
 use tokio::sync::{watch, Mutex, RwLock};
@@ -83,6 +83,7 @@ struct ProbeInfo {
     manifest: Option<ManifestKind>,
     content_type: Option<String>,
     final_url: Option<String>,
+    last_modified: Option<SystemTime>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -401,6 +402,52 @@ pub fn apply_mark_of_the_web(path: &Path, source_url: &str) {
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (path, source_url);
+    }
+}
+
+pub fn parse_http_last_modified(raw: &str) -> Option<SystemTime> {
+    chrono::DateTime::parse_from_rfc2822(raw.trim())
+        .ok()
+        .map(|dt| SystemTime::from(dt.with_timezone(&Utc)))
+}
+
+pub fn apply_server_timestamp(path: &Path, mtime: SystemTime) {
+    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
+        let _ = file.set_modified(mtime);
+    }
+}
+
+pub async fn scan_file_with_defender(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let prog_files = std::env::var_os("ProgramFiles")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+        let mpcmd = prog_files.join("Windows Defender").join("MpCmdRun.exe");
+        if !mpcmd.is_file() {
+            return Ok(());
+        }
+        let mut cmd = tokio::process::Command::new(mpcmd);
+        cmd.args(["-Scan", "-ScanType", "3", "-File"])
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(60), cmd.output()).await {
+            if out.status.code() == Some(2) {
+                return Err("Windows Defender detected a threat in this file".to_string());
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+        Ok(())
     }
 }
 
@@ -1350,10 +1397,21 @@ fn resolve_unique_save_path(dir: &Path, filename: &str, existing_paths: &[String
     (fallback, fallback_path)
 }
 
-async fn fetch_segment(client: &Client, url: &str, headers: &HeaderMap) -> Result<Vec<u8>, String> {
+async fn fetch_segment(
+    client: &Client,
+    url: &str,
+    headers: &HeaderMap,
+    byte_range: Option<(u64, u64)>,
+) -> Result<Vec<u8>, String> {
     let mut last_err = String::new();
     for attempt in 0..=CHUNK_RETRY_LIMIT {
-        match client.get(url).headers(headers.clone()).send().await {
+        let mut req_headers = headers.clone();
+        if let Some((start, end)) = byte_range {
+            if let Ok(hv) = HeaderValue::from_str(&format!("bytes={}-{}", start, end)) {
+                req_headers.insert(RANGE, hv);
+            }
+        }
+        match client.get(url).headers(req_headers).send().await {
             Ok(resp) if resp.status().is_success() => match resp.bytes().await {
                 Ok(b) => return Ok(b.to_vec()),
                 Err(e) => last_err = format!("Segment body error: {}", e),
@@ -1381,6 +1439,7 @@ pub struct DownloadEngine {
     /// Per-download KB/s overrides (0 / absent = follow the global limit only).
     item_limits: Arc<std::sync::RwLock<HashMap<String, u64>>>,
     item_buckets: Arc<Mutex<HashMap<String, Arc<TokenBucket>>>>,
+    server_mtimes: Arc<RwLock<HashMap<String, SystemTime>>>,
     persist_to_disk: bool,
 }
 
@@ -1420,6 +1479,7 @@ impl DownloadEngine {
             scheduler_paused: Arc::new(Mutex::new(HashSet::new())),
             item_limits: Arc::new(std::sync::RwLock::new(item_limits)),
             item_buckets: Arc::new(Mutex::new(HashMap::new())),
+            server_mtimes: Arc::new(RwLock::new(HashMap::new())),
             persist_to_disk: true,
         })
     }
@@ -1445,11 +1505,12 @@ impl DownloadEngine {
             scheduler_paused: Arc::new(Mutex::new(HashSet::new())),
             item_limits: Arc::new(std::sync::RwLock::new(HashMap::new())),
             item_buckets: Arc::new(Mutex::new(HashMap::new())),
+            server_mtimes: Arc::new(RwLock::new(HashMap::new())),
             persist_to_disk: false,
         })
     }
 
-    fn http_client(&self) -> Client {
+    pub(crate) fn http_client(&self) -> Client {
         self.client
             .read()
             .expect("HTTP client lock poisoned")
@@ -2408,6 +2469,74 @@ impl DownloadEngine {
         Ok(removed)
     }
 
+    pub async fn rename_download_file(
+        &self,
+        id: &str,
+        new_filename: &str,
+    ) -> Result<DownloadItem, String> {
+        let safe_name = sanitize_filename(new_filename);
+        if safe_name.trim().is_empty() {
+            return Err("Filename cannot be empty".to_string());
+        }
+
+        let (old_path, new_path) = {
+            let list = self.downloads.read().await;
+            let item = list
+                .iter()
+                .find(|d| d.id == id)
+                .ok_or_else(|| "Download not found".to_string())?;
+            if item.status == "downloading" || item.status == "verifying" {
+                return Err("Cannot rename an active download".to_string());
+            }
+            let old_p = PathBuf::from(&item.save_path);
+            let parent = old_p.parent().unwrap_or_else(|| Path::new("."));
+            let new_p = parent.join(&safe_name);
+            (old_p, new_p)
+        };
+
+        if new_path != old_path {
+            if new_path.exists() {
+                return Err(format!("A file named '{}' already exists", safe_name));
+            }
+            if old_path.exists() {
+                tokio::fs::rename(&old_path, &new_path)
+                    .await
+                    .map_err(|e| format!("Failed renaming file on disk: {}", e))?;
+            }
+        }
+
+        let updated = {
+            let mut list = self.downloads.write().await;
+            let item = list
+                .iter_mut()
+                .find(|d| d.id == id)
+                .ok_or_else(|| "Download not found".to_string())?;
+            item.filename = safe_name;
+            item.save_path = new_path.to_string_lossy().to_string();
+            item.category = categorize_filename(&item.filename);
+            item.clone()
+        };
+
+        self.persist_downloads().await;
+        self.emit_downloads().await;
+        Ok(updated)
+    }
+
+    /// Removes `"completed"` items whose `save_path` no longer exists on disk.
+    pub async fn cleanup_missing_downloads(&self) -> Result<usize, String> {
+        let removed = {
+            let mut list = self.downloads.write().await;
+            let before = list.len();
+            list.retain(|d| d.status != "completed" || Path::new(&d.save_path).exists());
+            before - list.len()
+        };
+        if removed > 0 {
+            self.persist_downloads().await;
+            self.emit_downloads().await;
+        }
+        Ok(removed)
+    }
+
     fn spawn_download_worker(
         self: &Arc<Self>,
         id: String,
@@ -2502,6 +2631,37 @@ impl DownloadEngine {
                                 Err(e) => {
                                     item.status = "completed".to_string();
                                     item.error = Some(format!("Hash verification failed: {}", e));
+                                }
+                            }
+                        }
+                    }
+
+                    // Server Last-Modified timestamp & optional Windows Defender scan
+                    if guard_err.is_none() {
+                        let (preserve_ts, scan_defender) = {
+                            let s = engine.settings.read().await;
+                            (s.preserve_server_timestamp, s.scan_with_defender)
+                        };
+                        let mtime = engine.server_mtimes.write().await.remove(&id);
+                        if let Some((save_path, _)) = target_info.as_ref() {
+                            if preserve_ts {
+                                if let Some(ts) = mtime {
+                                    let p = PathBuf::from(save_path);
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        apply_server_timestamp(&p, ts);
+                                    })
+                                    .await;
+                                }
+                            }
+                            if scan_defender {
+                                if let Err(threat_msg) =
+                                    scan_file_with_defender(Path::new(save_path)).await
+                                {
+                                    let mut list = engine.downloads.write().await;
+                                    if let Some(item) = list.iter_mut().find(|d| d.id == id) {
+                                        item.status = "error".to_string();
+                                        item.error = Some(threat_msg);
+                                    }
                                 }
                             }
                         }
@@ -3323,7 +3483,6 @@ impl DownloadEngine {
         let plan =
             media_parser::resolve_segment_plan(&client, &snap.url, &header_map, hint).await?;
         let urls = plan.all_urls();
-        let total = urls.len();
         let origin_is_internal = Url::parse(&snap.url)
             .map(|u| is_internal_or_private_url(&u))
             .unwrap_or(false);
@@ -3334,6 +3493,18 @@ impl DownloadEngine {
         }) {
             return Err("Manifest references a disallowed or internal segment URL".to_string());
         }
+
+        let mut tasks: Vec<media_parser::SegmentSpec> =
+            Vec::with_capacity(plan.segment_specs.len() + 1);
+        if let Some(init_url) = &plan.init {
+            tasks.push(media_parser::SegmentSpec {
+                url: init_url.clone(),
+                byte_range: plan.init_byte_range,
+                crypto: None,
+            });
+        }
+        tasks.extend(plan.segment_specs.iter().cloned());
+        let total = tasks.len();
 
         let resume_ok = snap.segmented
             && snap.chunks.len() == 1
@@ -3441,7 +3612,6 @@ impl DownloadEngine {
             .map_err(|e| format!("Seek error: {}", e))?;
 
         let manifest_url = Url::parse(&snap.url).map_err(|e| format!("Invalid manifest URL: {}", e))?;
-        let urls = Arc::new(urls);
         let same_site_hdrs = Arc::new(header_map.clone());
         let mut cross_map = header_map;
         cross_map.remove("cookie");
@@ -3450,22 +3620,60 @@ impl DownloadEngine {
         cross_map.remove(reqwest::header::PROXY_AUTHORIZATION);
         let cross_site_hdrs = Arc::new(cross_map);
         let client = self.http_client();
+
+        // Fetch and cache any unique AES-128 decryption keys referenced by the playlist.
+        let mut key_cache: HashMap<String, [u8; 16]> = HashMap::new();
+        for task in &tasks {
+            if let Some(c) = &task.crypto {
+                let k_str = c.key_url.as_str().to_string();
+                if !key_cache.contains_key(&k_str) {
+                    let hdrs = if shares_same_registrable_domain(&manifest_url, &c.key_url) {
+                        &same_site_hdrs
+                    } else {
+                        &cross_site_hdrs
+                    };
+                    let key_bytes = fetch_segment(&client, &k_str, hdrs, None).await?;
+                    if key_bytes.len() != 16 {
+                        return Err(format!(
+                            "Invalid AES-128 key length ({} bytes) from {}",
+                            key_bytes.len(),
+                            k_str
+                        ));
+                    }
+                    let mut arr = [0u8; 16];
+                    arr.copy_from_slice(&key_bytes);
+                    key_cache.insert(k_str, arr);
+                }
+            }
+        }
+        let key_cache = Arc::new(key_cache);
+        let tasks = Arc::new(tasks);
         let workers = 6usize;
 
         let mut stream = Box::pin(
             futures_util::stream::iter(done_segments..total)
                 .map(move |i| {
                     let client = client.clone();
-                    let urls = Arc::clone(&urls);
-                    let hdrs = if shares_same_registrable_domain(&manifest_url, &urls[i]) {
+                    let tasks = Arc::clone(&tasks);
+                    let key_cache = Arc::clone(&key_cache);
+                    let hdrs = if shares_same_registrable_domain(&manifest_url, &tasks[i].url) {
                         Arc::clone(&same_site_hdrs)
                     } else {
                         Arc::clone(&cross_site_hdrs)
                     };
                     async move {
-                        fetch_segment(&client, urls[i].as_str(), &hdrs)
-                            .await
-                            .map(|b| (i, b))
+                        let spec = &tasks[i];
+                        let raw = fetch_segment(&client, spec.url.as_str(), &hdrs, spec.byte_range)
+                            .await?;
+                        if let Some(c) = &spec.crypto {
+                            let key = key_cache
+                                .get(c.key_url.as_str())
+                                .ok_or_else(|| "Missing cached AES-128 key".to_string())?;
+                            let dec = media_parser::decrypt_aes128_cbc(&raw, key, &c.iv)?;
+                            Ok((i, dec))
+                        } else {
+                            Ok((i, raw))
+                        }
                     }
                 })
                 .buffered(workers),
@@ -3553,10 +3761,14 @@ impl DownloadEngine {
         let mut manifest: Option<ManifestKind> = None;
         let mut content_type: Option<String> = None;
         let mut final_url: Option<String> = None;
+        let mut last_modified: Option<SystemTime> = None;
 
         if let Ok(resp) = head_res {
             if resp.status().is_success() {
                 final_url = Some(resp.url().to_string());
+                if let Some(lm) = resp.headers().get(LAST_MODIFIED).and_then(|v| v.to_str().ok()) {
+                    last_modified = parse_http_last_modified(lm);
+                }
                 if let Some(ct) = resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
                     content_type = Some(ct.to_string());
                     manifest = media_parser::manifest_kind_from_content_type(ct);
@@ -3637,6 +3849,11 @@ impl DownloadEngine {
                         manifest = media_parser::manifest_kind_from_content_type(ct);
                     }
                 }
+                if last_modified.is_none() {
+                    if let Some(lm) = resp.headers().get(LAST_MODIFIED).and_then(|v| v.to_str().ok()) {
+                        last_modified = parse_http_last_modified(lm);
+                    }
+                }
             }
         }
 
@@ -3647,6 +3864,7 @@ impl DownloadEngine {
             manifest,
             content_type,
             final_url,
+            last_modified,
         })
     }
 
@@ -3723,6 +3941,9 @@ impl DownloadEngine {
             let probe = self
                 .probe_url(&effective_url, effective_headers.as_ref())
                 .await?;
+            if let Some(lm) = probe.last_modified {
+                self.server_mtimes.write().await.insert(id.to_string(), lm);
+            }
 
             if probe.manifest.is_some() {
                 return self.run_segmented_download(id, control_rx).await;
@@ -6551,5 +6772,58 @@ https://example.com/file2.iso
             }
             let _ = std::fs::remove_file(&tmp);
         }
+    }
+
+    #[tokio::test]
+    async fn test_last_modified_rename_and_cleanup_missing() {
+        let lm = parse_http_last_modified("Wed, 21 Oct 2015 07:28:00 GMT").unwrap();
+        assert!(parse_http_last_modified("not-a-date").is_none());
+
+        let dir = std::env::temp_dir().join(format!("hdm_v32_eng_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_a = dir.join("orig.txt");
+        std::fs::write(&file_a, b"payload").unwrap();
+        apply_server_timestamp(&file_a, lm);
+        let modified = std::fs::metadata(&file_a).unwrap().modified().unwrap();
+        let diff = modified
+            .duration_since(lm)
+            .or_else(|e| Ok::<Duration, ()>(e.duration()))
+            .unwrap();
+        assert!(diff.as_secs() <= 2);
+
+        let engine = DownloadEngine::new_for_test();
+        let item_a = engine
+            .add_download(AddDownloadRequest {
+                url: "http://127.0.0.1:9/orig.txt".to_string(),
+                filename: Some("orig.txt".to_string()),
+                save_dir: Some(dir.to_string_lossy().to_string()),
+                start_paused: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        {
+            let mut list = engine.downloads.write().await;
+            if let Some(it) = list.iter_mut().find(|d| d.id == item_a.id) {
+                it.status = "completed".to_string();
+                it.save_path = file_a.to_string_lossy().to_string();
+            }
+        }
+
+        let renamed = engine
+            .rename_download_file(&item_a.id, "renamed.txt")
+            .await
+            .unwrap();
+        assert_eq!(renamed.filename, "renamed.txt");
+        assert!(!file_a.exists());
+        assert!(dir.join("renamed.txt").exists());
+
+        // Delete file on disk and verify cleanup_missing_downloads removes the entry
+        std::fs::remove_file(dir.join("renamed.txt")).unwrap();
+        let cleaned = engine.cleanup_missing_downloads().await.unwrap();
+        assert_eq!(cleaned, 1);
+        assert!(engine.get_downloads().await.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

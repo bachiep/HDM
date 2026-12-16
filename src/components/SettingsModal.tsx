@@ -449,6 +449,34 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <span>{t("autoCategorize")}</span>
                 </label>
 
+                <label className="idm-check-row">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(draft.preserveServerTimestamp ?? true)}
+                    onChange={(e) =>
+                      setDraft((p) => ({
+                        ...p,
+                        preserveServerTimestamp: e.target.checked,
+                      }))
+                    }
+                  />
+                  <span>{t("preserveServerTimestamp")}</span>
+                </label>
+
+                <label className="idm-check-row">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(draft.scanWithDefender ?? false)}
+                    onChange={(e) =>
+                      setDraft((p) => ({
+                        ...p,
+                        scanWithDefender: e.target.checked,
+                      }))
+                    }
+                  />
+                  <span>{t("scanWithDefender")}</span>
+                </label>
+
                 <div className="idm-settings-sep" />
 
                 <div className="form-field">

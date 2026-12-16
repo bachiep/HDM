@@ -466,6 +466,18 @@ function scheduleReconnect() {
   }, delayMs);
 }
 
+async function pingNativeHostRunning() {
+  if (
+    typeof chrome === "undefined" ||
+    !chrome.runtime ||
+    typeof chrome.runtime.connectNative !== "function"
+  ) {
+    return true;
+  }
+  const resp = await sendViaNativeHost({ action: "ping" }, { reconnectWs: false });
+  return Boolean(resp && resp.ok && resp.running === true);
+}
+
 async function isDesktopBridgeRunning() {
   if (
     !chrome.runtime ||
@@ -529,13 +541,14 @@ async function connectWebSocket({ skipPing = false } = {}) {
       ws = null;
     }
 
-    if (!skipPing) {
-      const bridge = await isDesktopBridgeRunning();
-      if (bridge.status === "stopped") {
-        setConnectionState("disconnected", "");
-        return;
-      }
-      if (bridge.status === "unavailable" && reconnectAttempts > 0) {
+    if (
+      !skipPing &&
+      typeof chrome !== "undefined" &&
+      chrome.runtime &&
+      typeof chrome.runtime.connectNative === "function"
+    ) {
+      const running = await pingNativeHostRunning();
+      if (!running) {
         setConnectionState("disconnected", "");
         return;
       }
@@ -982,6 +995,61 @@ function sendDownloadToHdm({
   };
 }
 
+async function dispatchBatchLinksToHdm({ pageUrl, pageTitle, links }) {
+  const cleanLinks = (Array.isArray(links) ? links : [])
+    .filter((l) => l && isValidHttpUrl(l.url))
+    .slice(0, 500)
+    .map((l) => ({
+      url: l.url,
+      filename: String(l.filename || extractFilenameFromUrl(l.url)).slice(0, 180),
+      label: String(l.label || "").slice(0, 180),
+    }));
+
+  if (cleanLinks.length === 0) {
+    return { ok: false, count: 0, error: "No valid HTTP(S) links found" };
+  }
+
+  const safePageUrl = isValidHttpUrl(pageUrl) ? pageUrl : cleanLinks[0].url;
+  const headers = await buildHeadersWithCookies(safePageUrl, safePageUrl);
+  const cleanTitle = String(pageTitle || "").slice(0, 180);
+
+  if (ws && ws.readyState === WebSocket.OPEN && connectionState === "connected") {
+    try {
+      ws.send(
+        JSON.stringify({
+          type: "add_batch_links",
+          pageUrl: safePageUrl,
+          pageTitle: cleanTitle,
+          links: cleanLinks,
+          headers,
+        })
+      );
+      notify("notifBatchSentTitle", "notifBatchSentBody", [String(cleanLinks.length)]);
+      return { ok: true, count: cleanLinks.length, via: "ws" };
+    } catch {
+      // Fall through to Native Messaging
+    }
+  }
+
+  const nativeRes = await sendViaNativeHost({
+    action: "add_batch_links",
+    pageUrl: safePageUrl,
+    pageTitle: cleanTitle,
+    links: cleanLinks,
+    headers,
+  });
+  if (nativeRes && nativeRes.ok) {
+    notify("notifBatchSentTitle", "notifBatchSentBody", [String(cleanLinks.length)]);
+    return { ok: true, count: cleanLinks.length, via: "native" };
+  }
+  notify("notifDisconnectedTitle", "notifDisconnectedBody");
+  return {
+    ok: false,
+    count: 0,
+    error: nativeRes?.error || "HDM desktop app is not connected",
+  };
+}
+
 function sendAllTabMedia(tabId, referrer = "", pageTitle = "") {
   const mediaMap = typeof tabId === "number" && tabId >= 0 ? tabMediaMap.get(tabId) : null;
   const items = mediaMap ? Array.from(mediaMap.values()) : [];
@@ -1082,6 +1150,20 @@ function setupContextMenus() {
         chrome.i18n.getMessage("contextSendPageGrabber") ||
         "Send Page to HDM (Site Grabber / Media)",
       contexts: ["page"],
+    });
+    chrome.contextMenus.create({
+      id: "hdm-download-selected",
+      title:
+        chrome.i18n.getMessage("contextDownloadSelectedLinks") ||
+        "Download selected links with HDM",
+      contexts: ["selection"],
+    });
+    chrome.contextMenus.create({
+      id: "hdm-download-all-links",
+      title:
+        chrome.i18n.getMessage("contextDownloadAllLinks") ||
+        "Download all links with HDM",
+      contexts: ["page", "frame"],
     });
   });
 }
@@ -1192,8 +1274,11 @@ function handleHeadersReceivedDetails(details) {
   });
 
   if (details.tabId < 0) return;
+  if (isBuiltInExcludedUrl(details.url)) return;
 
   const isStreamManifest = STREAM_MANIFEST_REGEX.test(details.url);
+  const isHlsOrDashMime =
+    contentType.includes("mpegurl") || contentType.includes("dash+xml");
   const isMediaMime = MEDIA_CONTENT_TYPES.some((prefix) =>
     contentType.startsWith(prefix)
   );
@@ -1201,8 +1286,8 @@ function handleHeadersReceivedDetails(details) {
 
   if (!isStreamManifest && !isMediaMime && !isMediaUrl) return;
 
-  // Ignore tiny non-manifest segments (< 64KB) like short HLS .ts chunks unless it's a manifest
-  if (!isStreamManifest && contentLength > 0 && contentLength < 65536) {
+  // Ignore tiny non-manifest media snippets (< 100 KB) such as UI sound effects
+  if (!isStreamManifest && !isHlsOrDashMime && contentLength > 0 && contentLength < 102400) {
     return;
   }
 
@@ -1281,6 +1366,69 @@ function normalizeExcludedDomains(raw) {
     }
   }
   return out;
+}
+
+function isBuiltInExcludedUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== "string") return false;
+  try {
+    const u = new URL(rawUrl);
+    const host = u.hostname.toLowerCase();
+    const path = u.pathname.toLowerCase();
+
+    // Browser component & OS update URLs (IDM defexclist.txt parity)
+    if (
+      (host === "gvt1.com" || host.endsWith(".gvt1.com")) &&
+      path.startsWith("/edgedl/widevine-cdm/")
+    ) {
+      return true;
+    }
+    if (host === "ciscobinary.openh264.org") return true;
+    if (
+      host === "msedge.b.tlu.dl.delivery.mp.microsoft.com" &&
+      path.startsWith("/filestreamingservice/")
+    ) {
+      return true;
+    }
+    if (host.endsWith(".download.windowsupdate.com") || host === "download.windowsupdate.com") {
+      return true;
+    }
+
+    // Web-app UI sounds & auto-play snippets
+    if (
+      (host === "gstatic.com" || host.endsWith(".gstatic.com")) &&
+      /^\/[^/]+\/sounds\/.*\.mp3$/i.test(path)
+    ) {
+      return true;
+    }
+    if (host === "web.whatsapp.com" && /^\/res\/.*\.mp3$/i.test(path)) return true;
+    if (host === "swx.cdn.skype.com" && /^\/assets\/[^/]+\/audio\//i.test(path)) {
+      return true;
+    }
+    if (
+      host === "www.youtube.com" &&
+      /^\/s\/search\/audio\/.*\.mp3$/i.test(path)
+    ) {
+      return true;
+    }
+    if (
+      host === "www.bing.com" &&
+      /^\/api\/shopping\/[^/]+\/autoapply\/.*\.mp4$/i.test(path)
+    ) {
+      return true;
+    }
+
+    // Overleaf live preview PDFs
+    if (
+      host === "compiles.overleaf.com" &&
+      /^\/project\/[^/]+\/output\/output\.pdf$/i.test(path)
+    ) {
+      return true;
+    }
+
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 function isExcludedDomain(rawUrl, excludedList = config.excludedDomains) {
@@ -1455,7 +1603,13 @@ function tryInterceptBrowserDownload(downloadItem, resolvedFilename, options = {
 
   const targetUrl = downloadItem.finalUrl || downloadItem.url;
   if (!isValidHttpUrl(targetUrl)) return false;
-  if (isExcludedDomain(targetUrl, config.excludedDomains)) return false;
+  if (
+    isBuiltInExcludedUrl(targetUrl) ||
+    isBuiltInExcludedUrl(downloadItem.url) ||
+    isExcludedDomain(targetUrl, config.excludedDomains)
+  ) {
+    return false;
+  }
 
   const redirectOrigin = redirectOriginMap.get(targetUrl) || "";
   const meta =
@@ -1668,6 +1822,34 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
       headers,
       isMedia: true,
     });
+  } else if (
+    info.menuItemId === "hdm-download-selected" ||
+    info.menuItemId === "hdm-download-all-links"
+  ) {
+    if (typeof tab?.id !== "number" || tab.id < 0) return;
+    const msgType =
+      info.menuItemId === "hdm-download-selected"
+        ? "extract_selected_links"
+        : "extract_all_page_links";
+    const opts =
+      typeof info.frameId === "number" && info.frameId >= 0
+        ? { frameId: info.frameId }
+        : undefined;
+    const sendPromise = opts
+      ? chrome.tabs.sendMessage(tab.id, { type: msgType }, opts)
+      : chrome.tabs.sendMessage(tab.id, { type: msgType });
+    Promise.resolve(sendPromise)
+      .then((resp) => {
+        if (resp && resp.ok && Array.isArray(resp.links) && resp.links.length > 0) {
+          return dispatchBatchLinksToHdm({
+            pageUrl: resp.pageUrl || tab?.url || "",
+            pageTitle: resp.pageTitle || tab?.title || "",
+            links: resp.links,
+          });
+        }
+        return null;
+      })
+      .catch(() => {});
   }
 });
 
@@ -1862,6 +2044,39 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return false;
   }
 
+  if (msg.type === "get_tab_media_list") {
+    const tabId = sender?.tab?.id;
+    if (typeof tabId !== "number" || tabId < 0) {
+      sendResponse({ ok: false, streams: [] });
+      return false;
+    }
+    const rawItems = tabMediaMap.has(tabId)
+      ? Array.from(tabMediaMap.get(tabId).values())
+          .sort((a, b) => (b.detectedAt || 0) - (a.detectedAt || 0))
+          .slice(0, 12)
+      : [];
+    const streams = rawItems.map((m) => {
+      const isManifest = m.type === "HLS" || m.type === "DASH" || STREAM_MANIFEST_REGEX.test(m.url);
+      let label = m.type || "MEDIA";
+      if (m.type === "HLS") label = "HLS Stream (M3U8)";
+      else if (m.type === "DASH") label = "DASH Stream (MPD)";
+      else if (m.mimeType && m.mimeType.startsWith("video/")) {
+        label = `${m.mimeType.slice(6).toUpperCase()} Video`;
+      } else if (m.mimeType && m.mimeType.startsWith("audio/")) {
+        label = `${m.mimeType.slice(6).toUpperCase()} Audio`;
+      }
+      return {
+        url: m.url,
+        contentType: m.mimeType || "",
+        size: typeof m.size === "number" && m.size > 0 ? m.size : 0,
+        isManifest,
+        label,
+      };
+    });
+    sendResponse({ ok: true, streams });
+    return false;
+  }
+
   if (msg.type === "download_best_video") {
     const isBareVideoSiteHomepage = (raw) => {
       try {
@@ -2053,6 +2268,9 @@ if (typeof globalThis !== "undefined") {
     getCachedResponseMetadata,
     handleHeadersReceivedDetails,
     tryInterceptBrowserDownload,
+    isBuiltInExcludedUrl,
+    pingNativeHostRunning,
+    dispatchBatchLinksToHdm,
     setAltBypassUntil: (ts) => {
       altBypassUntil = ts;
     },

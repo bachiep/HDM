@@ -3,12 +3,19 @@
 </p>
 
 <p align="center">
-  <strong>Hyper Download Manager (HDM) v3.0.0</strong> — A clean, instant, open-source multi-connection download manager, Pro Media Studio, and adaptive small-file transfer accelerator built with <strong>Rust</strong>, <strong>Tauri v2</strong>, and <strong>React + TypeScript</strong>.
+  <strong>Hyper Download Manager (HDM) v3.2.0</strong> — A clean, instant, open-source multi-connection download manager, Pro Media Studio, and adaptive small-file transfer accelerator built with <strong>Rust</strong>, <strong>Tauri v2</strong>, and <strong>React + TypeScript</strong>.
 </p>
 
 ---
 
-## Highlights (v3.0.0)
+## Highlights (v3.2.0)
+
+- **1:1 IDM 6.43 + XGetter 1.8.11 Parity Upgrades**:
+  - **Pure-Rust HLS `AES-128` (`#EXT-X-KEY`) & `#EXT-X-BYTERANGE` (`media_parser.rs`, `engine.rs`)**: FIPS-197 AES-128-CBC + PKCS#7 segment decryption with key rotation & IV parsing, byte-range `Range` fetches, and SSRF validation of key URIs.
+  - **Remote & Local `.zip` Archive Preview (`zip_preview.rs`, `ZipPreviewModal.tsx`)**: Inspects local `.zip` files and remote `.zip` URLs via HTTP `Range` EoCD / ZIP64 / Central Directory parsing (`File Name | Packed | Size | Modified`, search filter, 500-entry cap) directly from `Download File Info` (`Preview`), table context menu, and `Properties`.
+  - **IDM `IDMGetAll` Selected & All-Page Link Capture + `DwnlSelPanel` (`background.js`, `content.js`, `BatchImportModal.tsx`)**: Right-click **Download selected links with HDM** / **Download all links with HDM** extracts HTTP(S) links into an interactive category/extension checklist; floating video pill adds a compact `▾` multi-stream selector (`get_tab_media_list`).
+  - **Zero-Noise `defexclist` & Zero `ERR_CONNECTION_REFUSED` (`background.js`)**: Checks `pingNativeHostRunning()` before opening WebSocket, excludes Widevine/OpenH264/Windows Update/WhatsApp/YouTube UI sounds/Overleaf preview PDFs, and ignores non-manifest media `< 100 KB`.
+  - **Server `Last-Modified`, Optional Defender Scan, Rename, Cleanup & TikTok Fallback**: Preserves server `Last-Modified` timestamps, supports optional `MpCmdRun.exe` scan on completion, inline file **Rename…**, **Clean Missing Files**, TikTok/Douyin no-watermark `tikwm` fallback, and `.ass`/`.lrc` subtitle conversion with `offset_ms` shifting.
 
 - **Instant `0 ms` Browser Takeover & `< 30 ms` Pre-Warmed IDM Dialogs (`background.js`, `native_host.rs`, `prompts.rs`)**:
   - **Synchronous `0 ms` Interception**: Suppresses the Edge/Chrome downloads bubble (`downloads.ui`), cancels and erases browser downloads on the first tick before any `await`, captures `totalBytes` + `webRequest` LRU headers (`Content-Length`, `Content-Type`, RFC 5987 `Content-Disposition`), parses S3 / Cloudflare R2 / ZeroFS signed query-param filenames (`response-content-disposition`, `rscd`, `filename`) and 302 redirects, forwards session cookies (`chrome.cookies.getAll`), and supports `Alt+Click` 3-second bypass.
@@ -77,27 +84,28 @@
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────┐
-│                    HDM Desktop App v3.0.0 (Tauri v2)                    │
+│                    HDM Desktop App v3.2.0 (Tauri v2)                    │
 ├───────────────────────────────────┬─────────────────────────────────────┤
 │   Frontend (React + TypeScript)   │      Backend (Rust + Tokio)         │
 │  • Classic IDM Clean UI & 5-Tab   │  • engine.rs: HTTP/2 Range/Retry/EF2│
+│  • ZIP Preview + Batch Checklist  │  • zip_preview.rs: Remote/Local ZIP │
 │  • Pre-Warmed Confirm & Progress  │  • native_host.rs: Persistent Bridge│
-│  • Wildcard [01-24] + Refresh Link│  • media_parser.rs: Native HLS/DASH │
+│  • Wildcard [01-24] + Refresh Link│  • media_parser.rs: HLS AES-128/DASH│
 │  • 6-Tab Pro Media Studio + Shorts│  • media_tools.rs: Mux/Compress/TTS │
 │  • TurboCopy Panel & Benchmark    │  • grabber.rs: Same-host crawler    │
-│  • Clipboard Prompt + Cookie Test │  • ytdlp.rs: Safe-mux/EJS/Updater   │
+│  • Clipboard Prompt + Cookie Test │  • ytdlp.rs: Safe-mux/EJS/TikTok    │
 │  • 8-Language i18n                │  • clipboard.rs & shell_ext.rs      │
 │                                   │  • hasher.rs & turbocopy.rs         │
 │           Tauri v2 IPC            │  • storage.rs: Atomic JSON state    │
-│    (54 commands + 7 events) ◄────►│  • ws_bridge.rs: 127.0.0.1 WS       │
+│    (59 commands + 8 events) ◄────►│  • ws_bridge.rs: 127.0.0.1 WS       │
 └───────────────────────────────────┴──────────────────▲──────────────────┘
                                                        │ ws://127.0.0.1:45890
                                                        │ Origin Check + 64-hex Auth
                                     ┌──────────────────┴──────────────────┐
-                                    │ Chrome / Edge MV3 Extension v3.0.0  │
-                                    │ • 0ms Takeover + Cookies + Alt    │
+                                    │ Chrome / Edge MV3 Extension v3.2.0  │
+                                    │ • 0ms Takeover + defexclist + Ping│
+                                    │ • Selected/All Links + Multi-Stream│
                                     │ • Signed-CDN / R2 / S3 + 302 Match│
-                                    │ • SPA Video Button + HLS/DASH     │
                                     └─────────────────────────────────────┘
 ```
 
@@ -159,7 +167,7 @@ npm run tauri build
 
 Artifacts produced:
 - Standalone executable: `src-tauri/target/release/hdm.exe`
-- Windows NSIS installer: `src-tauri/target/release/bundle/nsis/HDM_2.5.0_x64-setup.exe`
+- Windows NSIS installer: `src-tauri/target/release/bundle/nsis/HDM_3.2.0_x64-setup.exe`
 
 ---
 

@@ -14,12 +14,13 @@ pub mod storage;
 pub mod turbocopy;
 pub mod ws_bridge;
 pub mod ytdlp;
+pub mod zip_preview;
 
 use engine::DownloadEngine;
 use models::{
     AddDownloadRequest, AppSettings, BridgeStatus, DownloadItem, GrabbedResource, GrabberRequest,
-    HashResult, IncomingBrowserDownload, MediaProbeResult, MediaToolsStatus, PlaylistEntry,
-    ProbeUrlResult, RefreshUrlRequest, ToolCapabilities,
+    HashResult, IncomingBatchLinks, IncomingBrowserDownload, MediaProbeResult, MediaToolsStatus,
+    PlaylistEntry, ProbeUrlResult, RefreshUrlRequest, ToolCapabilities, ZipPreviewResult,
 };
 use prompts::{is_safe_token, PromptStore};
 use std::path::Path;
@@ -39,6 +40,18 @@ pub struct AppState {
     pub turbocopy: Arc<TurboCopyManager>,
     /// Browser captures waiting for the user to confirm in a standalone "Download File Info" window.
     pub pending_prompts: Arc<PromptStore>,
+    /// Batch links sent from the browser extension ("Download all/selected links with HDM").
+    pub pending_batch_links: tokio::sync::Mutex<Option<IncomingBatchLinks>>,
+}
+
+pub async fn store_pending_batch_links(app: &AppHandle, batch: IncomingBatchLinks) {
+    let state = app.state::<AppState>();
+    {
+        let mut slot = state.pending_batch_links.lock().await;
+        *slot = Some(batch.clone());
+    }
+    let _ = app.emit("browser-batch-links", batch);
+    show_main_window(app);
 }
 
 const MAX_OPEN_CONFIRM_WINDOWS: usize = 5;
@@ -333,6 +346,58 @@ async fn clear_completed_downloads(state: State<'_, AppState>) -> Result<usize, 
 }
 
 #[tauri::command]
+async fn cleanup_missing_downloads(state: State<'_, AppState>) -> Result<usize, String> {
+    state.engine.cleanup_missing_downloads().await
+}
+
+#[tauri::command]
+async fn rename_download_file(
+    state: State<'_, AppState>,
+    id: String,
+    new_filename: String,
+) -> Result<DownloadItem, String> {
+    state.engine.rename_download_file(&id, &new_filename).await
+}
+
+#[tauri::command]
+async fn preview_zip_url(
+    state: State<'_, AppState>,
+    url: String,
+    headers: Option<std::collections::HashMap<String, String>>,
+) -> Result<ZipPreviewResult, String> {
+    zip_preview::preview_remote_zip(&state.engine, &url, headers.as_ref()).await
+}
+
+#[tauri::command]
+async fn preview_zip_item(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<ZipPreviewResult, String> {
+    let item = state
+        .engine
+        .get_downloads()
+        .await
+        .into_iter()
+        .find(|d| d.id == id)
+        .ok_or_else(|| "Download not found".to_string())?;
+    let p = std::path::PathBuf::from(&item.save_path);
+    if item.status == "completed" && p.is_file() {
+        return tokio::task::spawn_blocking(move || zip_preview::preview_local_zip(&p))
+            .await
+            .map_err(|e| format!("ZIP preview task failed: {}", e))?;
+    }
+    zip_preview::preview_remote_zip(&state.engine, &item.url, item.headers.as_ref()).await
+}
+
+#[tauri::command]
+async fn take_pending_batch_links(
+    state: State<'_, AppState>,
+) -> Result<Option<IncomingBatchLinks>, String> {
+    let mut slot = state.pending_batch_links.lock().await;
+    Ok(slot.take())
+}
+
+#[tauri::command]
 async fn probe_media_info(
     state: State<'_, AppState>,
     url: String,
@@ -406,8 +471,9 @@ async fn download_subtitle_only(
 async fn convert_subtitle_file(
     input_path: String,
     target_format: String,
+    offset_ms: Option<i64>,
 ) -> Result<String, String> {
-    media_tools::convert_subtitle_file(input_path, target_format).await
+    media_tools::convert_subtitle_file(input_path, target_format, offset_ms).await
 }
 
 #[tauri::command]
@@ -884,6 +950,7 @@ pub fn run() {
         bridge: Arc::clone(&bridge),
         turbocopy: Arc::clone(&turbocopy),
         pending_prompts: Arc::new(PromptStore::new()),
+        pending_batch_links: tokio::sync::Mutex::new(None),
     };
 
     tauri::Builder::default()
@@ -1110,6 +1177,11 @@ pub fn run() {
             export_downloads_list,
             parse_import_file,
             clear_completed_downloads,
+            cleanup_missing_downloads,
+            rename_download_file,
+            preview_zip_url,
+            preview_zip_item,
+            take_pending_batch_links,
             probe_media_info,
             probe_playlist,
             check_media_tools,

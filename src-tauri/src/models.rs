@@ -248,6 +248,10 @@ pub struct AppSettings {
     pub close_progress_on_complete: bool,
     #[serde(default = "default_true")]
     pub launch_on_startup: bool,
+    #[serde(default = "default_true")]
+    pub preserve_server_timestamp: bool,
+    #[serde(default = "default_false")]
+    pub scan_with_defender: bool,
 }
 
 impl Default for AppSettings {
@@ -283,6 +287,8 @@ impl Default for AppSettings {
             sponsorblock: false,
             close_progress_on_complete: false,
             launch_on_startup: true,
+            preserve_server_timestamp: true,
+            scan_with_defender: false,
         }
     }
 }
@@ -413,4 +419,45 @@ pub struct MediaToolsStatus {
     pub ytdlp_version: Option<String>,
     pub ffmpeg_available: bool,
     pub ffmpeg_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ZipPreviewEntry {
+    pub name: String,
+    pub packed_size: u64,
+    pub uncompressed_size: u64,
+    pub modified: Option<String>,
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ZipPreviewResult {
+    pub total_entries: usize,
+    pub total_unpacked_size: u64,
+    pub entries: Vec<ZipPreviewEntry>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchLinkEntry {
+    pub url: String,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct IncomingBatchLinks {
+    #[serde(default)]
+    pub page_url: Option<String>,
+    #[serde(default)]
+    pub page_title: Option<String>,
+    pub links: Vec<BatchLinkEntry>,
+    #[serde(default)]
+    pub headers: Option<HashMap<String, String>>,
 }

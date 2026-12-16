@@ -2161,6 +2161,62 @@
   outline-offset: -3px;
 }
 
+/* ── v3.2.0 ZIP Archive Preview Modal ──────────────────────────────────── */
+.idm-zip-dialog {
+  width: 660px !important;
+  max-width: 95vw !important;
+  max-height: 84vh !important;
+  display: flex !important;
+  flex-direction: column !important;
+  overflow: hidden !important;
+  border-radius: 7px !important;
+}
+
+.idm-zip-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px !important;
+  min-height: 0;
+  overflow: hidden !important;
+}
+
+.idm-zip-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.idm-zip-table-wrap {
+  flex: 1;
+  min-height: 180px;
+  max-height: 360px;
+  overflow: auto;
+  border: 1px solid var(--idm-border);
+  border-radius: 4px;
+  background: var(--idm-bg);
+}
+
+.idm-zip-name-cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.idm-zip-ico-dir {
+  color: var(--idm-orange);
+  flex-shrink: 0;
+}
+
+.idm-zip-ico-file {
+  color: var(--idm-text-muted);
+  flex-shrink: 0;
+}
+
 
 
 

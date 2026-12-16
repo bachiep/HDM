@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import {
+  Archive,
   CheckCircle2,
   Copy,
   FileText,
@@ -19,6 +20,7 @@ interface DownloadPropertiesModalProps {
   onClose: () => void;
   onCopyUrl: (url: string) => void;
   onOpenFolder: (id: string) => void;
+  onPreviewZip?: (item: DownloadItem) => void;
   t: (key: TranslationKey) => string;
 }
 
@@ -27,6 +29,7 @@ export const DownloadPropertiesModal: React.FC<DownloadPropertiesModalProps> = (
   onClose,
   onCopyUrl,
   onOpenFolder,
+  onPreviewZip,
   t,
 }) => {
   const [expectedHash, setExpectedHash] = useState("");
@@ -217,6 +220,18 @@ export const DownloadPropertiesModal: React.FC<DownloadPropertiesModalProps> = (
         </div>
 
         <div className="modal-footer">
+          {onPreviewZip &&
+            (item.filename.toLowerCase().endsWith(".zip") ||
+              item.url.split(/[?#]/)[0].toLowerCase().endsWith(".zip")) && (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => onPreviewZip(item)}
+              >
+                <Archive size={14} />
+                <span>{t("zipPreviewMenu")}</span>
+              </button>
+            )}
           <button type="button" className="btn" onClick={onClose}>
             Close
           </button>

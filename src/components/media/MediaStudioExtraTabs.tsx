@@ -427,6 +427,7 @@ export const SubtitlesStudioTab: React.FC<{
 
   const [localSubPath, setLocalSubPath] = useState("");
   const [localSubTarget, setLocalSubTarget] = useState("txt");
+  const [localSubOffsetMs, setLocalSubOffsetMs] = useState<number>(0);
   const [localSubConverting, setLocalSubConverting] = useState(false);
   const [localSubOutput, setLocalSubOutput] = useState<string | null>(null);
   const [localSubError, setLocalSubError] = useState<string | null>(null);
@@ -477,7 +478,11 @@ export const SubtitlesStudioTab: React.FC<{
     setLocalSubError(null);
     setLocalSubOutput(null);
     try {
-      const out = await convertSubtitleFile(localSubPath.trim(), localSubTarget);
+      const out = await convertSubtitleFile(
+        localSubPath.trim(),
+        localSubTarget,
+        localSubOffsetMs !== 0 ? localSubOffsetMs : undefined
+      );
       setLocalSubOutput(out);
       onNotify("Subtitle converted", "success");
     } catch (err) {
@@ -608,7 +613,7 @@ export const SubtitlesStudioTab: React.FC<{
       <form className="media-tool-card" onSubmit={handleConvertSubtitle}>
         <div className="media-tool-card-title">
           <FileCode2 size={14} />
-          <span>{L("Instant Subtitle Converter (SRT ↔ VTT ↔ TXT)", "Chuyển đổi định dạng phụ đề (SRT ↔ VTT ↔ TXT)")}</span>
+          <span>{L("Instant Subtitle Converter (SRT / VTT / ASS / LRC / TXT)", "Chuyển đổi phụ đề (SRT / VTT / ASS / LRC / TXT)")}</span>
         </div>
 
         <div className="input-with-btn">
@@ -617,13 +622,15 @@ export const SubtitlesStudioTab: React.FC<{
             className="idm-standalone-input"
             value={localSubPath}
             onChange={(e) => setLocalSubPath(e.target.value)}
-            placeholder="Pick a .srt or .vtt file…"
+            placeholder="Pick a .srt, .vtt, .ass, or .lrc file…"
           />
           <button
             type="button"
             className="idm-mini-btn"
             onClick={async () => {
-              const p = await pickFile([{ name: "Subtitles", extensions: ["srt", "vtt"] }]);
+              const p = await pickFile([
+                { name: "Subtitles", extensions: ["srt", "vtt", "ass", "lrc"] },
+              ]);
               if (p) setLocalSubPath(p);
             }}
           >
@@ -631,12 +638,14 @@ export const SubtitlesStudioTab: React.FC<{
           </button>
           <select
             className="idm-standalone-input"
-            style={{ width: 110 }}
+            style={{ width: 96 }}
             value={localSubTarget}
             onChange={(e) => setLocalSubTarget(e.target.value)}
           >
             <option value="srt">SRT</option>
             <option value="vtt">VTT</option>
+            <option value="ass">ASS</option>
+            <option value="lrc">LRC</option>
             <option value="txt">TXT</option>
           </select>
           <button
@@ -646,6 +655,37 @@ export const SubtitlesStudioTab: React.FC<{
           >
             {localSubConverting ? <Loader2 size={13} className="spin" /> : "Convert"}
           </button>
+        </div>
+
+        <div className="idm-media-inline-row">
+          <div className="idm-trim-group">
+            <label className="idm-confirm-label" htmlFor="mt-sub-offset">
+              {L("Time Offset (ms)", "Độ lệch thời gian (ms)")}
+            </label>
+            <input
+              id="mt-sub-offset"
+              type="number"
+              step={100}
+              className="idm-standalone-input idm-trim-input tnum"
+              style={{ width: 92 }}
+              value={localSubOffsetMs}
+              onChange={(e) => setLocalSubOffsetMs(Number(e.target.value) || 0)}
+            />
+            <button
+              type="button"
+              className="idm-mini-btn tnum"
+              onClick={() => setLocalSubOffsetMs((v) => v - 500)}
+            >
+              -500ms
+            </button>
+            <button
+              type="button"
+              className="idm-mini-btn tnum"
+              onClick={() => setLocalSubOffsetMs((v) => v + 500)}
+            >
+              +500ms
+            </button>
+          </div>
         </div>
 
         {localSubError && <div className="dl-error-banner">{localSubError}</div>}

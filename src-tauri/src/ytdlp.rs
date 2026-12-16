@@ -1293,6 +1293,84 @@ pub fn build_playlist_range_args(start: Option<u32>, end: Option<u32>) -> (u32, 
 }
 
 /// Resolves a video site URL (e.g., YouTube) to a direct HTTP(S) media stream via `yt-dlp --dump-single-json`.
+fn is_tiktok_or_douyin_url(url: &url::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let h = host.to_ascii_lowercase();
+    h == "tiktok.com"
+        || h.ends_with(".tiktok.com")
+        || h == "douyin.com"
+        || h.ends_with(".douyin.com")
+        || h == "iesdouyin.com"
+        || h.ends_with(".iesdouyin.com")
+}
+
+#[derive(Debug, Clone)]
+struct TikwmFallback {
+    title: String,
+    uploader: Option<String>,
+    duration_secs: Option<u64>,
+    thumbnail: Option<String>,
+    hd_url: Option<String>,
+    sd_url: Option<String>,
+    music_url: Option<String>,
+}
+
+async fn resolve_tikwm_fallback(url: &url::Url) -> Option<TikwmFallback> {
+    let encoded: String = url::form_urlencoded::byte_serialize(url.as_str().as_bytes()).collect();
+    let api_url = format!("https://www.tikwm.com/api/?url={}&hd=1", encoded);
+    let client = reqwest::Client::builder()
+        .user_agent("HDM/3.2 (TikTok Fallback)")
+        .timeout(Duration::from_secs(10))
+        .redirect(safe_redirect_policy())
+        .build()
+        .ok()?;
+    let resp = client.get(&api_url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = resp.text().await.ok()?;
+    let val: serde_json::Value = serde_json::from_str(&body).ok()?;
+    let data = val.get("data")?;
+    let pick_valid_url = |key: &str| -> Option<String> {
+        let raw = data.get(key)?.as_str()?.trim();
+        let parsed = validate_url(raw).ok()?;
+        Some(parsed.to_string())
+    };
+    let hd_url = pick_valid_url("hdplay");
+    let sd_url = pick_valid_url("play");
+    let music_url = pick_valid_url("music");
+    if hd_url.is_none() && sd_url.is_none() {
+        return None;
+    }
+    let title = data
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("TikTok Video")
+        .to_string();
+    let uploader = data
+        .get("author")
+        .and_then(|a| a.get("nickname"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let duration_secs = data.get("duration").and_then(|v| v.as_u64());
+    let thumbnail = pick_valid_url("cover");
+
+    Some(TikwmFallback {
+        title,
+        uploader,
+        duration_secs,
+        thumbnail,
+        hd_url,
+        sd_url,
+        music_url,
+    })
+}
+
 pub async fn resolve_direct_stream(
     url: &str,
     headers: Option<&HashMap<String, String>>,
@@ -1341,11 +1419,38 @@ pub async fn resolve_direct_stream(
         .map_err(|e| format!("Failed to spawn yt-dlp: {}", e))?;
 
     if !output.status.success() {
+        if is_tiktok_or_douyin_url(&validated_url) {
+            if let Some(tk) = resolve_tikwm_fallback(&validated_url).await {
+                if let Some(direct_url) = tk.hd_url.or(tk.sd_url) {
+                    return Ok(Some(ResolvedStream {
+                        title: sanitize_filename(&tk.title),
+                        ext: "mp4".to_string(),
+                        url: direct_url,
+                        filesize: None,
+                        headers: HashMap::new(),
+                    }));
+                }
+            }
+        }
         return Ok(None);
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_dump_single_json(&stdout)
+    let parsed = parse_dump_single_json(&stdout)?;
+    if parsed.is_none() && is_tiktok_or_douyin_url(&validated_url) {
+        if let Some(tk) = resolve_tikwm_fallback(&validated_url).await {
+            if let Some(direct_url) = tk.hd_url.or(tk.sd_url) {
+                return Ok(Some(ResolvedStream {
+                    title: sanitize_filename(&tk.title),
+                    ext: "mp4".to_string(),
+                    url: direct_url,
+                    filesize: None,
+                    headers: HashMap::new(),
+                }));
+            }
+        }
+    }
+    Ok(parsed)
 }
 
 /// Parses `yt-dlp --dump-single-json` into clean deduplicated quality options & subtitles.
@@ -1599,6 +1704,61 @@ pub async fn probe_media_info(
         })?;
 
     if !output.status.success() {
+        if is_tiktok_or_douyin_url(&validated_url) {
+            if let Some(tk) = resolve_tikwm_fallback(&validated_url).await {
+                let mut formats = Vec::new();
+                if let Some(hd) = tk.hd_url {
+                    let _ = hd;
+                    formats.push(MediaFormatOption {
+                        format_id: "bestvideo+bestaudio/best".to_string(),
+                        label: "MP4 · HD (No Watermark)".to_string(),
+                        resolution: "1080p".to_string(),
+                        ext: "mp4".to_string(),
+                        filesize: None,
+                        audio_only: false,
+                        needs_ffmpeg: false,
+                        has_direct_url: true,
+                    });
+                }
+                if let Some(sd) = tk.sd_url {
+                    let _ = sd;
+                    formats.push(MediaFormatOption {
+                        format_id: "best".to_string(),
+                        label: "MP4 · SD (No Watermark)".to_string(),
+                        resolution: "720p".to_string(),
+                        ext: "mp4".to_string(),
+                        filesize: None,
+                        audio_only: false,
+                        needs_ffmpeg: false,
+                        has_direct_url: true,
+                    });
+                }
+                if tk.music_url.is_some() {
+                    formats.push(MediaFormatOption {
+                        format_id: "bestaudio/best".to_string(),
+                        label: "M4A · Audio Only".to_string(),
+                        resolution: "audio".to_string(),
+                        ext: "m4a".to_string(),
+                        filesize: None,
+                        audio_only: true,
+                        needs_ffmpeg: false,
+                        has_direct_url: true,
+                    });
+                }
+                let ffmpeg_avail = resolve_ffmpeg_path(configured_ffmpeg).is_some();
+                return Ok(MediaProbeResult {
+                    title: tk.title,
+                    uploader: tk.uploader,
+                    duration_secs: tk.duration_secs,
+                    thumbnail: tk.thumbnail,
+                    is_playlist: false,
+                    playlist_count: None,
+                    formats,
+                    subtitles: Vec::new(),
+                    ffmpeg_available: ffmpeg_avail,
+                });
+            }
+        }
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("Media probe failed: {}", stderr.trim()));
     }

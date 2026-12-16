@@ -13,6 +13,7 @@ import type {
   GrabbedResource,
   GrabberRequest,
   HashResult,
+  IncomingBatchLinks,
   IncomingBrowserDownload,
   LocalMediaInfo,
   MediaProbeResult,
@@ -25,6 +26,7 @@ import type {
   TurboBenchmarkResult,
   TurboCopyJob,
   TurboCopyRequest,
+  ZipPreviewResult,
 } from "../types";
 import { extractFilenameFromUrl, isValidHttpUrl } from "./format";
 
@@ -769,10 +771,15 @@ export async function downloadSubtitleOnly(req: {
 
 export async function convertSubtitleFile(
   inputPath: string,
-  targetFormat: string
+  targetFormat: string,
+  offsetMs?: number
 ): Promise<string> {
   if (isTauriRuntime()) {
-    return invoke<string>("convert_subtitle_file", { inputPath, targetFormat });
+    return invoke<string>("convert_subtitle_file", {
+      inputPath,
+      targetFormat,
+      offsetMs: offsetMs ?? null,
+    });
   }
   await new Promise((r) => window.setTimeout(r, 250));
   return inputPath.replace(/\.[^.]+$/, `.${targetFormat}`);
@@ -1019,6 +1026,97 @@ export async function clearCompletedDownloads(): Promise<number> {
   const removed = before - mockDownloads.length;
   if (removed > 0) emitMockDownloads();
   return removed;
+}
+
+export async function previewZipUrl(
+  url: string,
+  headers?: Record<string, string> | null
+): Promise<ZipPreviewResult> {
+  if (isTauriRuntime()) {
+    return invoke<ZipPreviewResult>("preview_zip_url", {
+      url,
+      headers: headers ?? null,
+    });
+  }
+  await new Promise((r) => window.setTimeout(r, 350));
+  return {
+    totalEntries: 3,
+    totalUnpackedSize: 15_728_640,
+    truncated: false,
+    entries: [
+      {
+        name: "README.txt",
+        packedSize: 1024,
+        uncompressedSize: 2048,
+        modified: "2026-12-16 10:00",
+        isDir: false,
+      },
+      {
+        name: "bin/",
+        packedSize: 0,
+        uncompressedSize: 0,
+        modified: "2026-12-16 10:00",
+        isDir: true,
+      },
+      {
+        name: "bin/hdm-cli.exe",
+        packedSize: 6_291_456,
+        uncompressedSize: 15_726_592,
+        modified: "2026-12-16 10:00",
+        isDir: false,
+      },
+    ],
+  };
+}
+
+export async function previewZipItem(id: string): Promise<ZipPreviewResult> {
+  if (isTauriRuntime()) {
+    return invoke<ZipPreviewResult>("preview_zip_item", { id });
+  }
+  return previewZipUrl(`https://example.com/${id}.zip`, null);
+}
+
+export async function renameDownloadFile(
+  id: string,
+  newFilename: string
+): Promise<DownloadItem> {
+  if (isTauriRuntime()) {
+    return invoke<DownloadItem>("rename_download_file", { id, newFilename });
+  }
+  let updated: DownloadItem | null = null;
+  mockDownloads = mockDownloads.map((d) => {
+    if (d.id !== id) return d;
+    updated = { ...d, filename: newFilename };
+    return updated;
+  });
+  emitMockDownloads();
+  if (!updated) throw new Error("Download not found");
+  return updated;
+}
+
+export async function cleanupMissingDownloads(): Promise<number> {
+  if (isTauriRuntime()) {
+    return invoke<number>("cleanup_missing_downloads");
+  }
+  return 0;
+}
+
+export async function takePendingBatchLinks(): Promise<IncomingBatchLinks | null> {
+  if (isTauriRuntime()) {
+    return invoke<IncomingBatchLinks | null>("take_pending_batch_links");
+  }
+  return null;
+}
+
+export async function listenBrowserBatchLinks(
+  handler: (batch: IncomingBatchLinks) => void
+): Promise<UnlistenFn> {
+  if (isTauriRuntime()) {
+    return listen<IncomingBatchLinks>("browser-batch-links", (event) => {
+      handler(event.payload);
+    });
+  }
+  return () => {};
 }
 
 export async function verifyFileHash(id: string): Promise<HashResult> {

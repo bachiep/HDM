@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
+  CheckSquare,
   ChevronDown,
   ChevronRight,
   FolderOpen,
@@ -7,16 +8,27 @@ import {
   ListVideo,
   Loader2,
   Sparkles,
+  Square,
   X,
 } from "lucide-react";
-import type { AddDownloadRequest } from "../types";
+import type {
+  AddDownloadRequest,
+  DownloadCategory,
+  IncomingBatchLinks,
+} from "../types";
 import type { TranslationKey } from "../i18n";
-import { isMediaPlatformUrl, isValidHttpUrl } from "../lib/format";
+import {
+  categorizeFilename,
+  extractFilenameFromUrl,
+  isMediaPlatformUrl,
+  isValidHttpUrl,
+} from "../lib/format";
 import { pickDirectory, probePlaylist } from "../lib/tauri";
 
 interface BatchImportModalProps {
   open: boolean;
   initialText?: string;
+  incomingBatch?: IncomingBatchLinks | null;
   defaultSaveDir: string;
   defaultConnections: number;
   onClose: () => void;
@@ -24,9 +36,21 @@ interface BatchImportModalProps {
   t: (key: TranslationKey) => string;
 }
 
+type BatchCatFilter = "All" | "Videos" | "Archives" | "Documents" | "Audio" | "Programs";
+
+const BATCH_CAT_FILTERS: BatchCatFilter[] = [
+  "All",
+  "Videos",
+  "Archives",
+  "Documents",
+  "Audio",
+  "Programs",
+];
+
 export const BatchImportModal: React.FC<BatchImportModalProps> = ({
   open,
   initialText = "",
+  incomingBatch = null,
   defaultSaveDir,
   defaultConnections,
   onClose,
@@ -44,6 +68,11 @@ export const BatchImportModal: React.FC<BatchImportModalProps> = ({
   const [showGenerators, setShowGenerators] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
+  // IDMGetAll interactive checklist state (active when incomingBatch is provided)
+  const [selectedBatchUrls, setSelectedBatchUrls] = useState<Set<string>>(new Set());
+  const [catFilter, setCatFilter] = useState<BatchCatFilter>("All");
+  const [extFilter, setExtFilter] = useState("");
+
   useEffect(() => {
     if (open) {
       setRawText(initialText);
@@ -56,8 +85,68 @@ export const BatchImportModal: React.FC<BatchImportModalProps> = ({
       setConnections(defaultConnections);
       setShowGenerators(false);
       setSubmitting(false);
+      setCatFilter("All");
+      setExtFilter("");
+      if (incomingBatch && incomingBatch.links.length > 0) {
+        setSelectedBatchUrls(new Set(incomingBatch.links.map((l) => l.url)));
+      } else {
+        setSelectedBatchUrls(new Set());
+      }
     }
-  }, [open, initialText, defaultSaveDir, defaultConnections]);
+  }, [open, initialText, incomingBatch, defaultSaveDir, defaultConnections]);
+
+  const isChecklistMode = Boolean(incomingBatch && incomingBatch.links.length > 0);
+
+  const normalizedBatchLinks = useMemo(() => {
+    if (!incomingBatch) return [];
+    return incomingBatch.links.map((entry) => {
+      const name = (entry.filename || "").trim() || extractFilenameFromUrl(entry.url);
+      const cat: DownloadCategory = categorizeFilename(name);
+      const dot = name.lastIndexOf(".");
+      const ext = dot >= 0 ? name.slice(dot).toLowerCase() : "";
+      return {
+        ...entry,
+        resolvedName: name,
+        category: cat,
+        ext,
+      };
+    });
+  }, [incomingBatch]);
+
+  const filteredBatchLinks = useMemo(() => {
+    const extTokens = extFilter
+      .split(/[\s,;]+/)
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean)
+      .map((s) => (s.startsWith(".") ? s : `.${s}`));
+
+    return normalizedBatchLinks.filter((item) => {
+      if (catFilter !== "All" && item.category !== catFilter) return false;
+      if (extTokens.length > 0) {
+        const lowerUrl = item.url.split(/[?#]/)[0].toLowerCase();
+        const lowerName = item.resolvedName.toLowerCase();
+        const matches = extTokens.some(
+          (tok) => lowerName.endsWith(tok) || lowerUrl.endsWith(tok)
+        );
+        if (!matches) return false;
+      }
+      return true;
+    });
+  }, [normalizedBatchLinks, catFilter, extFilter]);
+
+  const selectedVisibleCount = useMemo(
+    () => filteredBatchLinks.filter((l) => selectedBatchUrls.has(l.url)).length,
+    [filteredBatchLinks, selectedBatchUrls]
+  );
+
+  const toggleBatchUrl = (url: string) => {
+    setSelectedBatchUrls((prev) => {
+      const next = new Set(prev);
+      if (next.has(url)) next.delete(url);
+      else next.add(url);
+      return next;
+    });
+  };
 
   const validUrls = useMemo(() => {
     const lines = rawText
@@ -171,6 +260,27 @@ export const BatchImportModal: React.FC<BatchImportModalProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isChecklistMode) {
+      const picked = filteredBatchLinks.filter((l) => selectedBatchUrls.has(l.url));
+      if (picked.length === 0) return;
+      setSubmitting(true);
+      try {
+        const requests: AddDownloadRequest[] = picked.map((item) => ({
+          url: item.url,
+          filename: item.filename?.trim() || undefined,
+          saveDir: saveDir.trim() || undefined,
+          connections,
+          headers: incomingBatch?.headers ?? undefined,
+          useYtdlp: isMediaPlatformUrl(item.url) ? true : undefined,
+        }));
+        await onSubmitBatch(requests);
+        onClose();
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
+
     if (validUrls.length === 0) return;
     setSubmitting(true);
     try {
@@ -190,7 +300,7 @@ export const BatchImportModal: React.FC<BatchImportModalProps> = ({
   return (
     <div className="modal-backdrop" onMouseDown={onClose}>
       <div
-        className="modal-panel"
+        className={`modal-panel ${isChecklistMode ? "modal-wide" : ""}`}
         role="dialog"
         aria-modal="true"
         aria-labelledby="batch-modal-title"
@@ -208,23 +318,116 @@ export const BatchImportModal: React.FC<BatchImportModalProps> = ({
 
         <form onSubmit={handleSubmit}>
           <div className="modal-body">
-            <div className="form-field">
-              <label className="form-label" htmlFor="batch-urls-textarea">
-                <span>{t("urlLabel")}</span>
-                <span className="mini-pill tnum">
-                  {validUrls.length} {t("batchValidCount")}
-                </span>
-              </label>
-              <textarea
-                id="batch-urls-textarea"
-                className="form-textarea"
-                value={rawText}
-                onChange={(e) => setRawText(e.target.value)}
-                placeholder={t("batchPlaceholder")}
-                autoFocus
-              />
-              <span className="form-hint">{t("batchHint")}</span>
-            </div>
+            {isChecklistMode ? (
+              <>
+                {(incomingBatch?.pageTitle || incomingBatch?.pageUrl) && (
+                  <div className="kv-card" style={{ padding: "8px 10px" }}>
+                    <span className="kv-label">{t("batchFromPage")}</span>
+                    <span
+                      className="kv-value kv-mono"
+                      style={{
+                        whiteSpace: "nowrap",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                      }}
+                      title={incomingBatch.pageUrl || incomingBatch.pageTitle || ""}
+                    >
+                      {incomingBatch.pageTitle || incomingBatch.pageUrl}
+                    </span>
+                  </div>
+                )}
+
+                <div className="chip-row">
+                  {BATCH_CAT_FILTERS.map((cat) => (
+                    <button
+                      key={cat}
+                      type="button"
+                      className={`filter-chip ${catFilter === cat ? "active" : ""}`}
+                      onClick={() => setCatFilter(cat)}
+                    >
+                      {cat === "All" ? t("grabberFilterAll") : cat}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="grabber-results-bar">
+                  <input
+                    type="text"
+                    className="form-input kv-mono"
+                    style={{ maxWidth: 260, padding: "6px 10px" }}
+                    value={extFilter}
+                    onChange={(e) => setExtFilter(e.target.value)}
+                    placeholder={t("batchFilterPlaceholder")}
+                  />
+                  <div className="toolbar-group">
+                    <span className="mini-pill tnum">
+                      {selectedVisibleCount} / {filteredBatchLinks.length}
+                    </span>
+                    <button
+                      type="button"
+                      className="bridge-copy-btn"
+                      onClick={() =>
+                        setSelectedBatchUrls(
+                          new Set(filteredBatchLinks.map((l) => l.url))
+                        )
+                      }
+                    >
+                      {t("grabberSelectAll")}
+                    </button>
+                    <button
+                      type="button"
+                      className="bridge-copy-btn"
+                      onClick={() => setSelectedBatchUrls(new Set())}
+                    >
+                      {t("grabberDeselectAll")}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grabber-list">
+                  {filteredBatchLinks.map((item) => {
+                    const checked = selectedBatchUrls.has(item.url);
+                    return (
+                      <button
+                        key={item.url}
+                        type="button"
+                        className={`grabber-row ${checked ? "selected" : ""}`}
+                        onClick={() => toggleBatchUrl(item.url)}
+                      >
+                        <span className="grabber-check" aria-hidden="true">
+                          {checked ? <CheckSquare size={15} /> : <Square size={15} />}
+                        </span>
+                        <div className="grabber-row-info">
+                          <span className="grabber-row-name">
+                            {item.label || item.resolvedName}
+                          </span>
+                          <span className="grabber-row-url kv-mono">{item.url}</span>
+                        </div>
+                        <span className="mini-pill">{item.ext || item.category}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </>
+            ) : (
+              <div className="form-field">
+                <label className="form-label" htmlFor="batch-urls-textarea">
+                  <span>{t("urlLabel")}</span>
+                  <span className="mini-pill tnum">
+                    {validUrls.length} {t("batchValidCount")}
+                  </span>
+                </label>
+                <textarea
+                  id="batch-urls-textarea"
+                  className="form-textarea"
+                  value={rawText}
+                  onChange={(e) => setRawText(e.target.value)}
+                  placeholder={t("batchPlaceholder")}
+                  autoFocus
+                />
+                <span className="form-hint">{t("batchHint")}</span>
+              </div>
+            )}
 
             <div className="form-row-2">
               <div className="form-field">
@@ -265,83 +468,85 @@ export const BatchImportModal: React.FC<BatchImportModalProps> = ({
               </div>
             </div>
 
-            <div className="idm-auth-section">
-              <button
-                type="button"
-                className="idm-auth-toggle"
-                onClick={() => setShowGenerators((v) => !v)}
-                aria-expanded={showGenerators}
-              >
-                {showGenerators ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                <span>{t("batchGeneratorsToggle")}</span>
-              </button>
+            {!isChecklistMode && (
+              <div className="idm-auth-section">
+                <button
+                  type="button"
+                  className="idm-auth-toggle"
+                  onClick={() => setShowGenerators((v) => !v)}
+                  aria-expanded={showGenerators}
+                >
+                  {showGenerators ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                  <span>{t("batchGeneratorsToggle")}</span>
+                </button>
 
-              {showGenerators && (
-                <div className="idm-auth-fields" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                  <div className="form-field">
-                    <label className="form-label" htmlFor="batch-playlist-input">
-                      {t("batchPlaylistLabel")}
-                    </label>
-                    <div className="input-with-btn">
-                      <input
-                        id="batch-playlist-input"
-                        type="url"
-                        className="form-input"
-                        value={playlistUrl}
-                        onChange={(e) => {
-                          setPlaylistUrl(e.target.value);
-                          if (playlistError) setPlaylistError(null);
-                        }}
-                        placeholder="https://www.youtube.com/playlist?list=..."
-                      />
-                      <button
-                        type="button"
-                        className="btn"
-                        disabled={loadingPlaylist || (!playlistUrl.trim() && validUrls.length === 0)}
-                        onClick={() => void handleLoadPlaylist()}
-                      >
-                        {loadingPlaylist ? (
-                          <Loader2 size={13} className="spin" />
-                        ) : (
-                          <ListVideo size={13} />
-                        )}
-                        <span>{t("batchLoadPlaylist")}</span>
-                      </button>
+                {showGenerators && (
+                  <div className="idm-auth-fields" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                    <div className="form-field">
+                      <label className="form-label" htmlFor="batch-playlist-input">
+                        {t("batchPlaylistLabel")}
+                      </label>
+                      <div className="input-with-btn">
+                        <input
+                          id="batch-playlist-input"
+                          type="url"
+                          className="form-input"
+                          value={playlistUrl}
+                          onChange={(e) => {
+                            setPlaylistUrl(e.target.value);
+                            if (playlistError) setPlaylistError(null);
+                          }}
+                          placeholder="https://www.youtube.com/playlist?list=..."
+                        />
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={loadingPlaylist || (!playlistUrl.trim() && validUrls.length === 0)}
+                          onClick={() => void handleLoadPlaylist()}
+                        >
+                          {loadingPlaylist ? (
+                            <Loader2 size={13} className="spin" />
+                          ) : (
+                            <ListVideo size={13} />
+                          )}
+                          <span>{t("batchLoadPlaylist")}</span>
+                        </button>
+                      </div>
+                      {playlistError && <span className="form-error">{playlistError}</span>}
                     </div>
-                    {playlistError && <span className="form-error">{playlistError}</span>}
-                  </div>
 
-                  <div className="form-field">
-                    <label className="form-label" htmlFor="batch-wildcard-input">
-                      {t("batchWildcardLabel")}
-                    </label>
-                    <div className="input-with-btn">
-                      <input
-                        id="batch-wildcard-input"
-                        type="text"
-                        className="form-input kv-mono"
-                        value={wildcardTemplate}
-                        onChange={(e) => {
-                          setWildcardTemplate(e.target.value);
-                          if (wildcardError) setWildcardError(null);
-                        }}
-                        placeholder="https://example.com/ep-[01-24].mp4"
-                      />
-                      <button
-                        type="button"
-                        className="btn"
-                        disabled={!wildcardTemplate.trim()}
-                        onClick={handleExpandWildcard}
-                      >
-                        <Sparkles size={13} />
-                        <span>{t("batchExpandWildcard")}</span>
-                      </button>
+                    <div className="form-field">
+                      <label className="form-label" htmlFor="batch-wildcard-input">
+                        {t("batchWildcardLabel")}
+                      </label>
+                      <div className="input-with-btn">
+                        <input
+                          id="batch-wildcard-input"
+                          type="text"
+                          className="form-input kv-mono"
+                          value={wildcardTemplate}
+                          onChange={(e) => {
+                            setWildcardTemplate(e.target.value);
+                            if (wildcardError) setWildcardError(null);
+                          }}
+                          placeholder="https://example.com/ep-[01-24].mp4"
+                        />
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={!wildcardTemplate.trim()}
+                          onClick={handleExpandWildcard}
+                        >
+                          <Sparkles size={13} />
+                          <span>{t("batchExpandWildcard")}</span>
+                        </button>
+                      </div>
+                      {wildcardError && <span className="form-error">{wildcardError}</span>}
                     </div>
-                    {wildcardError && <span className="form-error">{wildcardError}</span>}
                   </div>
-                </div>
-              )}
-            </div>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="modal-footer">
@@ -351,11 +556,15 @@ export const BatchImportModal: React.FC<BatchImportModalProps> = ({
             <button
               type="submit"
               className="btn btn-primary"
-              disabled={validUrls.length === 0 || submitting}
+              disabled={
+                submitting ||
+                (isChecklistMode ? selectedVisibleCount === 0 : validUrls.length === 0)
+              }
             >
               <ListPlus size={15} />
               <span className="tnum">
-                {t("batchQueueAll")} ({validUrls.length})
+                {t("batchQueueAll")} (
+                {isChecklistMode ? selectedVisibleCount : validUrls.length})
               </span>
             </button>
           </div>

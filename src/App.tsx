@@ -8,12 +8,14 @@ import type {
   ClipboardUrlEvent,
   DownloadCategory,
   DownloadItem,
+  IncomingBatchLinks,
   Language,
   StatusFilter,
   ThemeMode,
   ToastMessage,
   TurboCopyJob,
   TurboCopyRequest,
+  ZipPreviewResult,
 } from "./types";
 import { getTranslator, normalizeLanguage } from "./i18n";
 import {
@@ -27,6 +29,7 @@ import {
   addDownload,
   cancelDownload,
   cancelTurboCopy,
+  cleanupMissingDownloads,
   clearCompletedDownloads,
   exportDownloadsList,
   getBridgeStatus,
@@ -36,6 +39,7 @@ import {
   getTurboCopyJobs,
   isTauriRuntime,
   listenBridgeStatus,
+  listenBrowserBatchLinks,
   listenClipboardUrlDetected,
   listenDownloadsUpdated,
   listenOpenTurboCopyDir,
@@ -50,7 +54,10 @@ import {
   pauseAllDownloads,
   pauseDownload,
   pickFile,
+  previewZipItem,
+  previewZipUrl,
   refreshDownloadUrl,
+  renameDownloadFile,
   resumeAllDownloads,
   resumeDownload,
   runTurboBenchmark,
@@ -58,6 +65,7 @@ import {
   startQueue,
   startTurboCopy,
   stopQueue,
+  takePendingBatchLinks,
   updateSettings,
   verifyFileHash,
 } from "./lib/tauri";
@@ -69,6 +77,7 @@ import { BatchImportModal } from "./components/BatchImportModal";
 import { SettingsModal } from "./components/SettingsModal";
 import { DeleteConfirmModal } from "./components/DeleteConfirmModal";
 import { DownloadPropertiesModal } from "./components/DownloadPropertiesModal";
+import { ZipPreviewModal } from "./components/ZipPreviewModal";
 import { TurboCopyPanel } from "./components/TurboCopyPanel";
 import { MediaToolsPanel } from "./components/MediaToolsPanel";
 import { SiteGrabberModal } from "./components/SiteGrabberModal";
@@ -145,9 +154,17 @@ export const App: React.FC = () => {
   const [addModalInitialUrl, setAddModalInitialUrl] = useState("");
   const [batchModalOpen, setBatchModalOpen] = useState(false);
   const [batchInitialText, setBatchInitialText] = useState("");
+  const [incomingBatch, setIncomingBatch] = useState<IncomingBatchLinks | null>(null);
   const [grabberModalOpen, setGrabberModalOpen] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<DownloadItem | null>(null);
+  const [renameTarget, setRenameTarget] = useState<DownloadItem | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [zipPreviewOpen, setZipPreviewOpen] = useState(false);
+  const [zipPreviewFilename, setZipPreviewFilename] = useState("");
+  const [zipPreviewLoading, setZipPreviewLoading] = useState(false);
+  const [zipPreviewError, setZipPreviewError] = useState<string | null>(null);
+  const [zipPreviewResult, setZipPreviewResult] = useState<ZipPreviewResult | null>(null);
   const [propertiesTarget, setPropertiesTarget] = useState<DownloadItem | null>(null);
   const [refreshTarget, setRefreshTarget] = useState<DownloadItem | null>(null);
   const [clipboardPrompt, setClipboardPrompt] = useState<ClipboardUrlEvent | null>(null);
@@ -193,21 +210,29 @@ export const App: React.FC = () => {
     let unlistenClipboard: (() => void) | null = null;
     let unlistenTurboDir: (() => void) | null = null;
     let unlistenScheduler: (() => void) | null = null;
+    let unlistenBatchLinks: (() => void) | null = null;
 
     (async () => {
       try {
-        const [initialDownloads, initialSettings, initialBridge, initialTurbo] =
+        const [initialDownloads, initialSettings, initialBridge, initialTurbo, pendingBatch] =
           await Promise.all([
             getDownloads(),
             getSettings(),
             getBridgeStatus(),
             getTurboCopyJobs(),
+            takePendingBatchLinks(),
           ]);
         if (!active) return;
         setDownloads(initialDownloads);
         setSettings(initialSettings);
         setBridgeStatus(initialBridge);
         setTurboJobs(initialTurbo);
+        if (pendingBatch && pendingBatch.links.length > 0) {
+          setActiveView("downloads");
+          setIncomingBatch(pendingBatch);
+          setBatchInitialText("");
+          setBatchModalOpen(true);
+        }
       } catch (err) {
         console.error("HDM initialization error:", err);
       }
@@ -243,6 +268,13 @@ export const App: React.FC = () => {
               : `Scheduler: ${ev.kind}${ev.action ? ` (${ev.action})` : ""}`;
           pushToast(text, "info");
         });
+        unlistenBatchLinks = await listenBrowserBatchLinks((batch) => {
+          if (!active || !batch || batch.links.length === 0) return;
+          setActiveView("downloads");
+          setIncomingBatch(batch);
+          setBatchInitialText("");
+          setBatchModalOpen(true);
+        });
       } catch (err) {
         console.error("HDM event listener error:", err);
       }
@@ -256,6 +288,7 @@ export const App: React.FC = () => {
       unlistenClipboard?.();
       unlistenTurboDir?.();
       unlistenScheduler?.();
+      unlistenBatchLinks?.();
     };
   }, [pushToast]);
 
@@ -652,6 +685,46 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleOpenZipPreview = async (item: DownloadItem) => {
+    setZipPreviewFilename(item.filename);
+    setZipPreviewOpen(true);
+    setZipPreviewLoading(true);
+    setZipPreviewError(null);
+    setZipPreviewResult(null);
+    try {
+      const res =
+        item.status === "completed"
+          ? await previewZipItem(item.id)
+          : await previewZipUrl(item.url, null);
+      setZipPreviewResult(res);
+    } catch (err) {
+      setZipPreviewError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setZipPreviewLoading(false);
+    }
+  };
+
+  const handleRenameSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!renameTarget || !renameDraft.trim()) return;
+    try {
+      await renameDownloadFile(renameTarget.id, renameDraft.trim());
+      pushToast(t("renameSuccess"), "success");
+      setRenameTarget(null);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
+  const handleCleanupMissing = async () => {
+    try {
+      const removed = await cleanupMissingDownloads();
+      pushToast(`${t("cleanMissingSuccess")} (${removed})`, "info");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
   const handleStartTurboCopy = async (req: TurboCopyRequest) => {
     await startTurboCopy(req);
     pushToast(t("turboToastStarted"), "success");
@@ -725,12 +798,14 @@ export const App: React.FC = () => {
           setAddModalOpen(true);
         }}
         onOpenBatch={() => {
+          setIncomingBatch(null);
           setBatchInitialText("");
           setBatchModalOpen(true);
         }}
         onImportFromFile={() => void handleImportFromFile()}
         onExportList={(fmt) => void handleExportList(fmt)}
         onOpenSiteGrabber={() => setGrabberModalOpen(true)}
+        onCleanupMissing={() => void handleCleanupMissing()}
         onOpenSettings={() => setSettingsModalOpen(true)}
         onResumeSelected={() => {
           if (selectedItem && selectedItem.status !== "downloading" && selectedItem.status !== "completed") {
@@ -809,6 +884,11 @@ export const App: React.FC = () => {
             onCopyUrl={(url) => void handleCopyText(url, t("urlCopied"))}
             onMovePriority={(id, dir) => void handleMovePriority(id, dir)}
             onOpenProperties={(target) => setPropertiesTarget(target)}
+            onPreviewZip={(target) => void handleOpenZipPreview(target)}
+            onRequestRename={(target) => {
+              setRenameTarget(target);
+              setRenameDraft(target.filename);
+            }}
             onRequestRefreshLink={(target) => setRefreshTarget(target)}
             onRequestDelete={(target) => setDeleteTarget(target)}
             t={t}
@@ -856,11 +936,13 @@ export const App: React.FC = () => {
       <BatchImportModal
         open={batchModalOpen}
         initialText={batchInitialText}
+        incomingBatch={incomingBatch}
         defaultSaveDir={settings.defaultSaveDir}
         defaultConnections={settings.defaultConnections}
         onClose={() => {
           setBatchModalOpen(false);
           setBatchInitialText("");
+          setIncomingBatch(null);
         }}
         onSubmitBatch={handleBatchImport}
         t={t}
@@ -904,8 +986,76 @@ export const App: React.FC = () => {
         onClose={() => setPropertiesTarget(null)}
         onCopyUrl={(url) => void handleCopyText(url, t("urlCopied"))}
         onOpenFolder={(id) => void openDownloadFolder(id)}
+        onPreviewZip={(target) => void handleOpenZipPreview(target)}
         t={t}
       />
+
+      <ZipPreviewModal
+        open={zipPreviewOpen}
+        filename={zipPreviewFilename}
+        loading={zipPreviewLoading}
+        error={zipPreviewError}
+        result={zipPreviewResult}
+        onClose={() => setZipPreviewOpen(false)}
+        t={t}
+      />
+
+      {renameTarget && (
+        <div className="modal-backdrop" onMouseDown={() => setRenameTarget(null)}>
+          <div
+            className="modal-panel"
+            style={{ maxWidth: 420 }}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="rename-modal-title"
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header">
+              <h2 id="rename-modal-title" className="modal-title">
+                <span>{t("renameModalTitle")}</span>
+              </h2>
+              <button
+                type="button"
+                className="icon-action"
+                onClick={() => setRenameTarget(null)}
+                aria-label={t("cancel")}
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <form onSubmit={(e) => void handleRenameSubmit(e)}>
+              <div className="modal-body">
+                <div className="form-field">
+                  <input
+                    type="text"
+                    className="form-input"
+                    value={renameDraft}
+                    onChange={(e) => setRenameDraft(e.target.value)}
+                    autoFocus
+                    required
+                  />
+                </div>
+              </div>
+              <div className="modal-footer">
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setRenameTarget(null)}
+                >
+                  {t("cancel")}
+                </button>
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={!renameDraft.trim()}
+                >
+                  {t("actionRename")}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {/* Floating Liquid Glass Clipboard Prompt & Toasts */}
       {(clipboardPrompt || toasts.length > 0) && (

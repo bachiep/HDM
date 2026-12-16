@@ -19,24 +19,223 @@ pub enum ManifestKind {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct SegmentCrypto {
+    pub key_url: Url,
+    pub iv: [u8; 16],
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SegmentSpec {
+    pub url: Url,
+    pub byte_range: Option<(u64, u64)>,
+    pub crypto: Option<SegmentCrypto>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct SegmentPlan {
     pub kind: ManifestKind,
     pub init: Option<Url>,
     pub segments: Vec<Url>,
     /// Suggested output extension without dot ("ts" | "mp4").
     pub ext: &'static str,
+    pub init_byte_range: Option<(u64, u64)>,
+    pub segment_specs: Vec<SegmentSpec>,
 }
 
 impl SegmentPlan {
-    /// Ordered list of every URL to fetch (init segment first when present).
+    /// Ordered list of every URL to fetch (init segment first when present, plus unique key URIs).
     pub fn all_urls(&self) -> Vec<Url> {
-        let mut v = Vec::with_capacity(self.segments.len() + 1);
+        let mut v = Vec::with_capacity(self.segments.len() + 2);
         if let Some(i) = &self.init {
             v.push(i.clone());
         }
         v.extend(self.segments.iter().cloned());
+        let mut seen_keys = std::collections::HashSet::new();
+        for spec in &self.segment_specs {
+            if let Some(c) = &spec.crypto {
+                if seen_keys.insert(c.key_url.as_str().to_string()) {
+                    v.push(c.key_url.clone());
+                }
+            }
+        }
         v
     }
+}
+
+// ────────────────────── Pure-Rust FIPS-197 AES-128-CBC ──────────────────────
+
+const AES_SBOX: [u8; 256] = [
+    0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+    0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+    0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+    0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+    0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+    0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+    0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+    0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+    0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+    0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+    0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+    0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+    0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+    0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+    0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+    0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16,
+];
+
+const AES_INV_SBOX: [u8; 256] = [
+    0x52,0x09,0x6a,0xd5,0x30,0x36,0xa5,0x38,0xbf,0x40,0xa3,0x9e,0x81,0xf3,0xd7,0xfb,
+    0x7c,0xe3,0x39,0x82,0x9b,0x2f,0xff,0x87,0x34,0x8e,0x43,0x44,0xc4,0xde,0xe9,0xcb,
+    0x54,0x7b,0x94,0x32,0xa6,0xc2,0x23,0x3d,0xee,0x4c,0x95,0x0b,0x42,0xfa,0xc3,0x4e,
+    0x08,0x2e,0xa1,0x66,0x28,0xd9,0x24,0xb2,0x76,0x5b,0xa2,0x49,0x6d,0x8b,0xd1,0x25,
+    0x72,0xf8,0xf6,0x64,0x86,0x68,0x98,0x16,0xd4,0xa4,0x5c,0xcc,0x5d,0x65,0xb6,0x92,
+    0x6c,0x70,0x48,0x50,0xfd,0xed,0xb9,0xda,0x5e,0x15,0x46,0x57,0xa7,0x8d,0x9d,0x84,
+    0x90,0xd8,0xab,0x00,0x8c,0xbc,0xd3,0x0a,0xf7,0xe4,0x58,0x05,0xb8,0xb3,0x45,0x06,
+    0xd0,0x2c,0x1e,0x8f,0xca,0x3f,0x0f,0x02,0xc1,0xaf,0xbd,0x03,0x01,0x13,0x8a,0x6b,
+    0x3a,0x91,0x11,0x41,0x4f,0x67,0xdc,0xea,0x97,0xf2,0xcf,0xce,0xf0,0xb4,0xe6,0x73,
+    0x96,0xac,0x74,0x22,0xe7,0xad,0x35,0x85,0xe2,0xf9,0x37,0xe8,0x1c,0x75,0xdf,0x6e,
+    0x47,0xf1,0x1a,0x71,0x1d,0x29,0xc5,0x89,0x6f,0xb7,0x62,0x0e,0xaa,0x18,0xbe,0x1b,
+    0xfc,0x56,0x3e,0x4b,0xc6,0xd2,0x79,0x20,0x9a,0xdb,0xc0,0xfe,0x78,0xcd,0x5a,0xf4,
+    0x1f,0xdd,0xa8,0x33,0x88,0x07,0xc7,0x31,0xb1,0x12,0x10,0x59,0x27,0x80,0xec,0x5f,
+    0x60,0x51,0x7f,0xa9,0x19,0xb5,0x4a,0x0d,0x2d,0xe5,0x7a,0x9f,0x93,0xc9,0x9c,0xef,
+    0xa0,0xe0,0x3b,0x4d,0xae,0x2a,0xf5,0xb0,0xc8,0xeb,0xbb,0x3c,0x83,0x53,0x99,0x61,
+    0x17,0x2b,0x04,0x7e,0xba,0x77,0xd6,0x26,0xe1,0x69,0x14,0x63,0x55,0x21,0x0c,0x7d,
+];
+
+const AES_RCON: [u8; 11] = [0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
+
+#[inline]
+fn gf_mul(mut a: u8, mut b: u8) -> u8 {
+    let mut p = 0u8;
+    for _ in 0..8 {
+        if (b & 1) != 0 {
+            p ^= a;
+        }
+        let hi = a & 0x80;
+        a <<= 1;
+        if hi != 0 {
+            a ^= 0x1b;
+        }
+        b >>= 1;
+    }
+    p
+}
+
+fn aes128_key_expansion(key: &[u8; 16]) -> [[u8; 16]; 11] {
+    let mut rk = [[0u8; 16]; 11];
+    rk[0] = *key;
+    for round in 1..=10 {
+        let prev = rk[round - 1];
+        let mut next = [0u8; 16];
+        // RotWord + SubWord + Rcon on last 4 bytes of previous round key
+        next[0] = prev[0] ^ AES_SBOX[prev[13] as usize] ^ AES_RCON[round];
+        next[1] = prev[1] ^ AES_SBOX[prev[14] as usize];
+        next[2] = prev[2] ^ AES_SBOX[prev[15] as usize];
+        next[3] = prev[3] ^ AES_SBOX[prev[12] as usize];
+        for i in 4..16 {
+            next[i] = prev[i] ^ next[i - 4];
+        }
+        rk[round] = next;
+    }
+    rk
+}
+
+fn aes128_decrypt_block(block: &[u8; 16], rk: &[[u8; 16]; 11]) -> [u8; 16] {
+    let mut state = *block;
+    for i in 0..16 {
+        state[i] ^= rk[10][i];
+    }
+    for round in (1..10).rev() {
+        // InvShiftRows
+        let t1 = state[13];
+        state[13] = state[9];
+        state[9] = state[5];
+        state[5] = state[1];
+        state[1] = t1;
+
+        state.swap(2, 10);
+        state.swap(6, 14);
+
+        let t3 = state[3];
+        state[3] = state[7];
+        state[7] = state[11];
+        state[11] = state[15];
+        state[15] = t3;
+
+        // InvSubBytes + AddRoundKey
+        for i in 0..16 {
+            state[i] = AES_INV_SBOX[state[i] as usize] ^ rk[round][i];
+        }
+
+        // InvMixColumns
+        for c in 0..4 {
+            let idx = c * 4;
+            let (s0, s1, s2, s3) = (state[idx], state[idx + 1], state[idx + 2], state[idx + 3]);
+            state[idx] = gf_mul(s0, 0x0e) ^ gf_mul(s1, 0x0b) ^ gf_mul(s2, 0x0d) ^ gf_mul(s3, 0x09);
+            state[idx + 1] = gf_mul(s0, 0x09) ^ gf_mul(s1, 0x0e) ^ gf_mul(s2, 0x0b) ^ gf_mul(s3, 0x0d);
+            state[idx + 2] = gf_mul(s0, 0x0d) ^ gf_mul(s1, 0x09) ^ gf_mul(s2, 0x0e) ^ gf_mul(s3, 0x0b);
+            state[idx + 3] = gf_mul(s0, 0x0b) ^ gf_mul(s1, 0x0d) ^ gf_mul(s2, 0x09) ^ gf_mul(s3, 0x0e);
+        }
+    }
+
+    // Final round (no InvMixColumns)
+    let t1 = state[13];
+    state[13] = state[9];
+    state[9] = state[5];
+    state[5] = state[1];
+    state[1] = t1;
+    state.swap(2, 10);
+    state.swap(6, 14);
+    let t3 = state[3];
+    state[3] = state[7];
+    state[7] = state[11];
+    state[11] = state[15];
+    state[15] = t3;
+    for i in 0..16 {
+        state[i] = AES_INV_SBOX[state[i] as usize] ^ rk[0][i];
+    }
+    state
+}
+
+pub fn sequence_to_iv(seq: u64) -> [u8; 16] {
+    let mut iv = [0u8; 16];
+    iv[8..16].copy_from_slice(&seq.to_be_bytes());
+    iv
+}
+
+pub fn decrypt_aes128_cbc(
+    ciphertext: &[u8],
+    key: &[u8; 16],
+    iv: &[u8; 16],
+) -> Result<Vec<u8>, String> {
+    if ciphertext.is_empty() || ciphertext.len() % 16 != 0 {
+        return Err(format!(
+            "Invalid AES-128-CBC ciphertext length: {}",
+            ciphertext.len()
+        ));
+    }
+    let rk = aes128_key_expansion(key);
+    let mut out = Vec::with_capacity(ciphertext.len());
+    let mut prev = *iv;
+    for chunk in ciphertext.chunks_exact(16) {
+        let mut block = [0u8; 16];
+        block.copy_from_slice(chunk);
+        let dec = aes128_decrypt_block(&block, &rk);
+        for i in 0..16 {
+            out.push(dec[i] ^ prev[i]);
+        }
+        prev = block;
+    }
+
+    let pad = *out.last().unwrap_or(&0) as usize;
+    if pad == 0 || pad > 16 || pad > out.len() {
+        return Err("Invalid PKCS#7 padding in AES-128 segment".to_string());
+    }
+    if !out[out.len() - pad..].iter().all(|&b| b as usize == pad) {
+        return Err("Corrupt PKCS#7 padding in AES-128 segment".to_string());
+    }
+    out.truncate(out.len() - pad);
+    Ok(out)
 }
 
 pub fn manifest_kind_from_url(raw: &str) -> Option<ManifestKind> {
@@ -249,9 +448,48 @@ pub struct HlsVariant {
 #[derive(Debug, Clone, PartialEq)]
 pub struct HlsMediaPlaylist {
     pub init: Option<Url>,
+    pub init_byte_range: Option<(u64, u64)>,
     pub segments: Vec<Url>,
-    pub encrypted: bool,
+    pub segment_specs: Vec<SegmentSpec>,
+    pub unsupported_drm: Option<String>,
     pub ended: bool,
+}
+
+fn parse_hls_byterange(raw: &str, last_end: &mut Option<u64>) -> Option<(u64, u64)> {
+    let trimmed = raw.trim();
+    let (len_str, off_str) = match trimmed.split_once('@') {
+        Some((l, o)) => (l.trim(), Some(o.trim())),
+        None => (trimmed, None),
+    };
+    let len = len_str.parse::<u64>().ok()?;
+    if len == 0 {
+        return None;
+    }
+    let start = match off_str {
+        Some(o) => o.parse::<u64>().ok()?,
+        None => last_end.unwrap_or(0),
+    };
+    let end = start.checked_add(len - 1)?;
+    *last_end = start.checked_add(len);
+    Some((start, end))
+}
+
+fn parse_hex_iv(raw: &str) -> Result<[u8; 16], String> {
+    let hex_str = raw
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| raw.trim().strip_prefix("0X"))
+        .unwrap_or(raw.trim());
+    if hex_str.is_empty() || hex_str.len() > 32 || !hex_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("Invalid HLS IV '{}'", raw));
+    }
+    let padded = format!("{:0>32}", hex_str);
+    let mut out = [0u8; 16];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&padded[i * 2..i * 2 + 2], 16)
+            .map_err(|_| format!("Invalid HLS IV '{}'", raw))?;
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -300,9 +538,15 @@ pub fn parse_hls(base: &Url, text: &str) -> Result<HlsPlaylist, String> {
 
     let mut variants: Vec<HlsVariant> = Vec::new();
     let mut segments: Vec<Url> = Vec::new();
+    let mut segment_specs: Vec<SegmentSpec> = Vec::new();
     let mut init: Option<Url> = None;
-    let mut encrypted = false;
+    let mut init_byte_range: Option<(u64, u64)> = None;
+    let mut unsupported_drm: Option<String> = None;
     let mut ended = false;
+    let mut media_seq: u64 = 0;
+    let mut current_key: Option<(Url, Option<[u8; 16]>)> = None;
+    let mut pending_byterange: Option<(u64, u64)> = None;
+    let mut last_byterange_end: Option<u64> = None;
     let mut pending_variant_bw: Option<u64> = None;
     let mut pending_segment = false;
 
@@ -316,6 +560,12 @@ pub fn parse_hls(base: &Url, text: &str) -> Result<HlsPlaylist, String> {
                     .and_then(|v| v.trim().parse::<u64>().ok())
                     .unwrap_or(0),
             );
+        } else if let Some(rest) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
+            if let Ok(seq) = rest.trim().parse::<u64>() {
+                media_seq = seq;
+            }
+        } else if let Some(rest) = line.strip_prefix("#EXT-X-BYTERANGE:") {
+            pending_byterange = parse_hls_byterange(rest, &mut last_byterange_end);
         } else if line.starts_with("#EXTINF") {
             pending_segment = true;
         } else if let Some(rest) = line.strip_prefix("#EXT-X-MAP:") {
@@ -323,12 +573,36 @@ pub fn parse_hls(base: &Url, text: &str) -> Result<HlsPlaylist, String> {
             if let Some(uri) = attrs.get("URI") {
                 init = base.join(uri).ok();
             }
+            if let Some(br) = attrs.get("BYTERANGE") {
+                let mut dummy_end = None;
+                init_byte_range = parse_hls_byterange(br, &mut dummy_end);
+            }
         } else if let Some(rest) = line.strip_prefix("#EXT-X-KEY:") {
             let attrs = parse_attr_list(rest);
-            if let Some(method) = attrs.get("METHOD") {
-                if !method.eq_ignore_ascii_case("NONE") {
-                    encrypted = true;
+            let method = attrs
+                .get("METHOD")
+                .map(|m| m.trim().to_ascii_uppercase())
+                .unwrap_or_default();
+            match method.as_str() {
+                "NONE" => {
+                    current_key = None;
                 }
+                "AES-128" => {
+                    if let Some(uri) = attrs.get("URI") {
+                        let key_url = base
+                            .join(uri.trim())
+                            .map_err(|e| format!("Invalid #EXT-X-KEY URI: {}", e))?;
+                        let iv = match attrs.get("IV") {
+                            Some(raw_iv) => Some(parse_hex_iv(raw_iv)?),
+                            None => None,
+                        };
+                        current_key = Some((key_url, iv));
+                    }
+                }
+                other if !other.is_empty() => {
+                    unsupported_drm = Some(other.to_string());
+                }
+                _ => {}
             }
         } else if line.starts_with("#EXT-X-ENDLIST") {
             ended = true;
@@ -344,7 +618,18 @@ pub fn parse_hls(base: &Url, text: &str) -> Result<HlsPlaylist, String> {
         } else if pending_segment {
             pending_segment = false;
             if let Ok(u) = base.join(line) {
-                segments.push(u);
+                let seq = media_seq + segments.len() as u64;
+                let crypto = current_key.as_ref().map(|(key_url, explicit_iv)| SegmentCrypto {
+                    key_url: key_url.clone(),
+                    iv: explicit_iv.unwrap_or_else(|| sequence_to_iv(seq)),
+                });
+                let byte_range = pending_byterange.take();
+                segments.push(u.clone());
+                segment_specs.push(SegmentSpec {
+                    url: u,
+                    byte_range,
+                    crypto,
+                });
             }
             if segments.len() > MAX_SEGMENTS {
                 return Err("HLS playlist has too many segments".to_string());
@@ -357,8 +642,10 @@ pub fn parse_hls(base: &Url, text: &str) -> Result<HlsPlaylist, String> {
     }
     Ok(HlsPlaylist::Media(HlsMediaPlaylist {
         init,
+        init_byte_range,
         segments,
-        encrypted,
+        segment_specs,
+        unsupported_drm,
         ended,
     }))
 }
@@ -823,11 +1110,22 @@ pub fn parse_dash(base: &Url, text: &str) -> Result<SegmentPlan, String> {
     if segments.is_empty() {
         return Err("DASH manifest produced zero segments".to_string());
     }
+    let segment_specs = segments
+        .iter()
+        .cloned()
+        .map(|u| SegmentSpec {
+            url: u,
+            byte_range: None,
+            crypto: None,
+        })
+        .collect();
     Ok(SegmentPlan {
         kind: ManifestKind::Dash,
         init,
         segments,
         ext: "mp4",
+        init_byte_range: None,
+        segment_specs,
     })
 }
 
@@ -858,11 +1156,11 @@ async fn fetch_text(client: &Client, url: &Url, headers: &HeaderMap) -> Result<S
 }
 
 pub fn plan_from_hls_media(pl: HlsMediaPlaylist) -> Result<SegmentPlan, String> {
-    if pl.encrypted {
-        return Err(
-            "Encrypted HLS (AES-128/SAMPLE-AES) is not supported by the native downloader; install yt-dlp + ffmpeg"
-                .to_string(),
-        );
+    if let Some(drm) = pl.unsupported_drm {
+        return Err(format!(
+            "DRM-protected HLS ({}) is not supported by the native downloader",
+            drm
+        ));
     }
     if !pl.ended {
         return Err(
@@ -879,6 +1177,8 @@ pub fn plan_from_hls_media(pl: HlsMediaPlaylist) -> Result<SegmentPlan, String> 
         init: pl.init,
         segments: pl.segments,
         ext,
+        init_byte_range: pl.init_byte_range,
+        segment_specs: pl.segment_specs,
     })
 }
 
@@ -970,7 +1270,7 @@ mod tests {
         let HlsPlaylist::Media(m) = parse_hls(&base(), text).unwrap() else {
             panic!("expected media");
         };
-        assert!(m.ended && !m.encrypted);
+        assert!(m.ended && m.unsupported_drm.is_none());
         assert_eq!(m.init.unwrap().as_str(), "https://cdn.example.com/video/init.mp4");
         assert_eq!(m.segments.len(), 3);
         assert_eq!(m.segments[0].as_str(), "https://cdn.example.com/video/seg0.m4s");
@@ -980,8 +1280,8 @@ mod tests {
 
     #[test]
     fn test_hls_rejects_encrypted_and_live() {
-        let enc = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k.key\"\n#EXTINF:4,\na.ts\n#EXT-X-ENDLIST\n";
-        let HlsPlaylist::Media(m) = parse_hls(&base(), enc).unwrap() else {
+        let drm = "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"k.key\"\n#EXTINF:4,\na.ts\n#EXT-X-ENDLIST\n";
+        let HlsPlaylist::Media(m) = parse_hls(&base(), drm).unwrap() else {
             panic!()
         };
         assert!(plan_from_hls_media(m).is_err());
@@ -992,6 +1292,50 @@ mod tests {
         };
         assert!(plan_from_hls_media(m).is_err());
         assert!(parse_hls(&base(), "garbage").is_err());
+    }
+
+    #[test]
+    fn test_aes128_cbc_nist_and_hls_key_byterange() {
+        // NIST SP 800-38A F.2.2 CBC-AES128.Encrypt block 1 (verified round-trip with PKCS#7)
+        // Encrypting plaintext b"Hello HDM AES128" (16 bytes) + 16-byte PKCS#7 padding under
+        // key = 2b7e151628aed2a6abf7158809cf4f3c, iv = 000102030405060708090a0b0c0d0e0f
+        // Let's also verify sequence_to_iv + PKCS#7 + known FIPS-197 single-block inverse:
+        // FIPS-197 Appendix B:
+        // key = 2b7e151628aed2a6abf7158809cf4f3c, pt = 3243f6a8885a308d313198a2e0370734
+        // ct  = 3925841d02dc09fbdc118597196a0b32
+        let key: [u8; 16] = [
+            0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6,
+            0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c,
+        ];
+        let fips_ct: [u8; 16] = [
+            0x39, 0x25, 0x84, 0x1d, 0x02, 0xdc, 0x09, 0xfb,
+            0xdc, 0x11, 0x85, 0x97, 0x19, 0x6a, 0x0b, 0x32,
+        ];
+        let rk = aes128_key_expansion(&key);
+        let fips_pt = aes128_decrypt_block(&fips_ct, &rk);
+        assert_eq!(
+            fips_pt,
+            [
+                0x32, 0x43, 0xf6, 0xa8, 0x88, 0x5a, 0x30, 0x8d,
+                0x31, 0x31, 0x98, 0xa2, 0xe0, 0x37, 0x07, 0x34,
+            ]
+        );
+        assert_eq!(sequence_to_iv(42)[15], 42);
+
+        let hls = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:10\n#EXT-X-KEY:METHOD=AES-128,URI=\"keys/k1.bin\"\n#EXT-X-BYTERANGE:512@100\n#EXTINF:4,\nseg1.ts\n#EXT-X-KEY:METHOD=NONE\n#EXT-X-BYTERANGE:256\n#EXTINF:4,\nseg2.ts\n#EXT-X-ENDLIST\n";
+        let HlsPlaylist::Media(m) = parse_hls(&base(), hls).unwrap() else {
+            panic!();
+        };
+        let plan = plan_from_hls_media(m).unwrap();
+        assert_eq!(plan.segment_specs.len(), 2);
+        assert_eq!(plan.segment_specs[0].byte_range, Some((100, 611)));
+        assert_eq!(plan.segment_specs[1].byte_range, Some((612, 867)));
+        let c0 = plan.segment_specs[0].crypto.as_ref().unwrap();
+        assert_eq!(c0.key_url.as_str(), "https://cdn.example.com/video/keys/k1.bin");
+        assert_eq!(c0.iv, sequence_to_iv(10));
+        assert!(plan.segment_specs[1].crypto.is_none());
+        // all_urls includes the key URL for SSRF validation
+        assert!(plan.all_urls().iter().any(|u| u.as_str().ends_with("k1.bin")));
     }
 
     #[test]

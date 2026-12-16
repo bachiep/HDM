@@ -1,11 +1,13 @@
 import React, { useMemo, useState } from "react";
 import {
+  Archive,
   ArrowDown,
   ArrowUp,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   Copy,
+  Edit3,
   FileText,
   FolderOpen,
   Pause,
@@ -40,6 +42,8 @@ interface DownloadTableProps {
   onCopyUrl: (url: string) => void;
   onMovePriority: (id: string, direction: "up" | "down") => void;
   onOpenProperties: (item: DownloadItem) => void;
+  onPreviewZip: (item: DownloadItem) => void;
+  onRequestRename: (item: DownloadItem) => void;
   onRequestRefreshLink: (item: DownloadItem) => void;
   onRequestDelete: (item: DownloadItem) => void;
   t: (key: TranslationKey) => string;
@@ -78,6 +82,8 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
   onCopyUrl,
   onMovePriority,
   onOpenProperties,
+  onPreviewZip,
+  onRequestRename,
   onRequestRefreshLink,
   onRequestDelete,
   t,
@@ -435,6 +441,31 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
           >
             <ShieldCheck size={14} /> {t("ctxPropertiesHash")}
           </button>
+
+          {(ctxMenu.item.filename.toLowerCase().endsWith(".zip") ||
+            ctxMenu.item.url.split(/[?#]/)[0].toLowerCase().endsWith(".zip")) && (
+            <button
+              type="button"
+              onClick={() => {
+                onPreviewZip(ctxMenu.item);
+                setCtxMenu(null);
+              }}
+            >
+              <Archive size={14} /> {t("zipPreviewMenu")}
+            </button>
+          )}
+
+          {ctxMenu.item.status !== "downloading" && (
+            <button
+              type="button"
+              onClick={() => {
+                onRequestRename(ctxMenu.item);
+                setCtxMenu(null);
+              }}
+            >
+              <Edit3 size={14} /> {t("actionRename")}
+            </button>
+          )}
 
           <button
             type="button"

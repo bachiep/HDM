@@ -27,6 +27,14 @@
     "message": "Send Page to HDM (Site Grabber / Media)",
     "description": "Context menu title to send page URL to HDM"
   },
+  "contextDownloadSelectedLinks": {
+    "message": "Download selected links with HDM",
+    "description": "Context menu title to download all links in selection"
+  },
+  "contextDownloadAllLinks": {
+    "message": "Download all links with HDM",
+    "description": "Context menu title to download all links on the page"
+  },
   "notifSentTitle": {
     "message": "Sent to HDM",
     "description": "Notification title when a download is forwarded"
