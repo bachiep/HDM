@@ -95,11 +95,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <Folder size={14} />
           <span>{t("navAll")}</span>
         </span>
-        <span className="idm-tree-count tnum">{countByStatus("all")}</span>
+        {countByStatus("all") > 0 && (
+          <span className="idm-tree-count tnum">{countByStatus("all")}</span>
+        )}
       </button>
 
       {CATEGORIES.map((c) => {
         const active = activeView === "downloads" && categoryFilter === c.key;
+        const cnt = countByCategory(c.key);
         return (
           <button
             key={c.key}
@@ -115,7 +118,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               {c.icon}
               <span>{catLabel(c.key)}</span>
             </span>
-            <span className="idm-tree-count tnum">{countByCategory(c.key)}</span>
+            {cnt > 0 && <span className="idm-tree-count tnum">{cnt}</span>}
           </button>
         );
       })}
@@ -139,7 +142,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <Download size={14} />
           <span>{t("navDownloading")}</span>
         </span>
-        <span className="idm-tree-count tnum">{countByStatus("downloading")}</span>
+        {countByStatus("downloading") > 0 && (
+          <span className="idm-tree-count tnum">{countByStatus("downloading")}</span>
+        )}
       </button>
 
       <button
@@ -159,7 +164,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <PauseCircle size={14} />
           <span>{t("navPaused")}</span>
         </span>
-        <span className="idm-tree-count tnum">{countByStatus("paused")}</span>
+        {countByStatus("paused") > 0 && (
+          <span className="idm-tree-count tnum">{countByStatus("paused")}</span>
+        )}
       </button>
 
       <button
@@ -179,7 +186,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <Clock size={14} />
           <span>{t("navQueued")}</span>
         </span>
-        <span className="idm-tree-count tnum">{countByStatus("queued")}</span>
+        {countByStatus("queued") > 0 && (
+          <span className="idm-tree-count tnum">{countByStatus("queued")}</span>
+        )}
       </button>
 
       <button
@@ -199,7 +208,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <CheckCircle2 size={14} />
           <span>{t("navCompleted")}</span>
         </span>
-        <span className="idm-tree-count tnum">{countByStatus("completed")}</span>
+        {countByStatus("completed") > 0 && (
+          <span className="idm-tree-count tnum">{countByStatus("completed")}</span>
+        )}
       </button>
 
       <div className="idm-tree-group-title">{t("navTools")}</div>

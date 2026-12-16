@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import {
   CheckCircle2,
+  Copy,
   FolderOpen,
   Loader2,
   RefreshCw,
@@ -40,18 +41,22 @@ interface SettingsModalProps {
   t: (key: TranslationKey) => string;
 }
 
-type SettingsTab = "engine" | "general" | "scheduler" | "system";
+type SettingsTab = "general" | "engine" | "connection" | "scheduler" | "system";
+
+const CONNECTION_CHOICES = [1, 2, 4, 8, 16, 32] as const;
+const CONCURRENT_CHOICES = [1, 2, 3, 4, 5, 8, 10] as const;
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
   settings,
   onClose,
   onSave,
+  onCopyToken,
   onNotify,
   t,
 }) => {
   const [draft, setDraft] = useState<AppSettings>(settings);
-  const [tab, setTab] = useState<SettingsTab>("engine");
+  const [tab, setTab] = useState<SettingsTab>("general");
   const [saving, setSaving] = useState(false);
   const [capabilities, setCapabilities] = useState<ToolCapabilities | null>(null);
   const [mediaTools, setMediaTools] = useState<MediaToolsStatus | null>(null);
@@ -67,7 +72,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   useEffect(() => {
     if (open) {
       setDraft(settings);
-      setTab("engine");
+      setTab("general");
       setCookieTestResult(null);
       setTestingCookie(false);
       void getToolCapabilities()
@@ -218,16 +223,30 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       >
         <div className="modal-header">
           <h2 id="settings-modal-title" className="modal-title">
-            <Settings size={17} />
+            <Settings size={15} />
             <span>{t("settingsModalTitle")}</span>
           </h2>
-          <button type="button" className="icon-action" onClick={onClose} aria-label={t("cancel")}>
-            <X size={16} />
+          <button
+            type="button"
+            className="icon-action"
+            onClick={onClose}
+            aria-label={t("cancel")}
+          >
+            <X size={15} />
           </button>
         </div>
 
-        {/* Clean IDM-style Tabs */}
+        {/* Classic 5-Tab IDM Options Strip */}
         <div className="idm-settings-tabs" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "general"}
+            className={`idm-tab-btn ${tab === "general" ? "active" : ""}`}
+            onClick={() => setTab("general")}
+          >
+            {t("themeLabel")}
+          </button>
           <button
             type="button"
             role="tab"
@@ -240,11 +259,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <button
             type="button"
             role="tab"
-            aria-selected={tab === "general"}
-            className={`idm-tab-btn ${tab === "general" ? "active" : ""}`}
-            onClick={() => setTab("general")}
+            aria-selected={tab === "connection"}
+            className={`idm-tab-btn ${tab === "connection" ? "active" : ""}`}
+            onClick={() => setTab("connection")}
           >
-            {t("themeLabel")}
+            {t("tabConnection")}
           </button>
           <button
             type="button"
@@ -268,337 +287,68 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
         <form className="idm-settings-form" onSubmit={handleSubmit}>
           <div className="modal-body idm-settings-body">
-            {tab === "engine" && (
-              <div className="settings-group">
-                <div className="form-field">
-                  <label className="form-label" htmlFor="set-savedir">
-                    {t("defaultSaveDir")}
-                  </label>
-                  <div className="input-with-btn">
-                    <input
-                      id="set-savedir"
-                      type="text"
-                      className="form-input"
-                      value={draft.defaultSaveDir}
-                      onChange={(e) =>
-                        setDraft((p) => ({ ...p, defaultSaveDir: e.target.value }))
-                      }
-                    />
-                    <button type="button" className="btn" onClick={handleBrowse}>
-                      <FolderOpen size={14} />
-                      <span>{t("browse")}</span>
-                    </button>
-                  </div>
-                </div>
-
-                <div className="form-row-2">
-                  <div className="form-field">
-                    <label className="form-label" htmlFor="set-concurrent">
-                      <span>{t("maxConcurrent")}</span>
-                      <strong className="tnum">{draft.maxConcurrentDownloads}</strong>
-                    </label>
-                    <input
-                      id="set-concurrent"
-                      type="range"
-                      min={1}
-                      max={10}
-                      value={draft.maxConcurrentDownloads}
-                      onChange={(e) =>
-                        setDraft((p) => ({
-                          ...p,
-                          maxConcurrentDownloads: Number(e.target.value),
-                        }))
-                      }
-                      className="range-input"
-                    />
-                  </div>
-
-                  <div className="form-field">
-                    <label className="form-label" htmlFor="set-connections">
-                      <span>{t("defaultConnections")}</span>
-                      <strong className="tnum">{draft.defaultConnections}</strong>
-                    </label>
-                    <input
-                      id="set-connections"
-                      type="range"
-                      min={1}
-                      max={32}
-                      value={draft.defaultConnections}
-                      onChange={(e) =>
-                        setDraft((p) => ({
-                          ...p,
-                          defaultConnections: Number(e.target.value),
-                        }))
-                      }
-                      className="range-input"
-                    />
-                  </div>
-                </div>
-
-                <div className="form-row-2">
-                  <div className="form-field">
-                    <label className="form-label" htmlFor="set-speedlimit">
-                      {t("speedLimitKbps")}
-                    </label>
-                    <input
-                      id="set-speedlimit"
-                      type="number"
-                      min={0}
-                      step={128}
-                      className="form-input tnum"
-                      value={draft.speedLimitKbps}
-                      onChange={(e) =>
-                        setDraft((p) => ({
-                          ...p,
-                          speedLimitKbps: Math.max(0, Number(e.target.value) || 0),
-                        }))
-                      }
-                    />
-                  </div>
-
-                  <div className="form-field">
-                    <label className="form-label" htmlFor="set-dup-policy">
-                      {t("ifFileExists")}
-                    </label>
-                    <select
-                      id="set-dup-policy"
-                      className="form-select"
-                      value={draft.duplicatePolicy ?? "rename"}
-                      onChange={(e) =>
-                        setDraft((p) => ({ ...p, duplicatePolicy: e.target.value }))
-                      }
-                    >
-                      <option value="rename">{t("dupRename")}</option>
-                      <option value="overwrite">{t("dupOverwrite")}</option>
-                      <option value="skip">{t("dupSkip")}</option>
-                    </select>
-                  </div>
-                </div>
-
-                <div className="form-row-2">
-                  <div className="form-field">
-                    <label className="form-label" htmlFor="set-max-retries">
-                      {t("autoRetryMax")}
-                    </label>
-                    <input
-                      id="set-max-retries"
-                      type="number"
-                      min={0}
-                      max={20}
-                      className="form-input tnum"
-                      value={draft.maxRetries ?? 5}
-                      onChange={(e) =>
-                        setDraft((p) => ({
-                          ...p,
-                          maxRetries: Math.max(0, Math.min(20, Number(e.target.value) || 0)),
-                        }))
-                      }
-                    />
-                  </div>
-
-                  <div className="form-field">
-                    <label className="form-label" htmlFor="set-retry-delay">
-                      {t("retryDelaySecs")}
-                    </label>
-                    <input
-                      id="set-retry-delay"
-                      type="number"
-                      min={1}
-                      max={60}
-                      className="form-input tnum"
-                      value={draft.retryDelaySecs ?? 3}
-                      onChange={(e) =>
-                        setDraft((p) => ({
-                          ...p,
-                          retryDelaySecs: Math.max(1, Math.min(60, Number(e.target.value) || 3)),
-                        }))
-                      }
-                    />
-                  </div>
-                </div>
-
-                <div className="form-row-2">
-                  <div className="form-field">
-                    <label className="form-label" htmlFor="set-proxy-url">
-                      {t("proxyUrlLabel")}
-                    </label>
-                    <input
-                      id="set-proxy-url"
-                      type="text"
-                      className="form-input kv-mono"
-                      value={draft.proxyUrl ?? ""}
-                      onChange={(e) =>
-                        setDraft((p) => ({ ...p, proxyUrl: e.target.value }))
-                      }
-                      placeholder="http://127.0.0.1:7890 or socks5://127.0.0.1:1080"
-                    />
-                  </div>
-
-                  <div className="form-field">
-                    <label className="form-label" htmlFor="set-custom-ua">
-                      {t("customUserAgentLabel")}
-                    </label>
-                    <input
-                      id="set-custom-ua"
-                      type="text"
-                      className="form-input"
-                      value={draft.customUserAgent ?? ""}
-                      onChange={(e) =>
-                        setDraft((p) => ({ ...p, customUserAgent: e.target.value }))
-                      }
-                      placeholder={t("customUserAgentPlaceholder")}
-                    />
-                  </div>
-                </div>
-
-                <div className="form-field">
-                  <label className="form-label" htmlFor="set-cookies">
-                    {t("browserCookiesLabel")}
-                  </label>
-                  <div className="input-with-btn">
-                    <select
-                      id="set-cookies"
-                      className="form-select"
-                      value={
-                        (draft.cookieSource ?? "").startsWith("file:")
-                          ? "__file__"
-                          : draft.cookieSource ?? ""
-                      }
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        setCookieTestResult(null);
-                        if (val === "__file__") {
-                          void handlePickCookiesFile();
-                        } else {
-                          setDraft((p) => ({ ...p, cookieSource: val }));
-                        }
-                      }}
-                    >
-                      <option value="">{t("optNone")}</option>
-                      <option value="edge">Microsoft Edge</option>
-                      <option value="chrome">Google Chrome</option>
-                      <option value="firefox">Mozilla Firefox</option>
-                      <option value="brave">Brave</option>
-                      <option value="opera">Opera</option>
-                      <option value="__file__">{t("cookiesTxtOption")}</option>
-                    </select>
-                    {(draft.cookieSource ?? "").startsWith("file:") && (
-                      <button
-                        type="button"
-                        className="btn"
-                        onClick={() => void handlePickCookiesFile()}
-                        title={t("cookiesTxtOption")}
-                      >
-                        <FolderOpen size={14} />
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="btn"
-                      disabled={testingCookie || !(draft.cookieSource ?? "").trim()}
-                      onClick={() => void handleTestCookie()}
-                    >
-                      {testingCookie ? (
-                        <Loader2 size={13} className="spin" />
-                      ) : (
-                        <span>{t("btnTest")}</span>
-                      )}
-                    </button>
-                  </div>
-                  {(draft.cookieSource ?? "").startsWith("file:") && (
-                    <span className="kv-mono" style={{ fontSize: 11, opacity: 0.78 }}>
-                      {(draft.cookieSource ?? "").slice(5)}
-                    </span>
-                  )}
-                  {cookieTestResult && (
-                    <div
-                      className={
-                        cookieTestResult.ok ? "media-tool-success" : "dl-error-banner"
-                      }
-                      style={{ marginTop: 4 }}
-                    >
-                      {cookieTestResult.ok ? (
-                        <CheckCircle2 size={13} />
-                      ) : (
-                        <XCircle size={13} />
-                      )}
-                      <span>{cookieTestResult.message}</span>
-                    </div>
-                  )}
-                </div>
-
-                <div className="toggle-card">
-                  <div className="toggle-info">
-                    <span className="toggle-title">{t("autoCategorize")}</span>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={draft.autoCategorize}
-                    className={`switch ${draft.autoCategorize ? "on" : ""}`}
-                    onClick={() =>
-                      setDraft((p) => ({ ...p, autoCategorize: !p.autoCategorize }))
-                    }
-                  >
-                    <span className="switch-knob" />
-                  </button>
-                </div>
-
-                <div className="form-row-2">
-                  <div className="toggle-card">
-                    <div className="toggle-info">
-                      <span className="toggle-title">{t("embedMetadataThumb")}</span>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={
-                        Boolean(draft.embedMetadata ?? true) &&
-                        Boolean(draft.embedThumbnail ?? true)
-                      }
-                      className={`switch ${
-                        (draft.embedMetadata ?? true) && (draft.embedThumbnail ?? true)
-                          ? "on"
-                          : ""
-                      }`}
-                      onClick={() => {
-                        const next = !(
-                          (draft.embedMetadata ?? true) &&
-                          (draft.embedThumbnail ?? true)
-                        );
-                        setDraft((p) => ({
-                          ...p,
-                          embedMetadata: next,
-                          embedThumbnail: next,
-                        }));
-                      }}
-                    >
-                      <span className="switch-knob" />
-                    </button>
-                  </div>
-
-                  <div className="toggle-card">
-                    <div className="toggle-info">
-                      <span className="toggle-title">{t("sponsorBlockLabel")}</span>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={Boolean(draft.sponsorblock ?? false)}
-                      className={`switch ${draft.sponsorblock ? "on" : ""}`}
-                      onClick={() =>
-                        setDraft((p) => ({ ...p, sponsorblock: !p.sponsorblock }))
-                      }
-                    >
-                      <span className="switch-knob" />
-                    </button>
-                  </div>
-                </div>
-              </div>
-            )}
-
+            {/* TAB 1: GENERAL & APPEARANCE */}
             {tab === "general" && (
               <div className="settings-group">
+                <label className="idm-check-row">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(draft.launchOnStartup ?? true)}
+                    onChange={(e) =>
+                      setDraft((p) => ({ ...p, launchOnStartup: e.target.checked }))
+                    }
+                  />
+                  <span>{t("launchOnStartupLabel")}</span>
+                </label>
+
+                <label className="idm-check-row">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(draft.minimizeToTray ?? true)}
+                    onChange={(e) =>
+                      setDraft((p) => ({ ...p, minimizeToTray: e.target.checked }))
+                    }
+                  />
+                  <span>{t("minimizeToTray")}</span>
+                </label>
+
+                <label className="idm-check-row">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(draft.closeProgressOnComplete ?? false)}
+                    onChange={(e) =>
+                      setDraft((p) => ({
+                        ...p,
+                        closeProgressOnComplete: e.target.checked,
+                      }))
+                    }
+                  />
+                  <span>{t("closeProgressOnCompleteLabel")}</span>
+                </label>
+
+                <label className="idm-check-row">
+                  <input
+                    type="checkbox"
+                    checked={draft.clipboardWatch}
+                    onChange={(e) =>
+                      setDraft((p) => ({ ...p, clipboardWatch: e.target.checked }))
+                    }
+                  />
+                  <span>{t("clipboardWatch")}</span>
+                </label>
+
+                <label className="idm-check-row">
+                  <input
+                    type="checkbox"
+                    disabled={updatingExplorer}
+                    checked={Boolean(capabilities?.explorerMenuEnabled)}
+                    onChange={() => void handleToggleExplorerMenu()}
+                  />
+                  <span>{t("explorerMenuLabel")}</span>
+                </label>
+
+                <div className="idm-settings-sep" />
+
                 <div className="form-row-2">
                   <div className="form-field">
                     <label className="form-label" htmlFor="set-language">
@@ -643,107 +393,341 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </select>
                   </div>
                 </div>
+              </div>
+            )}
 
-                <div className="toggle-card">
-                  <div className="toggle-info">
-                    <span className="toggle-title">{t("clipboardWatch")}</span>
+            {/* TAB 2: DOWNLOADS & MEDIA */}
+            {tab === "engine" && (
+              <div className="settings-group">
+                <div className="form-field">
+                  <label className="form-label" htmlFor="set-savedir">
+                    {t("defaultSaveDir")}
+                  </label>
+                  <div className="input-with-btn">
+                    <input
+                      id="set-savedir"
+                      type="text"
+                      className="form-input"
+                      value={draft.defaultSaveDir}
+                      onChange={(e) =>
+                        setDraft((p) => ({ ...p, defaultSaveDir: e.target.value }))
+                      }
+                    />
+                    <button type="button" className="btn" onClick={handleBrowse}>
+                      <FolderOpen size={13} />
+                      <span>{t("browse")}</span>
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={draft.clipboardWatch}
-                    className={`switch ${draft.clipboardWatch ? "on" : ""}`}
-                    onClick={() =>
-                      setDraft((p) => ({ ...p, clipboardWatch: !p.clipboardWatch }))
-                    }
-                  >
-                    <span className="switch-knob" />
-                  </button>
                 </div>
 
-                <div className="toggle-card">
-                  <div className="toggle-info">
-                    <span className="toggle-title">{t("minimizeToTray")}</span>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={Boolean(draft.minimizeToTray ?? false)}
-                    className={`switch ${draft.minimizeToTray ?? false ? "on" : ""}`}
-                    onClick={() =>
-                      setDraft((p) => ({
-                        ...p,
-                        minimizeToTray: !(p.minimizeToTray ?? false),
-                      }))
+                <div className="form-field">
+                  <label className="form-label" htmlFor="set-dup-policy">
+                    {t("ifFileExists")}
+                  </label>
+                  <select
+                    id="set-dup-policy"
+                    className="form-select"
+                    value={draft.duplicatePolicy ?? "rename"}
+                    onChange={(e) =>
+                      setDraft((p) => ({ ...p, duplicatePolicy: e.target.value }))
                     }
                   >
-                    <span className="switch-knob" />
-                  </button>
+                    <option value="rename">{t("dupRename")}</option>
+                    <option value="overwrite">{t("dupOverwrite")}</option>
+                    <option value="skip">{t("dupSkip")}</option>
+                  </select>
                 </div>
 
-                <div className="toggle-card">
-                  <div className="toggle-info">
-                    <span className="toggle-title">{t("closeProgressOnCompleteLabel")}</span>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={Boolean(draft.closeProgressOnComplete ?? false)}
-                    className={`switch ${draft.closeProgressOnComplete ? "on" : ""}`}
-                    onClick={() =>
-                      setDraft((p) => ({
-                        ...p,
-                        closeProgressOnComplete: !(p.closeProgressOnComplete ?? false),
-                      }))
+                <label className="idm-check-row">
+                  <input
+                    type="checkbox"
+                    checked={draft.autoCategorize}
+                    onChange={(e) =>
+                      setDraft((p) => ({ ...p, autoCategorize: e.target.checked }))
                     }
-                  >
-                    <span className="switch-knob" />
-                  </button>
+                  />
+                  <span>{t("autoCategorize")}</span>
+                </label>
+
+                <div className="idm-settings-sep" />
+
+                <div className="form-field">
+                  <label className="form-label" htmlFor="set-cookies">
+                    {t("browserCookiesLabel")}
+                  </label>
+                  <div className="input-with-btn">
+                    <select
+                      id="set-cookies"
+                      className="form-select"
+                      value={
+                        (draft.cookieSource ?? "").startsWith("file:")
+                          ? "__file__"
+                          : draft.cookieSource ?? ""
+                      }
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setCookieTestResult(null);
+                        if (val === "__file__") {
+                          void handlePickCookiesFile();
+                        } else {
+                          setDraft((p) => ({ ...p, cookieSource: val }));
+                        }
+                      }}
+                    >
+                      <option value="">{t("optNone")}</option>
+                      <option value="edge">Microsoft Edge</option>
+                      <option value="chrome">Google Chrome</option>
+                      <option value="firefox">Mozilla Firefox</option>
+                      <option value="brave">Brave</option>
+                      <option value="opera">Opera</option>
+                      <option value="__file__">{t("cookiesTxtOption")}</option>
+                    </select>
+                    {(draft.cookieSource ?? "").startsWith("file:") && (
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => void handlePickCookiesFile()}
+                        title={t("cookiesTxtOption")}
+                      >
+                        <FolderOpen size={13} />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={testingCookie || !(draft.cookieSource ?? "").trim()}
+                      onClick={() => void handleTestCookie()}
+                    >
+                      {testingCookie ? (
+                        <Loader2 size={13} className="spin" />
+                      ) : (
+                        <span>{t("btnTest")}</span>
+                      )}
+                    </button>
+                  </div>
+                  {(draft.cookieSource ?? "").startsWith("file:") && (
+                    <span className="kv-mono" style={{ fontSize: 11, opacity: 0.78 }}>
+                      {(draft.cookieSource ?? "").slice(5)}
+                    </span>
+                  )}
+                  {cookieTestResult && (
+                    <div
+                      className={
+                        cookieTestResult.ok ? "media-tool-success" : "dl-error-banner"
+                      }
+                      style={{ marginTop: 4 }}
+                    >
+                      {cookieTestResult.ok ? (
+                        <CheckCircle2 size={13} />
+                      ) : (
+                        <XCircle size={13} />
+                      )}
+                      <span>{cookieTestResult.message}</span>
+                    </div>
+                  )}
                 </div>
 
-                <div className="toggle-card">
-                  <div className="toggle-info">
-                    <span className="toggle-title">{t("launchOnStartupLabel")}</span>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={Boolean(draft.launchOnStartup ?? true)}
-                    className={`switch ${draft.launchOnStartup ?? true ? "on" : ""}`}
-                    onClick={() =>
+                <label className="idm-check-row">
+                  <input
+                    type="checkbox"
+                    checked={
+                      Boolean(draft.embedMetadata ?? true) &&
+                      Boolean(draft.embedThumbnail ?? true)
+                    }
+                    onChange={(e) =>
                       setDraft((p) => ({
                         ...p,
-                        launchOnStartup: !(p.launchOnStartup ?? true),
+                        embedMetadata: e.target.checked,
+                        embedThumbnail: e.target.checked,
                       }))
                     }
-                  >
-                    <span className="switch-knob" />
-                  </button>
+                  />
+                  <span>{t("embedMetadataThumb")}</span>
+                </label>
+
+                <label className="idm-check-row">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(draft.sponsorblock ?? false)}
+                    onChange={(e) =>
+                      setDraft((p) => ({ ...p, sponsorblock: e.target.checked }))
+                    }
+                  />
+                  <span>{t("sponsorBlockLabel")}</span>
+                </label>
+              </div>
+            )}
+
+            {/* TAB 3: CONNECTION, RETRY & PROXY */}
+            {tab === "connection" && (
+              <div className="settings-group">
+                <div className="idm-settings-row-3">
+                  <div className="form-field">
+                    <label className="form-label" htmlFor="set-connections">
+                      {t("defaultConnections")}
+                    </label>
+                    <select
+                      id="set-connections"
+                      className="form-select tnum"
+                      value={draft.defaultConnections}
+                      onChange={(e) =>
+                        setDraft((p) => ({
+                          ...p,
+                          defaultConnections: Number(e.target.value),
+                        }))
+                      }
+                    >
+                      {CONNECTION_CHOICES.map((n) => (
+                        <option key={n} value={n}>
+                          {n}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="form-field">
+                    <label className="form-label" htmlFor="set-concurrent">
+                      {t("maxConcurrent")}
+                    </label>
+                    <select
+                      id="set-concurrent"
+                      className="form-select tnum"
+                      value={draft.maxConcurrentDownloads}
+                      onChange={(e) =>
+                        setDraft((p) => ({
+                          ...p,
+                          maxConcurrentDownloads: Number(e.target.value),
+                        }))
+                      }
+                    >
+                      {CONCURRENT_CHOICES.map((n) => (
+                        <option key={n} value={n}>
+                          {n}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="form-field">
+                    <label className="form-label" htmlFor="set-speedlimit">
+                      {t("speedLimitKbps")}
+                    </label>
+                    <input
+                      id="set-speedlimit"
+                      type="number"
+                      min={0}
+                      step={128}
+                      className="form-input tnum"
+                      value={draft.speedLimitKbps}
+                      onChange={(e) =>
+                        setDraft((p) => ({
+                          ...p,
+                          speedLimitKbps: Math.max(0, Number(e.target.value) || 0),
+                        }))
+                      }
+                      title={t("optLimitTooltip")}
+                    />
+                  </div>
+                </div>
+
+                <div className="form-row-2">
+                  <div className="form-field">
+                    <label className="form-label" htmlFor="set-max-retries">
+                      {t("autoRetryMax")}
+                    </label>
+                    <input
+                      id="set-max-retries"
+                      type="number"
+                      min={0}
+                      max={20}
+                      className="form-input tnum"
+                      value={draft.maxRetries ?? 5}
+                      onChange={(e) =>
+                        setDraft((p) => ({
+                          ...p,
+                          maxRetries: Math.max(
+                            0,
+                            Math.min(20, Number(e.target.value) || 0)
+                          ),
+                        }))
+                      }
+                    />
+                  </div>
+
+                  <div className="form-field">
+                    <label className="form-label" htmlFor="set-retry-delay">
+                      {t("retryDelaySecs")}
+                    </label>
+                    <input
+                      id="set-retry-delay"
+                      type="number"
+                      min={1}
+                      max={60}
+                      className="form-input tnum"
+                      value={draft.retryDelaySecs ?? 3}
+                      onChange={(e) =>
+                        setDraft((p) => ({
+                          ...p,
+                          retryDelaySecs: Math.max(
+                            1,
+                            Math.min(60, Number(e.target.value) || 3)
+                          ),
+                        }))
+                      }
+                    />
+                  </div>
+                </div>
+
+                <div className="form-field">
+                  <label className="form-label" htmlFor="set-proxy-url">
+                    {t("proxyUrlLabel")}
+                  </label>
+                  <input
+                    id="set-proxy-url"
+                    type="text"
+                    className="form-input kv-mono"
+                    value={draft.proxyUrl ?? ""}
+                    onChange={(e) =>
+                      setDraft((p) => ({ ...p, proxyUrl: e.target.value }))
+                    }
+                    placeholder="http://127.0.0.1:7890 or socks5://127.0.0.1:1080"
+                  />
+                </div>
+
+                <div className="form-field">
+                  <label className="form-label" htmlFor="set-custom-ua">
+                    {t("customUserAgentLabel")}
+                  </label>
+                  <input
+                    id="set-custom-ua"
+                    type="text"
+                    className="form-input"
+                    value={draft.customUserAgent ?? ""}
+                    onChange={(e) =>
+                      setDraft((p) => ({ ...p, customUserAgent: e.target.value }))
+                    }
+                    placeholder={t("customUserAgentPlaceholder")}
+                  />
                 </div>
               </div>
             )}
 
+            {/* TAB 4: SCHEDULER */}
             {tab === "scheduler" && (
               <div className="settings-group">
-                <div className="toggle-card">
-                  <div className="toggle-info">
-                    <span className="toggle-title">{t("schedulerEnabled")}</span>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={scheduler.enabled}
-                    className={`switch ${scheduler.enabled ? "on" : ""}`}
-                    onClick={() =>
+                <label className="idm-check-row">
+                  <input
+                    type="checkbox"
+                    checked={scheduler.enabled}
+                    onChange={(e) =>
                       setDraft((p) => ({
                         ...p,
-                        scheduler: { ...scheduler, enabled: !scheduler.enabled },
+                        scheduler: { ...scheduler, enabled: e.target.checked },
                       }))
                     }
-                  >
-                    <span className="switch-knob" />
-                  </button>
-                </div>
+                  />
+                  <span>{t("schedulerEnabled")}</span>
+                </label>
 
                 <div className="form-row-2">
                   <div className="form-field">
@@ -810,42 +794,53 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             )}
 
+            {/* TAB 5: SYSTEM, BROWSER BRIDGE & TOOLS */}
             {tab === "system" && (
               <div className="settings-group">
-                <div className="toggle-card">
-                  <div className="toggle-info">
-                    <span className="toggle-title">{t("explorerMenuLabel")}</span>
+                <div className="form-row-2">
+                  <div className="form-field">
+                    <label className="form-label" htmlFor="set-wsport">
+                      {t("wsPortLabel")}
+                    </label>
+                    <input
+                      id="set-wsport"
+                      type="number"
+                      min={1024}
+                      max={65535}
+                      className="form-input tnum"
+                      value={draft.wsPort}
+                      onChange={(e) =>
+                        setDraft((p) => ({
+                          ...p,
+                          wsPort: Number(e.target.value) || 45890,
+                        }))
+                      }
+                    />
                   </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    disabled={updatingExplorer}
-                    aria-checked={Boolean(capabilities?.explorerMenuEnabled)}
-                    className={`switch ${capabilities?.explorerMenuEnabled ? "on" : ""}`}
-                    onClick={handleToggleExplorerMenu}
-                  >
-                    <span className="switch-knob" />
-                  </button>
-                </div>
 
-                <div className="form-field">
-                  <label className="form-label" htmlFor="set-wsport">
-                    {t("wsPortLabel")}
-                  </label>
-                  <input
-                    id="set-wsport"
-                    type="number"
-                    min={1024}
-                    max={65535}
-                    className="form-input tnum"
-                    value={draft.wsPort}
-                    onChange={(e) =>
-                      setDraft((p) => ({
-                        ...p,
-                        wsPort: Number(e.target.value) || 45890,
-                      }))
-                    }
-                  />
+                  <div className="form-field">
+                    <label className="form-label" htmlFor="set-wstoken">
+                      {t("wsTokenLabel")}
+                    </label>
+                    <div className="input-with-btn">
+                      <input
+                        id="set-wstoken"
+                        type="text"
+                        readOnly
+                        className="form-input kv-mono"
+                        value={draft.wsToken || "—"}
+                      />
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={!draft.wsToken}
+                        onClick={() => onCopyToken(draft.wsToken)}
+                        title={t("copyToken")}
+                      >
+                        <Copy size={13} />
+                      </button>
+                    </div>
+                  </div>
                 </div>
 
                 <div className="kv-card">
@@ -874,7 +869,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         className="idm-mini-btn"
                         disabled={updatingYtdlp}
                         onClick={() => void handleUpdateYtdlp()}
-                        title="Download latest official yt-dlp.exe"
                       >
                         {updatingYtdlp ? (
                           <>

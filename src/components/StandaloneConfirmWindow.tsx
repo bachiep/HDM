@@ -5,6 +5,8 @@ import {
   AlertTriangle,
   Archive,
   CheckSquare,
+  ChevronDown,
+  ChevronRight,
   Clock,
   Cpu,
   Download,
@@ -138,6 +140,7 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
   const [description, setDescription] = useState("");
   const [connections, setConnections] = useState<number>(8);
   const [speedLimitKbps, setSpeedLimitKbps] = useState<number>(0);
+  const [showAdvanced, setShowAdvanced] = useState(false);
 
   const [probing, setProbing] = useState(false);
   const [probe, setProbe] = useState<ProbeUrlResult | null>(null);
@@ -217,6 +220,7 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
       setDuplicateItem(null);
       setDescription("");
       setSpeedLimitKbps(0);
+      setShowAdvanced(false);
       setProbing(false);
       setMediaProbing(false);
 
@@ -251,7 +255,6 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
           : null;
 
       if (mediaTarget) {
-        void setCurrentWindowSize(560, 475);
         setMediaProbing(true);
         void probeMediaInfo(
           loadedPrompt.url,
@@ -473,6 +476,7 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing) return;
       if (e.key === "Escape") {
         e.preventDefault();
         void handleCancel();
@@ -515,7 +519,6 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
     setPlaylistOpen(true);
     setPlaylistLoading(true);
     setError(null);
-    void setCurrentWindowSize(560, 545);
     try {
       const entries = await probePlaylist(
         prompt.url,
@@ -596,6 +599,30 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
     ? isHtmlTrapFromMetadata(prompt.url, prompt.filename, prompt.contentType)
     : false;
   const showHtmlWarning = Boolean(probe?.isHtmlWarning || isPreCapturedHtmlTrap);
+
+  // Dynamically keep OS window height tightly fitted to visible IDM fields
+  useEffect(() => {
+    if (!prompt) return;
+    const baseHeight = isMediaUrl ? 348 : 296;
+    const computedHeight =
+      baseHeight +
+      (showAdvanced ? (isMediaUrl ? 112 : 68) : 0) +
+      (playlistOpen ? 165 : 0) +
+      (showHtmlWarning ? 42 : 0) +
+      (duplicateItem ? 30 : 0) +
+      (showFfmpegWarning ? 36 : 0) +
+      (error ? 36 : 0);
+    void setCurrentWindowSize(540, computedHeight);
+  }, [
+    prompt,
+    isMediaUrl,
+    showAdvanced,
+    playlistOpen,
+    showHtmlWarning,
+    duplicateItem,
+    showFfmpegWarning,
+    error,
+  ]);
 
   const fileExt = getFileExtension(filename) || (isMediaUrl ? "MP4" : "FILE");
   const isProbingAny = probing || mediaProbing;
@@ -707,60 +734,9 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
                 </div>
               </div>
 
-              <div className="idm-confirm-field">
-                <label className="idm-confirm-flabel" htmlFor="sc-desc">
-                  {t("fieldDescription")}
-                </label>
-                <input
-                  id="sc-desc"
-                  type="text"
-                  className="idm-standalone-input"
-                  value={description}
-                  onChange={(e) => setDescription(e.target.value)}
-                  placeholder={t("descPlaceholder")}
-                />
-              </div>
-
-              {/* Compact 1-Line Connections & Speed Limit Row */}
-              <div className="idm-confirm-field">
-                <span className="idm-confirm-flabel">{t("fieldOptions")}</span>
-                <div className="idm-confirm-opts-row">
-                  <label className="idm-opt-inline">
-                    <span>{t("optConnections")}</span>
-                    <select
-                      className="idm-standalone-input idm-opt-select tnum"
-                      value={connections}
-                      onChange={(e) => setConnections(Number(e.target.value))}
-                    >
-                      {CONNECTION_OPTIONS.map((n) => (
-                        <option key={n} value={n}>
-                          {n}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-
-                  <label className="idm-opt-inline">
-                    <span>{t("optLimit")}</span>
-                    <input
-                      type="number"
-                      min={0}
-                      step={64}
-                      className="idm-standalone-input idm-opt-limit tnum"
-                      value={speedLimitKbps}
-                      onChange={(e) =>
-                        setSpeedLimitKbps(Math.max(0, Number(e.target.value) || 0))
-                      }
-                      title={t("optLimitTooltip")}
-                    />
-                    <span className="idm-opt-unit">KB/s</span>
-                  </label>
-                </div>
-              </div>
-
-              {/* XGetter-Class Smart Media Options (ONLY shown for media platform URLs) */}
+              {/* Media Quality Row (ONLY shown for media platform URLs) */}
               {isMediaUrl && (
-                <div className="idm-confirm-media-block">
+                <>
                   {mediaProbe &&
                     (mediaProbe.uploader ||
                       formatVideoDuration(mediaProbe.durationSecs)) && (
@@ -780,11 +756,11 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
                       </div>
                     )}
 
-                  <div className="idm-confirm-row-2">
-                    <div className="idm-confirm-row">
-                      <label className="idm-confirm-label" htmlFor="sc-quality">
-                        {t("optQuality")}
-                      </label>
+                  <div className="idm-confirm-field">
+                    <label className="idm-confirm-flabel" htmlFor="sc-quality">
+                      {t("optQuality")}
+                    </label>
+                    <div className="input-with-btn">
                       <select
                         id="sc-quality"
                         className="idm-standalone-input"
@@ -821,148 +797,218 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
                           </option>
                         )}
                       </select>
+                      {showPlaylistButton && (
+                        <button
+                          type="button"
+                          className="idm-mini-btn"
+                          onClick={() => void handleOpenPlaylist()}
+                        >
+                          <ListVideo size={13} />
+                          <span>
+                            {t("optPlaylist")}
+                            {mediaProbe && mediaProbe.playlistCount > 0
+                              ? ` (${mediaProbe.playlistCount})`
+                              : ""}
+                            …
+                          </span>
+                        </button>
+                      )}
                     </div>
+                  </div>
+                </>
+              )}
 
-                    <div className="idm-confirm-row">
-                      <label className="idm-confirm-label" htmlFor="sc-subtitle">
-                        {t("optSubtitles")}
+              {/* Subtle Collapsible Advanced Options Toggle */}
+              <div className="idm-adv-row">
+                <button
+                  type="button"
+                  className="idm-adv-toggle"
+                  onClick={() => setShowAdvanced((v) => !v)}
+                  aria-expanded={showAdvanced}
+                >
+                  {showAdvanced ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                  <span>{t("advancedOptions")}</span>
+                </button>
+              </div>
+
+              {showAdvanced && (
+                <div className="idm-adv-section">
+                  <div className="idm-confirm-field">
+                    <label className="idm-confirm-flabel" htmlFor="sc-desc">
+                      {t("fieldDescription")}
+                    </label>
+                    <input
+                      id="sc-desc"
+                      type="text"
+                      className="idm-standalone-input"
+                      value={description}
+                      onChange={(e) => setDescription(e.target.value)}
+                      placeholder={t("descPlaceholder")}
+                    />
+                  </div>
+
+                  <div className="idm-confirm-field">
+                    <span className="idm-confirm-flabel">{t("fieldOptions")}</span>
+                    <div className="idm-confirm-opts-row">
+                      <label className="idm-opt-inline">
+                        <span>{t("optConnections")}</span>
+                        <select
+                          className="idm-standalone-input idm-opt-select tnum"
+                          value={connections}
+                          onChange={(e) => setConnections(Number(e.target.value))}
+                        >
+                          {CONNECTION_OPTIONS.map((n) => (
+                            <option key={n} value={n}>
+                              {n}
+                            </option>
+                          ))}
+                        </select>
                       </label>
-                      <select
-                        id="sc-subtitle"
-                        className="idm-standalone-input"
-                        value={subtitleLang}
-                        onChange={(e) => setSubtitleLang(e.target.value)}
-                      >
-                        <option value="">{t("optNone")}</option>
-                        {mediaProbe?.subtitles.map((s) => (
-                          <option key={s.lang} value={s.lang}>
-                            {s.label}
-                          </option>
-                        ))}
-                      </select>
+
+                      <label className="idm-opt-inline">
+                        <span>{t("optLimit")}</span>
+                        <input
+                          type="number"
+                          min={0}
+                          step={64}
+                          className="idm-standalone-input idm-opt-limit tnum"
+                          value={speedLimitKbps}
+                          onChange={(e) =>
+                            setSpeedLimitKbps(Math.max(0, Number(e.target.value) || 0))
+                          }
+                          title={t("optLimitTooltip")}
+                        />
+                        <span className="idm-opt-unit">KB/s</span>
+                      </label>
                     </div>
                   </div>
 
-                  <div className="idm-media-inline-row">
-                    <div className="idm-trim-group">
-                      <span className="idm-confirm-label">{t("optTrim")}</span>
-                      <input
-                        type="text"
-                        className="idm-standalone-input idm-trim-input tnum"
-                        value={trimStart}
-                        onChange={(e) => setTrimStart(e.target.value)}
-                        placeholder="00:00"
-                        aria-label={`${t("optTrim")} start`}
-                      />
-                      <span className="idm-trim-sep">–</span>
-                      <input
-                        type="text"
-                        className="idm-standalone-input idm-trim-input tnum"
-                        value={trimEnd}
-                        onChange={(e) => setTrimEnd(e.target.value)}
-                        placeholder="00:00"
-                        aria-label={`${t("optTrim")} end`}
-                      />
-                    </div>
+                  {isMediaUrl && (
+                    <>
+                      <div className="idm-confirm-field">
+                        <label className="idm-confirm-flabel" htmlFor="sc-subtitle">
+                          {t("optSubtitles")}
+                        </label>
+                        <select
+                          id="sc-subtitle"
+                          className="idm-standalone-input"
+                          value={subtitleLang}
+                          onChange={(e) => setSubtitleLang(e.target.value)}
+                        >
+                          <option value="">{t("optNone")}</option>
+                          {mediaProbe?.subtitles.map((s) => (
+                            <option key={s.lang} value={s.lang}>
+                              {s.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
 
-                    {showPlaylistButton && (
+                      <div className="idm-confirm-field">
+                        <span className="idm-confirm-flabel">{t("optTrim")}</span>
+                        <div className="idm-trim-group">
+                          <input
+                            type="text"
+                            className="idm-standalone-input idm-trim-input tnum"
+                            value={trimStart}
+                            onChange={(e) => setTrimStart(e.target.value)}
+                            placeholder="00:00"
+                            aria-label={`${t("optTrim")} start`}
+                          />
+                          <span className="idm-trim-sep">–</span>
+                          <input
+                            type="text"
+                            className="idm-standalone-input idm-trim-input tnum"
+                            value={trimEnd}
+                            onChange={(e) => setTrimEnd(e.target.value)}
+                            placeholder="00:00"
+                            aria-label={`${t("optTrim")} end`}
+                          />
+                        </div>
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+
+              {isMediaUrl && showFfmpegWarning && (
+                <div className="idm-ffmpeg-inline">
+                  <span>{t("ffmpegRequiredHint")}</span>
+                  <button
+                    type="button"
+                    className="idm-mini-btn primary"
+                    disabled={installingFfmpeg}
+                    onClick={() => void handleInstallFfmpeg()}
+                  >
+                    {installingFfmpeg ? (
+                      <>
+                        <Loader2 size={12} className="spin" /> {t("installingEllipsis")}
+                      </>
+                    ) : (
+                      <>
+                        <Wrench size={12} /> {t("btnInstallFfmpeg")}
+                      </>
+                    )}
+                  </button>
+                </div>
+              )}
+
+              {isMediaUrl && playlistOpen && (
+                <div className="idm-playlist-box">
+                  <div className="idm-playlist-head">
+                    <span className="idm-confirm-label tnum">
+                      {t("optPlaylist")} ({selectedPlaylistUrls.size}/
+                      {playlistEntries.length})
+                    </span>
+                    <div className="idm-standalone-footer-right">
                       <button
                         type="button"
                         className="idm-mini-btn"
-                        onClick={() => void handleOpenPlaylist()}
+                        onClick={() =>
+                          setSelectedPlaylistUrls(
+                            new Set(playlistEntries.map((e) => e.url))
+                          )
+                        }
                       >
-                        <ListVideo size={13} />
-                        <span>
-                          {t("optPlaylist")}
-                          {mediaProbe && mediaProbe.playlistCount > 0
-                            ? ` (${mediaProbe.playlistCount})`
-                            : ""}
-                          …
-                        </span>
+                        {t("btnAll")}
                       </button>
-                    )}
-                  </div>
-
-                  {showFfmpegWarning && (
-                    <div className="idm-ffmpeg-inline">
-                      <span>{t("ffmpegRequiredHint")}</span>
                       <button
                         type="button"
-                        className="idm-mini-btn primary"
-                        disabled={installingFfmpeg}
-                        onClick={() => void handleInstallFfmpeg()}
+                        className="idm-mini-btn"
+                        onClick={() => setSelectedPlaylistUrls(new Set())}
                       >
-                        {installingFfmpeg ? (
-                          <>
-                            <Loader2 size={12} className="spin" /> {t("installingEllipsis")}
-                          </>
-                        ) : (
-                          <>
-                            <Wrench size={12} /> {t("btnInstallFfmpeg")}
-                          </>
-                        )}
+                        {t("btnClear")}
                       </button>
                     </div>
-                  )}
-
-                  {playlistOpen && (
-                    <div className="idm-playlist-box">
-                      <div className="idm-playlist-head">
-                        <span className="idm-confirm-label tnum">
-                          {t("optPlaylist")} ({selectedPlaylistUrls.size}/
-                          {playlistEntries.length})
-                        </span>
-                        <div className="idm-standalone-footer-right">
+                  </div>
+                  {playlistLoading ? (
+                    <div className="idm-standalone-loading" style={{ padding: 10 }}>
+                      <Loader2 size={14} className="spin" />
+                      <span>{t("loadingPlaylist")}</span>
+                    </div>
+                  ) : (
+                    <div className="idm-playlist-scroll">
+                      {playlistEntries.map((entry) => {
+                        const checked = selectedPlaylistUrls.has(entry.url);
+                        return (
                           <button
+                            key={entry.url}
                             type="button"
-                            className="idm-mini-btn"
-                            onClick={() =>
-                              setSelectedPlaylistUrls(
-                                new Set(playlistEntries.map((e) => e.url))
-                              )
-                            }
+                            className={`idm-playlist-row ${checked ? "selected" : ""}`}
+                            onClick={() => togglePlaylistEntry(entry.url)}
                           >
-                            {t("btnAll")}
+                            {checked ? (
+                              <CheckSquare size={14} />
+                            ) : (
+                              <Square size={14} />
+                            )}
+                            <span className="tnum">{entry.index}.</span>
+                            <span className="idm-playlist-title">
+                              {entry.title}
+                            </span>
                           </button>
-                          <button
-                            type="button"
-                            className="idm-mini-btn"
-                            onClick={() => setSelectedPlaylistUrls(new Set())}
-                          >
-                            {t("btnClear")}
-                          </button>
-                        </div>
-                      </div>
-                      {playlistLoading ? (
-                        <div className="idm-standalone-loading" style={{ padding: 10 }}>
-                          <Loader2 size={14} className="spin" />
-                          <span>{t("loadingPlaylist")}</span>
-                        </div>
-                      ) : (
-                        <div className="idm-playlist-scroll">
-                          {playlistEntries.map((entry) => {
-                            const checked = selectedPlaylistUrls.has(entry.url);
-                            return (
-                              <button
-                                key={entry.url}
-                                type="button"
-                                className={`idm-playlist-row ${checked ? "selected" : ""}`}
-                                onClick={() => togglePlaylistEntry(entry.url)}
-                              >
-                                {checked ? (
-                                  <CheckSquare size={14} />
-                                ) : (
-                                  <Square size={14} />
-                                )}
-                                <span className="tnum">{entry.index}.</span>
-                                <span className="idm-playlist-title">
-                                  {entry.title}
-                                </span>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      )}
+                        );
+                      })}
                     </div>
                   )}
                 </div>

@@ -3,17 +3,20 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>HDM — Hyper Download Manager</title>
+    <title>HDM</title>
     <link rel="stylesheet" href="popup.css" />
   </head>
   <body>
-    <div class="app-shell">
-      <header class="glass-header">
+    <div class="popup-shell">
+      <header class="popup-header">
         <div class="brand-row">
-          <img src="icons/icon32.png" alt="HDM" class="brand-icon" width="24" height="24" />
-          <div class="brand-text">
+          <img src="icons/icon32.png" alt="HDM" class="brand-icon" width="20" height="20" />
+          <div class="brand-meta">
             <span class="brand-title">HDM</span>
-            <span class="brand-subtitle" data-i18n="subtitle">Hyper Download Manager</span>
+            <span class="status-inline">
+              <span id="statusDot" class="status-dot disconnected" aria-hidden="true"></span>
+              <span id="statusLabel" class="status-label" data-i18n="statusDisconnected">Ready</span>
+            </span>
           </div>
         </div>
         <div class="lang-switch" role="group" aria-label="Language">
@@ -22,40 +25,30 @@
         </div>
       </header>
 
-      <!-- 1. Connection Status Indicator -->
-      <section class="glass-card status-card">
-        <div class="status-left">
-          <span id="statusDot" class="status-dot disconnected" aria-hidden="true"></span>
-          <span id="statusLabel" class="status-label" data-i18n="statusDisconnected">Offline</span>
-        </div>
-        <span id="statusBadge" class="status-badge" data-i18n="statusOfflineBadge">Offline</span>
-      </section>
-
-      <!-- 2 & 3. Clean IDM Toggles -->
-      <section class="glass-card toggles-card">
+      <section class="toggles-box">
         <label class="toggle-row" for="autoInterceptToggle">
-          <span class="toggle-title" data-i18n="autoInterceptTitle">Auto-intercept downloads</span>
-          <span class="switch">
-            <input type="checkbox" id="autoInterceptToggle" />
-            <span class="slider"></span>
+          <span class="toggle-text">
+            <span class="toggle-title" data-i18n="autoInterceptTitle">Auto-intercept downloads</span>
+            <span class="toggle-hint" data-i18n="altBypassHint">Hold Alt to bypass</span>
           </span>
+          <input type="checkbox" id="autoInterceptToggle" class="native-check" />
         </label>
 
         <div class="divider"></div>
 
         <label class="toggle-row" for="showVideoButtonToggle">
-          <span class="toggle-title" data-i18n="showVideoButtonTitle">Show video download button on hover</span>
-          <span class="switch">
-            <input type="checkbox" id="showVideoButtonToggle" />
-            <span class="slider"></span>
+          <span class="toggle-text">
+            <span class="toggle-title" data-i18n="showVideoButtonTitle">Video button on hover</span>
           </span>
+          <input type="checkbox" id="showVideoButtonToggle" class="native-check" />
         </label>
       </section>
 
-      <!-- 4. Open HDM Button -->
-      <button type="button" id="openHdmBtn" class="open-hdm-btn" data-i18n="openHdm">
-        Open HDM
-      </button>
+      <footer class="popup-footer">
+        <button type="button" id="openHdmBtn" class="open-hdm-btn" data-i18n="openHdm">
+          Open HDM
+        </button>
+      </footer>
     </div>
 
     <script src="popup.js"></script>

@@ -1,5 +1,14 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { FolderOpen, ListPlus, ListVideo, Loader2, Sparkles, X } from "lucide-react";
+import {
+  ChevronDown,
+  ChevronRight,
+  FolderOpen,
+  ListPlus,
+  ListVideo,
+  Loader2,
+  Sparkles,
+  X,
+} from "lucide-react";
 import type { AddDownloadRequest } from "../types";
 import type { TranslationKey } from "../i18n";
 import { isMediaPlatformUrl, isValidHttpUrl } from "../lib/format";
@@ -32,6 +41,7 @@ export const BatchImportModal: React.FC<BatchImportModalProps> = ({
   const [playlistError, setPlaylistError] = useState<string | null>(null);
   const [saveDir, setSaveDir] = useState(defaultSaveDir);
   const [connections, setConnections] = useState(defaultConnections);
+  const [showGenerators, setShowGenerators] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
@@ -44,6 +54,7 @@ export const BatchImportModal: React.FC<BatchImportModalProps> = ({
       setPlaylistError(null);
       setSaveDir(defaultSaveDir);
       setConnections(defaultConnections);
+      setShowGenerators(false);
       setSubmitting(false);
     }
   }, [open, initialText, defaultSaveDir, defaultConnections]);
@@ -198,68 +209,6 @@ export const BatchImportModal: React.FC<BatchImportModalProps> = ({
         <form onSubmit={handleSubmit}>
           <div className="modal-body">
             <div className="form-field">
-              <label className="form-label" htmlFor="batch-playlist-input">
-                Playlist URL (YouTube / Media)
-              </label>
-              <div className="input-with-btn">
-                <input
-                  id="batch-playlist-input"
-                  type="url"
-                  className="form-input"
-                  value={playlistUrl}
-                  onChange={(e) => {
-                    setPlaylistUrl(e.target.value);
-                    if (playlistError) setPlaylistError(null);
-                  }}
-                  placeholder="https://www.youtube.com/playlist?list=..."
-                />
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={loadingPlaylist || (!playlistUrl.trim() && validUrls.length === 0)}
-                  onClick={() => void handleLoadPlaylist()}
-                >
-                  {loadingPlaylist ? (
-                    <Loader2 size={14} className="spin" />
-                  ) : (
-                    <ListVideo size={14} />
-                  )}
-                  <span>Load Playlist</span>
-                </button>
-              </div>
-              {playlistError && <span className="form-error">{playlistError}</span>}
-            </div>
-
-            <div className="form-field">
-              <label className="form-label" htmlFor="batch-wildcard-input">
-                Wildcard Sequence Generator ([01-24] or [a-z])
-              </label>
-              <div className="input-with-btn">
-                <input
-                  id="batch-wildcard-input"
-                  type="text"
-                  className="form-input kv-mono"
-                  value={wildcardTemplate}
-                  onChange={(e) => {
-                    setWildcardTemplate(e.target.value);
-                    if (wildcardError) setWildcardError(null);
-                  }}
-                  placeholder="https://example.com/ep-[01-24].mp4"
-                />
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={!wildcardTemplate.trim()}
-                  onClick={handleExpandWildcard}
-                >
-                  <Sparkles size={14} />
-                  <span>Expand Sequence</span>
-                </button>
-              </div>
-              {wildcardError && <span className="form-error">{wildcardError}</span>}
-            </div>
-
-            <div className="form-field">
               <label className="form-label" htmlFor="batch-urls-textarea">
                 <span>{t("urlLabel")}</span>
                 <span className="mini-pill tnum">
@@ -277,39 +226,121 @@ export const BatchImportModal: React.FC<BatchImportModalProps> = ({
               <span className="form-hint">{t("batchHint")}</span>
             </div>
 
-            <div className="form-field">
-              <label className="form-label" htmlFor="batch-savedir-input">
-                {t("saveDirLabel")}
-              </label>
-              <div className="input-with-btn">
-                <input
-                  id="batch-savedir-input"
-                  type="text"
-                  className="form-input"
-                  value={saveDir}
-                  onChange={(e) => setSaveDir(e.target.value)}
-                />
-                <button type="button" className="btn" onClick={handleBrowse}>
-                  <FolderOpen size={15} />
-                  <span>{t("browse")}</span>
-                </button>
+            <div className="form-row-2">
+              <div className="form-field">
+                <label className="form-label" htmlFor="batch-savedir-input">
+                  {t("saveDirLabel")}
+                </label>
+                <div className="input-with-btn">
+                  <input
+                    id="batch-savedir-input"
+                    type="text"
+                    className="form-input"
+                    value={saveDir}
+                    onChange={(e) => setSaveDir(e.target.value)}
+                  />
+                  <button type="button" className="btn" onClick={handleBrowse}>
+                    <FolderOpen size={13} />
+                    <span>{t("browse")}</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="form-field">
+                <label className="form-label" htmlFor="batch-connections-select">
+                  {t("connectionsLabel")}
+                </label>
+                <select
+                  id="batch-connections-select"
+                  className="form-select tnum"
+                  value={connections}
+                  onChange={(e) => setConnections(Number(e.target.value))}
+                >
+                  {[1, 2, 4, 8, 16, 32].map((n) => (
+                    <option key={n} value={n}>
+                      {n}
+                    </option>
+                  ))}
+                </select>
               </div>
             </div>
 
-            <div className="form-field">
-              <label className="form-label" htmlFor="batch-connections-slider">
-                <span>{t("connectionsLabel")}</span>
-                <strong className="tnum">{connections}</strong>
-              </label>
-              <input
-                id="batch-connections-slider"
-                type="range"
-                min={1}
-                max={32}
-                value={connections}
-                onChange={(e) => setConnections(Number(e.target.value))}
-                className="range-input"
-              />
+            <div className="idm-auth-section">
+              <button
+                type="button"
+                className="idm-auth-toggle"
+                onClick={() => setShowGenerators((v) => !v)}
+                aria-expanded={showGenerators}
+              >
+                {showGenerators ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                <span>{t("batchGeneratorsToggle")}</span>
+              </button>
+
+              {showGenerators && (
+                <div className="idm-auth-fields" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <div className="form-field">
+                    <label className="form-label" htmlFor="batch-playlist-input">
+                      {t("batchPlaylistLabel")}
+                    </label>
+                    <div className="input-with-btn">
+                      <input
+                        id="batch-playlist-input"
+                        type="url"
+                        className="form-input"
+                        value={playlistUrl}
+                        onChange={(e) => {
+                          setPlaylistUrl(e.target.value);
+                          if (playlistError) setPlaylistError(null);
+                        }}
+                        placeholder="https://www.youtube.com/playlist?list=..."
+                      />
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={loadingPlaylist || (!playlistUrl.trim() && validUrls.length === 0)}
+                        onClick={() => void handleLoadPlaylist()}
+                      >
+                        {loadingPlaylist ? (
+                          <Loader2 size={13} className="spin" />
+                        ) : (
+                          <ListVideo size={13} />
+                        )}
+                        <span>{t("batchLoadPlaylist")}</span>
+                      </button>
+                    </div>
+                    {playlistError && <span className="form-error">{playlistError}</span>}
+                  </div>
+
+                  <div className="form-field">
+                    <label className="form-label" htmlFor="batch-wildcard-input">
+                      {t("batchWildcardLabel")}
+                    </label>
+                    <div className="input-with-btn">
+                      <input
+                        id="batch-wildcard-input"
+                        type="text"
+                        className="form-input kv-mono"
+                        value={wildcardTemplate}
+                        onChange={(e) => {
+                          setWildcardTemplate(e.target.value);
+                          if (wildcardError) setWildcardError(null);
+                        }}
+                        placeholder="https://example.com/ep-[01-24].mp4"
+                      />
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={!wildcardTemplate.trim()}
+                        onClick={handleExpandWildcard}
+                      >
+                        <Sparkles size={13} />
+                        <span>{t("batchExpandWildcard")}</span>
+                      </button>
+                    </div>
+                    {wildcardError && <span className="form-error">{wildcardError}</span>}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
 

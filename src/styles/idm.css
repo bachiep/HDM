@@ -1678,5 +1678,332 @@
   }
 }
 
+/* ==========================================================================
+   v2.7.0 — Pure Classic IDM Unified Desktop Chrome Overrides
+   Eliminates leftover 24px Liquid Glass bubble modals/cards across every
+   dialog, Options tab, TurboCopy pane, and notification toast.
+   ========================================================================== */
+
+/* Confirm Window Advanced Collapsible Toggle */
+.idm-adv-row {
+  display: flex;
+  align-items: center;
+  padding-left: 88px;
+  margin-top: 2px;
+}
+
+.idm-adv-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 4px;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--idm-text-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.idm-adv-toggle:hover {
+  color: var(--idm-accent);
+  background: var(--idm-row-hover);
+}
+
+.idm-adv-section {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-top: 4px;
+  border-top: 1px solid var(--idm-border-subtle);
+}
+
+/* Classic 1-line Desktop Checkbox Row (replaces bulky 60px .toggle-card boxes) */
+.idm-check-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 2px;
+  font-size: 12.5px;
+  color: var(--idm-text);
+  cursor: pointer;
+  user-select: none;
+}
+
+.idm-check-row input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--idm-accent);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.idm-settings-sep {
+  height: 1px;
+  background: var(--idm-border-subtle);
+  margin: 4px 0;
+}
+
+.idm-settings-row-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+/* Crisp Classic IDM Modals (Override 24px Liquid Glass .modal-panel) */
+.modal-backdrop {
+  background: rgba(15, 23, 42, 0.36);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.modal-panel {
+  border-radius: 6px;
+  background: var(--idm-bg);
+  border: 1px solid var(--idm-border);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.22);
+  color: var(--idm-text);
+}
+
+.modal-header {
+  height: 36px;
+  min-height: 36px;
+  padding: 0 12px;
+  background: var(--idm-toolbar-bg);
+  border-bottom: 1px solid var(--idm-border);
+  border-radius: 6px 6px 0 0;
+}
+
+.modal-title {
+  font-size: 13px;
+  font-weight: 600;
+  gap: 7px;
+  color: var(--idm-text);
+}
+
+.modal-body {
+  padding: 12px 14px;
+  gap: 10px;
+  background: var(--idm-bg);
+}
+
+.modal-footer {
+  padding: 8px 12px;
+  gap: 8px;
+  background: var(--idm-toolbar-bg);
+  border-top: 1px solid var(--idm-border);
+  border-radius: 0 0 6px 6px;
+}
+
+.idm-settings-dialog {
+  max-width: 580px !important;
+}
+
+.idm-settings-body {
+  min-height: 245px;
+  max-height: 390px;
+  overflow-y: auto;
+}
+
+.idm-settings-dialog .settings-group {
+  gap: 8px;
+}
+
+/* Crisp Rectangular Inputs, Selects & Buttons */
+.form-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--idm-text-muted);
+}
+
+.form-input,
+.form-select {
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 4px;
+  font-size: 12.5px;
+  background: var(--idm-surface);
+  border: 1px solid var(--idm-border);
+  color: var(--idm-text);
+}
+
+.form-textarea {
+  border-radius: 4px;
+  font-size: 12.5px;
+  background: var(--idm-surface);
+  border: 1px solid var(--idm-border);
+  color: var(--idm-text);
+}
+
+.form-input:focus,
+.form-select:focus,
+.form-textarea:focus {
+  border-color: var(--idm-accent);
+  box-shadow: 0 0 0 2px rgba(0, 103, 192, 0.16);
+}
+
+.btn {
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 4px;
+  font-size: 12.5px;
+  font-weight: 500;
+  background: var(--idm-surface);
+  border: 1px solid var(--idm-border);
+  color: var(--idm-text);
+  box-shadow: none;
+}
+
+.btn:hover:not(:disabled) {
+  background: var(--idm-row-hover);
+  border-color: var(--idm-accent);
+}
+
+.btn-primary {
+  background: var(--idm-accent);
+  border-color: var(--idm-accent);
+  color: #ffffff;
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: #0056a3;
+  border-color: #0056a3;
+  color: #ffffff;
+}
+
+.btn-danger {
+  background: #d13438;
+  border-color: #d13438;
+  color: #ffffff;
+}
+
+.btn-danger:hover:not(:disabled) {
+  background: #b52428;
+  border-color: #b52428;
+}
+
+.kv-card {
+  border-radius: 5px;
+  padding: 10px 12px;
+  background: var(--idm-sidebar-bg);
+  border: 1px solid var(--idm-border-subtle);
+}
+
+.idm-auth-toggle {
+  color: var(--idm-text-muted);
+}
+
+.idm-auth-toggle:hover {
+  color: var(--idm-accent);
+}
+
+.idm-auth-fields {
+  border-radius: 4px;
+  background: var(--idm-sidebar-bg);
+  border: 1px solid var(--idm-border-subtle);
+}
+
+/* Crisp Classic IDM Sidebar & Table Density */
+.idm-tree-item {
+  min-height: 26px;
+  padding: 4px 8px;
+  border-radius: 4px;
+  font-size: 12.5px;
+}
+
+.idm-tree-item.indent {
+  padding-left: 22px;
+}
+
+.idm-table tbody td {
+  height: 28px;
+  padding: 3px 8px;
+  font-size: 12.5px;
+  border-bottom: 1px solid var(--idm-border-subtle);
+}
+
+.idm-table tbody tr.selected {
+  background: var(--idm-row-selected);
+}
+
+/* Flat Crisp TurboCopy Panel (Zero Liquid Glass Hero Bloat) */
+.turbo-panel {
+  padding: 12px 14px;
+  gap: 10px;
+  background: var(--idm-bg);
+  overflow-y: auto;
+}
+
+.turbo-hero {
+  border-radius: 5px;
+  padding: 8px 12px;
+  background: var(--idm-toolbar-bg);
+  border: 1px solid var(--idm-border);
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.turbo-hero .brand-mark {
+  width: 26px;
+  height: 26px;
+  border-radius: 5px;
+  box-shadow: none;
+}
+
+.turbo-hero-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--idm-text);
+}
+
+.turbo-card {
+  border-radius: 5px;
+  padding: 12px;
+  background: var(--idm-surface);
+  border: 1px solid var(--idm-border);
+  box-shadow: none;
+}
+
+.mode-grid {
+  gap: 6px;
+}
+
+.mode-card {
+  padding: 6px 8px;
+  border-radius: 4px;
+  background: var(--idm-bg);
+  border: 1px solid var(--idm-border);
+}
+
+.mode-card.active {
+  background: var(--idm-row-selected);
+  border-color: var(--idm-accent);
+  color: var(--idm-accent);
+}
+
+.turbo-form-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 4px;
+}
+
+/* Clean Flat Desktop Toasts & Clipboard Banner */
+.toast,
+.clipboard-pill {
+  border-radius: 5px;
+  background: var(--idm-surface);
+  border: 1px solid var(--idm-border);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.16);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  color: var(--idm-text);
+}
+
+
 
 

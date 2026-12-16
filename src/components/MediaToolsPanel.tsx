@@ -19,6 +19,7 @@ import {
   Wrench,
 } from "lucide-react";
 import type { AddDownloadRequest, MediaToolsStatus } from "../types";
+import type { TranslationKey } from "../i18n";
 import {
   checkMediaTools,
   compressVideo,
@@ -45,6 +46,7 @@ interface MediaToolsPanelProps {
   cookieSource?: string;
   onQueueRequests: (requests: AddDownloadRequest[]) => Promise<void>;
   onNotify: (text: string, tone?: "info" | "success" | "warning" | "error") => void;
+  t: (key: TranslationKey) => string;
 }
 
 type MediaToolsTab =
@@ -106,6 +108,7 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
   cookieSource,
   onQueueRequests,
   onNotify,
+  t,
 }) => {
   const [tab, setTab] = useState<MediaToolsTab>("converter");
   const [toolsStatus, setToolsStatus] = useState<MediaToolsStatus | null>(null);
@@ -344,7 +347,7 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
           className={`idm-tab-btn ${tab === "converter" ? "active" : ""}`}
           onClick={() => setTab("converter")}
         >
-          <Scissors size={13} /> Convert
+          <Scissors size={13} /> {t("mediaTabConvert")}
         </button>
         <button
           type="button"
@@ -353,7 +356,7 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
           className={`idm-tab-btn ${tab === "merge" ? "active" : ""}`}
           onClick={() => setTab("merge")}
         >
-          <Combine size={13} /> Merge &amp; Compress
+          <Combine size={13} /> {t("mediaTabMerge")}
         </button>
         <button
           type="button"
@@ -362,7 +365,7 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
           className={`idm-tab-btn ${tab === "audio" ? "active" : ""}`}
           onClick={() => setTab("audio")}
         >
-          <Volume2 size={13} /> Audio &amp; TTS
+          <Volume2 size={13} /> {t("mediaTabAudio")}
         </button>
         <button
           type="button"
@@ -371,7 +374,7 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
           className={`idm-tab-btn ${tab === "subtitles" ? "active" : ""}`}
           onClick={() => setTab("subtitles")}
         >
-          <Subtitles size={13} /> Subtitles
+          <Subtitles size={13} /> {t("mediaTabSubtitles")}
         </button>
         <button
           type="button"
@@ -380,7 +383,7 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
           className={`idm-tab-btn ${tab === "channel" ? "active" : ""}`}
           onClick={() => setTab("channel")}
         >
-          <ListVideo size={13} /> Channel / Playlist
+          <ListVideo size={13} /> {t("mediaTabChannel")}
         </button>
         <button
           type="button"
@@ -389,7 +392,7 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
           className={`idm-tab-btn ${tab === "inspector" ? "active" : ""}`}
           onClick={() => setTab("inspector")}
         >
-          <Info size={13} /> Inspector &amp; Frame
+          <Info size={13} /> {t("mediaTabInspector")}
         </button>
       </div>
 

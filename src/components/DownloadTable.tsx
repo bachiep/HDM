@@ -27,7 +27,6 @@ import {
   getItemProgressPercent,
   normalizeCategory,
 } from "../lib/format";
-import { ChunkBar } from "./ChunkBar";
 
 interface DownloadTableProps {
   items: DownloadItem[];
@@ -141,11 +140,6 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
 
   const sortArrow = (col: typeof sortCol) =>
     sortCol === col ? (sortDir === "asc" ? " ▲" : " ▼") : "";
-
-  const selectedItem = sortedItems.find((i) => i.id === selectedId) ?? null;
-  const showStrip =
-    selectedItem !== null &&
-    (selectedItem.status === "downloading" || selectedItem.status === "verifying");
 
   const statusText = (item: DownloadItem): string => {
     const pct = getItemProgressPercent(item);
@@ -287,108 +281,6 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
         </table>
       </div>
 
-      {/* Show IDM Segment & Action Strip only while actively downloading or when inspecting */}
-      {showStrip && selectedItem && (
-        <div className="idm-detail-strip">
-          <div className="idm-detail-top">
-            <div className="idm-detail-meta">
-              <strong className="idm-detail-name">{selectedItem.filename}</strong>
-              <span className="idm-detail-url" title={selectedItem.url}>
-                {selectedItem.url}
-              </span>
-            </div>
-            <div className="idm-detail-actions">
-              {selectedItem.status === "downloading" ? (
-                <button
-                  type="button"
-                  className="idm-mini-btn"
-                  onClick={() => onPause(selectedItem.id)}
-                >
-                  <Pause size={13} /> {t("actionPause")}
-                </button>
-              ) : selectedItem.status !== "completed" ? (
-                <button
-                  type="button"
-                  className="idm-mini-btn primary"
-                  onClick={() => onResume(selectedItem.id)}
-                >
-                  <Play size={13} /> {t("actionResume")}
-                </button>
-              ) : null}
-
-              {selectedItem.status === "completed" && (
-                <button
-                  type="button"
-                  className="idm-mini-btn primary"
-                  onClick={() => onOpenFile(selectedItem.id)}
-                >
-                  <ExternalLink size={13} /> {t("actionOpenFile")}
-                </button>
-              )}
-
-              <button
-                type="button"
-                className="idm-mini-btn"
-                onClick={() => onOpenFolder(selectedItem.id)}
-              >
-                <FolderOpen size={13} /> {t("actionOpenFolder")}
-              </button>
-
-              {(selectedItem.status === "paused" || selectedItem.status === "error") && (
-                <button
-                  type="button"
-                  className="idm-mini-btn"
-                  onClick={() => onRequestRefreshLink(selectedItem)}
-                >
-                  <RefreshCw size={13} /> {t("actionRefreshLink")}
-                </button>
-              )}
-
-              {selectedItem.status === "completed" && (
-                <button
-                  type="button"
-                  className="idm-mini-btn"
-                  disabled={verifyingId === selectedItem.id}
-                  onClick={() => onVerifyHash(selectedItem.id)}
-                >
-                  <ShieldCheck size={13} />{" "}
-                  {verifyingId === selectedItem.id ? t("verifyingNow") : t("actionVerifyHash")}
-                </button>
-              )}
-
-              <button
-                type="button"
-                className="idm-mini-btn danger"
-                onClick={() => onRequestDelete(selectedItem)}
-              >
-                <Trash2 size={13} /> {t("actionDelete")}
-              </button>
-            </div>
-          </div>
-
-          <div className="idm-detail-chunks">
-            <ChunkBar
-              chunks={selectedItem.chunks}
-              itemStatus={selectedItem.status}
-              overallPercent={getItemProgressPercent(selectedItem)}
-              segmentLabel={t("segments")}
-              segmented={selectedItem.segmented}
-            />
-            {selectedItem.sha256 && (
-              <div className="idm-hash-line tnum">
-                <span>SHA-256: {selectedItem.sha256}</span>
-                {selectedItem.hashMatched === true && (
-                  <span className="hash-ok-tag">{t("hashMatch")}</span>
-                )}
-                {selectedItem.hashMatched === false && (
-                  <span className="hash-bad-tag">{t("hashMismatch")}</span>
-                )}
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
       {/* Right-click context menu */}
       {ctxMenu && (
         <div
@@ -481,12 +373,14 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
           {ctxMenu.item.status === "completed" && (
             <button
               type="button"
+              disabled={verifyingId === ctxMenu.item.id}
               onClick={() => {
                 onVerifyHash(ctxMenu.item.id);
                 setCtxMenu(null);
               }}
             >
-              <ShieldCheck size={14} /> {t("actionVerifyHash")}
+              <ShieldCheck size={14} />{" "}
+              {verifyingId === ctxMenu.item.id ? t("verifyingNow") : t("actionVerifyHash")}
             </button>
           )}
 

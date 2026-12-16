@@ -2,27 +2,21 @@
 
 const I18N = {
   en: {
-    subtitle: "Hyper Download Manager",
-    statusConnected: "HDM Connected",
+    statusConnected: "Connected",
     statusConnecting: "Connecting...",
-    statusDisconnected: "HDM Offline",
-    statusConnectedBadge: "Connected",
-    statusConnectingBadge: "Connecting",
-    statusOfflineBadge: "Offline",
+    statusDisconnected: "Ready (Standby)",
     autoInterceptTitle: "Auto-intercept downloads",
-    showVideoButtonTitle: "Show video download button on hover",
+    altBypassHint: "Hold Alt to bypass",
+    showVideoButtonTitle: "Video button on hover",
     openHdm: "Open HDM",
     openingHdm: "Opening HDM...",
   },
   vi: {
-    subtitle: "Trình Tải Nhanh Siêu Tốc",
-    statusConnected: "Đã kết nối HDM",
+    statusConnected: "Đã kết nối",
     statusConnecting: "Đang kết nối...",
-    statusDisconnected: "HDM ngoại tuyến",
-    statusConnectedBadge: "Đã kết nối",
-    statusConnectingBadge: "Đang nối",
-    statusOfflineBadge: "Ngoại tuyến",
+    statusDisconnected: "Sẵn sàng (Chờ)",
     autoInterceptTitle: "Tự động bắt liên kết tải",
+    altBypassHint: "Giữ Alt để tạm bỏ qua",
     showVideoButtonTitle: "Hiện nút tải video khi di chuột",
     openHdm: "Mở HDM",
     openingHdm: "Đang mở HDM...",
@@ -37,7 +31,6 @@ const el = {
   langViBtn: document.getElementById("langViBtn"),
   statusDot: document.getElementById("statusDot"),
   statusLabel: document.getElementById("statusLabel"),
-  statusBadge: document.getElementById("statusBadge"),
   autoInterceptToggle: document.getElementById("autoInterceptToggle"),
   showVideoButtonToggle: document.getElementById("showVideoButtonToggle"),
   openHdmBtn: document.getElementById("openHdmBtn"),
@@ -75,20 +68,13 @@ function renderConnectionStatus(state) {
   }
 
   let label = t("statusDisconnected");
-  let badge = t("statusOfflineBadge");
   if (normalized === "connected") {
     label = t("statusConnected");
-    badge = t("statusConnectedBadge");
   } else if (normalized === "connecting") {
     label = t("statusConnecting");
-    badge = t("statusConnectingBadge");
   }
 
   if (el.statusLabel) el.statusLabel.textContent = label;
-  if (el.statusBadge) {
-    el.statusBadge.textContent = badge;
-    el.statusBadge.className = `status-badge ${normalized}`;
-  }
 }
 
 function hydrateState(state) {

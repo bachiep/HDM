@@ -50,7 +50,7 @@ pub fn prewarm_confirm_standby(app: &AppHandle) {
     let url = WebviewUrl::App("index.html?window=confirm-pool".into());
     let built = WebviewWindowBuilder::new(app, &label, url)
         .title("Download File Info")
-        .inner_size(560.0, 365.0)
+        .inner_size(540.0, 296.0)
         .resizable(false)
         .maximizable(false)
         .visible(false)
@@ -111,7 +111,7 @@ pub async fn spawn_confirm_window(
     let payload_for_emit = payload.clone();
     let is_media = payload.is_media;
     let prompt_id = state.pending_prompts.insert(payload).await;
-    let target_height = if is_media { 475.0 } else { 365.0 };
+    let target_height = if is_media { 348.0 } else { 296.0 };
 
     // 3. Fast path: activate pre-warmed standby WebView2 window (< 30ms).
     if let Some(standby_label) = state.pending_prompts.take_ready_standby() {
@@ -131,7 +131,7 @@ pub async fn spawn_confirm_window(
                     "settings": settings,
                 }),
             );
-            let _ = w.set_size(tauri::LogicalSize::new(560.0, target_height));
+            let _ = w.set_size(tauri::LogicalSize::new(540.0, target_height));
             let _ = w.center();
             let _ = w.unminimize();
             let _ = w.set_always_on_top(true);
@@ -158,7 +158,7 @@ pub async fn spawn_confirm_window(
 
     let built = WebviewWindowBuilder::new(app, &label, url)
         .title("Download File Info")
-        .inner_size(560.0, target_height)
+        .inner_size(540.0, target_height)
         .resizable(false)
         .maximizable(false)
         .center()

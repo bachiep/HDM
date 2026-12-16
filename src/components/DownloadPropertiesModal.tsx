@@ -81,8 +81,8 @@ export const DownloadPropertiesModal: React.FC<DownloadPropertiesModalProps> = (
       >
         <div className="modal-header">
           <h2 id="props-modal-title" className="modal-title">
-            <FileText size={17} />
-            <span>Properties &amp; Checksum</span>
+            <FileText size={15} />
+            <span>{t("propsModalTitle")}</span>
           </h2>
           <button
             type="button"
@@ -90,14 +90,14 @@ export const DownloadPropertiesModal: React.FC<DownloadPropertiesModalProps> = (
             onClick={onClose}
             aria-label={t("cancel")}
           >
-            <X size={16} />
+            <X size={15} />
           </button>
         </div>
 
         <div className="modal-body">
           <div className="kv-card">
             <div className="kv-row">
-              <span className="kv-label">File</span>
+              <span className="kv-label">{t("fieldFile")}</span>
               <strong className="kv-value">{item.filename}</strong>
             </div>
 

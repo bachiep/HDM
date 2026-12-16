@@ -1,7 +1,10 @@
 "use strict";
 
-const DEFAULT_EXTENSIONS =
+const LEGACY_DEFAULT_EXTENSIONS =
   ".zip,.rar,.7z,.tar,.gz,.exe,.msi,.dmg,.iso,.img,.mp4,.mkv,.webm,.avi,.mov,.mp3,.flac,.wav,.pdf,.docx,.xlsx,.pptx,.apk";
+
+const DEFAULT_EXTENSIONS =
+  ".zip,.rar,.7z,.tar,.gz,.bz2,.xz,.zst,.cab,.exe,.msi,.msix,.appx,.dmg,.pkg,.deb,.rpm,.iso,.img,.vhd,.vhdx,.ova,.bin,.torrent,.mp4,.mkv,.webm,.avi,.mov,.ts,.mp3,.m4a,.flac,.wav,.opus,.ogg,.pdf,.epub,.docx,.xlsx,.pptx,.apk";
 
 const DEFAULT_CONFIG = {
   wsPort: 45890,
@@ -100,7 +103,35 @@ function sanitizePort(port) {
   return num;
 }
 
+function extractFilenameFromQueryParams(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== "string") return "";
+  try {
+    const u = new URL(rawUrl);
+    for (const key of ["response-content-disposition", "rscd"]) {
+      const val = u.searchParams.get(key);
+      if (val) {
+        const disp = parseContentDisposition(val);
+        if (disp.filename) return disp.filename;
+      }
+    }
+    for (const key of ["filename", "file", "name"]) {
+      const val = u.searchParams.get(key);
+      if (val) {
+        const clean = val.trim().split(/[\\/]/).pop().trim().slice(0, 180);
+        if (clean && /\.[a-z0-9]{1,8}$/i.test(clean)) {
+          return clean;
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return "";
+}
+
 function extractFilenameFromUrl(rawUrl) {
+  const fromQuery = extractFilenameFromQueryParams(rawUrl);
+  if (fromQuery) return fromQuery;
   try {
     const u = new URL(rawUrl);
     const parts = u.pathname.split("/").filter(Boolean);
@@ -225,17 +256,26 @@ function isGoogleDriveUrl(rawUrl) {
   }
 }
 
-function matchesInterceptExtension(url, filename) {
+function matchesInterceptExtension(url, filename, originalUrl = "") {
   const exts = parseExtensionList(config.interceptExtensions);
   if (exts.length === 0) return false;
 
   const candidates = [];
   if (filename) candidates.push(filename.toLowerCase());
-  try {
-    const u = new URL(url);
-    candidates.push(u.pathname.toLowerCase());
-  } catch {
-    // ignore
+  const addUrlCandidates = (raw) => {
+    if (!raw) return;
+    try {
+      const u = new URL(raw);
+      candidates.push(u.pathname.toLowerCase());
+    } catch {
+      // ignore
+    }
+    const qName = extractFilenameFromQueryParams(raw);
+    if (qName) candidates.push(qName.toLowerCase());
+  };
+  addUrlCandidates(url);
+  if (originalUrl && originalUrl !== url) {
+    addUrlCandidates(originalUrl);
   }
 
   return candidates.some((candidate) =>
@@ -398,7 +438,10 @@ async function connectWebSocket({ skipPing = false } = {}) {
       const bridge = await isDesktopBridgeRunning();
       if (bridge.status === "stopped") {
         setConnectionState("disconnected", "");
-        scheduleNativePoll(10000);
+        return;
+      }
+      if (bridge.status === "unavailable" && reconnectAttempts > 0) {
+        setConnectionState("disconnected", "");
         return;
       }
     }
@@ -673,7 +716,7 @@ function sendViaNativeHost(payload, { reconnectWs = true, timeoutMs = 8000 } = {
   const handleSuccess = (resp) => {
     if (reconnectWs && payload?.action !== "ping") {
       reconnectAttempts = 0;
-      setTimeout(() => connectWebSocket({ skipPing: true }), 400);
+      setTimeout(() => connectWebSocket(), 650);
     }
     return { ok: true, via: "native", ...resp };
   };
@@ -868,9 +911,14 @@ function sendAllTabMedia(tabId, referrer = "", pageTitle = "") {
 
 async function loadConfig() {
   const stored = await chrome.storage.local.get(Object.keys(DEFAULT_CONFIG));
+  const rawExts =
+    !stored.interceptExtensions || stored.interceptExtensions === LEGACY_DEFAULT_EXTENSIONS
+      ? DEFAULT_EXTENSIONS
+      : stored.interceptExtensions;
   config = {
     ...DEFAULT_CONFIG,
     ...stored,
+    interceptExtensions: rawExts,
     autoIntercept: stored.autoIntercept !== false,
     showVideoButton: stored.showVideoButton !== false,
     wsPort: sanitizePort(stored.wsPort ?? DEFAULT_CONFIG.wsPort),
@@ -1149,8 +1197,13 @@ function isBinaryArchiveOrMediaMime(mime) {
     m.startsWith("application/x-msdownload") ||
     m.startsWith("application/x-msi") ||
     m.startsWith("application/x-iso") ||
+    m.startsWith("application/x-cd-image") ||
+    m.startsWith("application/x-raw-disk-image") ||
     m.startsWith("application/x-apple-diskimage") ||
     m.startsWith("application/vnd.android.package-archive") ||
+    m.startsWith("application/vnd.debian.binary-package") ||
+    m.startsWith("application/x-rpm") ||
+    m.startsWith("application/epub+zip") ||
     m.startsWith("application/vnd.microsoft") ||
     m.startsWith("application/octet-stream") ||
     m.startsWith("application/x-bittorrent") ||
@@ -1259,7 +1312,12 @@ function tryInterceptBrowserDownload(downloadItem, resolvedFilename, options = {
     extractFilenameFromUrl(targetUrl)
   ).trim();
 
-  const itemSize = typeof downloadItem.fileSize === "number" ? downloadItem.fileSize : -1;
+  const itemSize =
+    typeof downloadItem.totalBytes === "number" && downloadItem.totalBytes > 0
+      ? downloadItem.totalBytes
+      : typeof downloadItem.fileSize === "number" && downloadItem.fileSize > 0
+        ? downloadItem.fileSize
+        : -1;
   const effectiveSize =
     itemSize > 0
       ? itemSize
@@ -1268,24 +1326,42 @@ function tryInterceptBrowserDownload(downloadItem, resolvedFilename, options = {
         : -1;
   const effectiveMime = String(downloadItem.mime || meta?.contentType || "").toLowerCase();
 
+  const isSpecificArchiveOrAppMime =
+    isBinaryArchiveOrMediaMime(effectiveMime) &&
+    !effectiveMime.startsWith("application/octet-stream") &&
+    !effectiveMime.startsWith("application/pdf");
+
   if (phase === "created") {
-    const hasUrlPathExt = matchesInterceptExtension(targetUrl, "");
+    const hasUrlPathExt = matchesInterceptExtension(targetUrl, "", downloadItem.url);
     const isDirectGDrive =
       isDirectGDriveDownloadUrl(targetUrl) ||
       isDirectGDriveDownloadUrl(downloadItem.url);
     const hasMetaMatch =
       matchesCachedMetadata(meta) ||
-      Boolean(meta?.filename && matchesInterceptExtension(targetUrl, meta.filename));
+      Boolean(
+        meta?.filename &&
+          matchesInterceptExtension(targetUrl, meta.filename, downloadItem.url)
+      );
+    const isImmediateOctetBinary =
+      effectiveMime.startsWith("application/octet-stream") &&
+      (effectiveSize >= 256 * 1024 || Boolean(meta?.isAttachment));
+    const isImmediateLargeBinary =
+      !isWebDocumentMime(effectiveMime) &&
+      effectiveMime !== "" &&
+      effectiveSize >= 1024 * 1024;
 
-    if (!hasUrlPathExt && !isDirectGDrive && !hasMetaMatch) {
+    if (
+      !hasUrlPathExt &&
+      !isDirectGDrive &&
+      !hasMetaMatch &&
+      !isSpecificArchiveOrAppMime &&
+      !isImmediateOctetBinary &&
+      !isImmediateLargeBinary
+    ) {
       return false;
     }
   } else {
-    const hasKnownExt = matchesInterceptExtension(targetUrl, filename);
-    const isSpecificArchiveOrAppMime =
-      isBinaryArchiveOrMediaMime(effectiveMime) &&
-      !effectiveMime.startsWith("application/octet-stream") &&
-      !effectiveMime.startsWith("application/pdf");
+    const hasKnownExt = matchesInterceptExtension(targetUrl, filename, downloadItem.url);
     const isGenericBinaryLarge =
       (effectiveMime.startsWith("application/octet-stream") ||
         effectiveMime.startsWith("application/pdf")) &&
@@ -1455,6 +1531,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "get_state") {
+    if (connectionState === "disconnected") {
+      void connectWebSocket();
+    }
     chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
       const activeTab = tabs && tabs[0];
       const tabId = activeTab ? activeTab.id : -1;
@@ -1742,6 +1821,9 @@ if (typeof globalThis !== "undefined") {
     interceptedDownloadIds,
     recentInterceptedUrls,
     parseContentDisposition,
+    extractFilenameFromQueryParams,
+    extractFilenameFromUrl,
+    matchesInterceptExtension,
     setCachedResponseMetadata,
     getCachedResponseMetadata,
     handleHeadersReceivedDetails,

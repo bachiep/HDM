@@ -672,6 +672,7 @@ export const App: React.FC = () => {
             cookieSource={settings.cookieSource}
             onQueueRequests={handleBatchImport}
             onNotify={pushToast}
+            t={t}
           />
         ) : (
           <DownloadTable

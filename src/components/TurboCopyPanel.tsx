@@ -193,11 +193,11 @@ export const TurboCopyPanel: React.FC<TurboCopyPanelProps> = ({
 
   return (
     <div className="turbo-panel">
-      {/* Header Banner (Liquid Glass Functional Header) */}
-      <div className="turbo-hero liquid-glass">
+      {/* Clean Desktop Header */}
+      <div className="turbo-hero">
         <div className="turbo-hero-left">
           <div className="brand-mark" aria-hidden="true">
-            <Zap size={18} strokeWidth={2.4} />
+            <Zap size={15} strokeWidth={2.2} />
           </div>
           <div>
             <h1 className="turbo-hero-title">{t("turboTitle")}</h1>
@@ -209,7 +209,7 @@ export const TurboCopyPanel: React.FC<TurboCopyPanelProps> = ({
           onClick={handleBenchmark}
           disabled={benchRunning}
         >
-          <Gauge size={15} />
+          <Gauge size={14} />
           <span>{benchRunning ? t("turboBenchRunning") : t("turboBenchRun")}</span>
         </button>
       </div>
@@ -282,27 +282,21 @@ export const TurboCopyPanel: React.FC<TurboCopyPanelProps> = ({
           </div>
 
           <div className="turbo-form-footer">
-            <div className="toggle-card" style={{ flex: 1 }}>
-              <div className="toggle-info">
-                <span className="toggle-title">{t("turboVerifyHash")}</span>
-              </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={verifyHash}
-                className={`switch ${verifyHash ? "on" : ""}`}
-                onClick={() => setVerifyHash((v) => !v)}
-              >
-                <span className="switch-knob" />
-              </button>
-            </div>
+            <label className="idm-check-row">
+              <input
+                type="checkbox"
+                checked={verifyHash}
+                onChange={(e) => setVerifyHash(e.target.checked)}
+              />
+              <span>{t("turboVerifyHash")}</span>
+            </label>
 
             <button
               type="submit"
               className="btn btn-primary turbo-start-btn"
               disabled={starting}
             >
-              <Play size={15} />
+              <Play size={14} />
               <span>{t("turboStart")}</span>
             </button>
           </div>
