@@ -3,17 +3,17 @@
 </p>
 
 <p align="center">
-  <strong>Hyper Download Manager (HDM) v2.9.0</strong> — A clean, instant, open-source multi-connection download manager, Pro Media Studio, and adaptive small-file transfer accelerator built with <strong>Rust</strong>, <strong>Tauri v2</strong>, and <strong>React + TypeScript</strong>.
+  <strong>Hyper Download Manager (HDM) v3.0.0</strong> — A clean, instant, open-source multi-connection download manager, Pro Media Studio, and adaptive small-file transfer accelerator built with <strong>Rust</strong>, <strong>Tauri v2</strong>, and <strong>React + TypeScript</strong>.
 </p>
 
 ---
 
-## Highlights (v2.9.0)
+## Highlights (v3.0.0)
 
 - **Instant `0 ms` Browser Takeover & `< 30 ms` Pre-Warmed IDM Dialogs (`background.js`, `native_host.rs`, `prompts.rs`)**:
   - **Synchronous `0 ms` Interception**: Suppresses the Edge/Chrome downloads bubble (`downloads.ui`), cancels and erases browser downloads on the first tick before any `await`, captures `totalBytes` + `webRequest` LRU headers (`Content-Length`, `Content-Type`, RFC 5987 `Content-Disposition`), parses S3 / Cloudflare R2 / ZeroFS signed query-param filenames (`response-content-disposition`, `rscd`, `filename`) and 302 redirects, forwards session cookies (`chrome.cookies.getAll`), and supports `Alt+Click` 3-second bypass.
   - **Pre-Warmed Standby Window & Persistent Native Host Bridge**: Keeps a hidden `confirm-pool-*` WebView2 dialog ready for `< 30 ms` pop-up without flashing the main window; `hdm.exe --native-host` uses `35 ms` cold-wake polling and a persistent authenticated WebSocket connection (`CachedBridgeWs`) with automatic token-sync retry.
-  - **1:1 Classic IDM Clean UI**: Compact 4-field **Download File Info (`540×296` / `540×348` for media)** with collapsible **Advanced options**, **Download Progress (`560×460` / `560×285`)** with formatted per-connection byte progress, **Download Complete (`560×255`)**, **5-Tab Options** dialog, zero-noise Sidebar tree, Light-by-default + Dark theme, flat `256px` Extension popup, and 8-language localization aligned with `idm_vn.lng`.
+  - **1:1 Classic IDM Clean UI**: Compact 4-field **Download File Info (`540×296` / `540×348` for media)** with collapsible **Advanced options**, **Download Progress (`560×460` / `560×285`)** with formatted per-connection byte progress, **Download Complete (`560×255`)**, **5-Tab Options** dialog, direct **`Ctrl+V` / Drag-and-Drop URL & `.txt`/`.ef2` capture**, zero-noise Sidebar tree, Light-by-default + Dark theme, flat `256px` Extension popup, and 8-language localization (including live-synced Windows System Tray) aligned with `idm_vn.lng`.
 
 - **High-Throughput Rust Engine (`engine.rs`, `gdrive.rs`, `ytdlp.rs`)**:
   - **HTTP/1.1 & HTTP/2 Adaptive-Window 8–32 Connection Engine**: Enabled with `.tcp_nodelay(true)`, `.tcp_keepalive(30s)`, `.http2_adaptive_window(true)`, dynamic work-stealing (`StealBoard`), 1.5s sliding-window speed/ETA, per-chunk exponential-backoff auto-retry (`429/500/502/503/504`), Windows disk-space pre-check (`GetDiskFreeSpaceExW`), HTML login-trap warning banner, and single-broadcast 250ms WebView2 IPC.
@@ -77,7 +77,7 @@
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────┐
-│                    HDM Desktop App v2.9.0 (Tauri v2)                    │
+│                    HDM Desktop App v3.0.0 (Tauri v2)                    │
 ├───────────────────────────────────┬─────────────────────────────────────┤
 │   Frontend (React + TypeScript)   │      Backend (Rust + Tokio)         │
 │  • Classic IDM Clean UI & 5-Tab   │  • engine.rs: HTTP/2 Range/Retry/EF2│
@@ -94,7 +94,7 @@
                                                        │ ws://127.0.0.1:45890
                                                        │ Origin Check + 64-hex Auth
                                     ┌──────────────────┴──────────────────┐
-                                    │ Chrome / Edge MV3 Extension v2.9.0  │
+                                    │ Chrome / Edge MV3 Extension v3.0.0  │
                                     │ • 0ms Takeover + Cookies + Alt    │
                                     │ • Signed-CDN / R2 / S3 + 302 Match│
                                     │ • SPA Video Button + HLS/DASH     │

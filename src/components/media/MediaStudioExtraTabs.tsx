@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import type {
   AddDownloadRequest,
+  Language,
   LocalMediaInfo,
   PlaylistEntry,
 } from "../../types";
@@ -60,7 +61,10 @@ const MEDIA_FILTERS = [
   },
 ];
 
-export const OutputFileBanner: React.FC<{ path: string }> = ({ path }) => (
+export const OutputFileBanner: React.FC<{ path: string; language?: Language }> = ({
+  path,
+  language,
+}) => (
   <div className="media-tool-success">
     <CheckCircle2 size={14} style={{ flexShrink: 0 }} />
     <span className="kv-mono" style={{ flex: 1 }}>
@@ -71,7 +75,7 @@ export const OutputFileBanner: React.FC<{ path: string }> = ({ path }) => (
       className="idm-mini-btn"
       onClick={() => void openFileFolder(path)}
     >
-      <FolderOpen size={12} /> Open Folder
+      <FolderOpen size={12} /> {language === "vi" ? "Mở thư mục" : "Open Folder"}
     </button>
   </div>
 );
@@ -80,8 +84,10 @@ export const OutputFileBanner: React.FC<{ path: string }> = ({ path }) => (
 
 export const AudioTtsTab: React.FC<{
   defaultSaveDir: string;
+  language?: Language;
   onNotify: (text: string, tone?: "info" | "success" | "warning" | "error") => void;
-}> = ({ defaultSaveDir, onNotify }) => {
+}> = ({ defaultSaveDir, language, onNotify }) => {
+  const L = (en: string, vi: string) => (language === "vi" ? vi : en);
   const [audioInput, setAudioInput] = useState("");
   const [audioAction, setAudioAction] = useState<"normalize" | "gain" | "mute_video">(
     "normalize"
@@ -172,7 +178,7 @@ export const AudioTtsTab: React.FC<{
       <form className="media-tool-card" onSubmit={handleProcessAudio}>
         <div className="media-tool-card-title">
           <Volume2 size={14} />
-          <span>Audio Processor (Normalize / Gain / Mute Video)</span>
+          <span>{L("Audio Processor (Normalize / Gain / Mute Video)", "Xử lý âm thanh (Chuẩn hóa / Tăng giảm dB / Tắt tiếng Video)")}</span>
         </div>
 
         <div className="idm-confirm-row">
@@ -290,7 +296,7 @@ export const AudioTtsTab: React.FC<{
       <form className="media-tool-card" onSubmit={handleGenerateTts}>
         <div className="media-tool-card-title">
           <Mic size={14} />
-          <span>Offline Text-to-Speech (Windows SAPI)</span>
+          <span>{L("Offline Text-to-Speech (Windows SAPI)", "Chuyển văn bản thành giọng nói (Windows TTS)")}</span>
         </div>
 
         <div className="idm-confirm-row">
@@ -407,8 +413,10 @@ export const AudioTtsTab: React.FC<{
 export const SubtitlesStudioTab: React.FC<{
   defaultSaveDir: string;
   cookieSource?: string;
+  language?: Language;
   onNotify: (text: string, tone?: "info" | "success" | "warning" | "error") => void;
-}> = ({ defaultSaveDir, cookieSource, onNotify }) => {
+}> = ({ defaultSaveDir, cookieSource, language, onNotify }) => {
+  const L = (en: string, vi: string) => (language === "vi" ? vi : en);
   const [subUrl, setSubUrl] = useState("");
   const [subLang, setSubLang] = useState("vi");
   const [subFormat, setSubFormat] = useState("srt");
@@ -504,7 +512,7 @@ export const SubtitlesStudioTab: React.FC<{
       <form className="media-tool-card" onSubmit={handleDownloadSubtitles}>
         <div className="media-tool-card-title">
           <Subtitles size={14} />
-          <span>Download Subtitles Only</span>
+          <span>{L("Download Subtitles Only", "Tải phụ đề rời")}</span>
         </div>
 
         <div className="idm-confirm-row">
@@ -600,7 +608,7 @@ export const SubtitlesStudioTab: React.FC<{
       <form className="media-tool-card" onSubmit={handleConvertSubtitle}>
         <div className="media-tool-card-title">
           <FileCode2 size={14} />
-          <span>Instant Subtitle Converter (SRT ↔ VTT ↔ TXT)</span>
+          <span>{L("Instant Subtitle Converter (SRT ↔ VTT ↔ TXT)", "Chuyển đổi định dạng phụ đề (SRT ↔ VTT ↔ TXT)")}</span>
         </div>
 
         <div className="input-with-btn">
@@ -647,7 +655,7 @@ export const SubtitlesStudioTab: React.FC<{
       <form className="media-tool-card" onSubmit={handleBurnSubtitles}>
         <div className="media-tool-card-title">
           <Film size={14} />
-          <span>Burn Subtitles into Video (Hardsub MP4)</span>
+          <span>{L("Burn Subtitles into Video (Hardsub MP4)", "Gắn cứng phụ đề vào Video (Hardsub MP4)")}</span>
         </div>
 
         <div className="idm-confirm-row-2">
@@ -719,8 +727,10 @@ export const ChannelPlaylistTab: React.FC<{
   defaultSaveDir: string;
   defaultConnections: number;
   cookieSource?: string;
+  language?: Language;
   onQueueRequests: (requests: AddDownloadRequest[]) => Promise<void>;
-}> = ({ defaultSaveDir, defaultConnections, cookieSource, onQueueRequests }) => {
+}> = ({ defaultSaveDir, defaultConnections, cookieSource, language, onQueueRequests }) => {
+  void language;
   const [channelUrl, setChannelUrl] = useState("");
   const [rangeStart, setRangeStart] = useState<number>(1);
   const [rangeEnd, setRangeEnd] = useState<number>(50);
@@ -970,8 +980,10 @@ export const ChannelPlaylistTab: React.FC<{
 // ── TAB 6: INSPECTOR & FRAME EXTRACTOR ─────────────────────────────────────
 
 export const InspectorFrameTab: React.FC<{
+  language?: Language;
   onNotify: (text: string, tone?: "info" | "success" | "warning" | "error") => void;
-}> = ({ onNotify }) => {
+}> = ({ language, onNotify }) => {
+  const L = (en: string, vi: string) => (language === "vi" ? vi : en);
   const [filePath, setFilePath] = useState("");
   const [inspecting, setInspecting] = useState(false);
   const [info, setInfo] = useState<LocalMediaInfo | null>(null);
@@ -1027,7 +1039,7 @@ export const InspectorFrameTab: React.FC<{
       <div className="media-tool-card">
         <div className="media-tool-card-title">
           <Info size={14} />
-          <span>Local Media Inspector</span>
+          <span>{L("Local Media Inspector", "Kiểm tra thông số tệp Media")}</span>
         </div>
 
         <div className="input-with-btn">
@@ -1120,7 +1132,7 @@ export const InspectorFrameTab: React.FC<{
       <form className="media-tool-card" onSubmit={handleExtractFrame}>
         <div className="media-tool-card-title">
           <Camera size={14} />
-          <span>Extract Thumbnail Frame</span>
+          <span>{L("Extract Thumbnail Frame", "Trích xuất ảnh khung hình (Thumbnail)")}</span>
         </div>
 
         <div className="idm-media-inline-row">

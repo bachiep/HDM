@@ -2043,6 +2043,11 @@
   background: var(--idm-row-selected);
 }
 
+.idm-app-shell.idm-drag-over {
+  outline: 2px dashed var(--idm-accent);
+  outline-offset: -3px;
+}
+
 
 
 

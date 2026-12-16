@@ -16,7 +16,13 @@ import type {
   TurboCopyRequest,
 } from "./types";
 import { getTranslator, normalizeLanguage } from "./i18n";
-import { extractFilenameFromUrl, formatSpeed, isValidHttpUrl, normalizeCategory } from "./lib/format";
+import {
+  extractFilenameFromUrl,
+  formatSpeed,
+  isMediaPlatformUrl,
+  isValidHttpUrl,
+  normalizeCategory,
+} from "./lib/format";
 import {
   addDownload,
   cancelDownload,
@@ -24,6 +30,7 @@ import {
   clearCompletedDownloads,
   exportDownloadsList,
   getBridgeStatus,
+  getClipboardUrl,
   getDownloads,
   getSettings,
   getTurboCopyJobs,
@@ -35,6 +42,7 @@ import {
   listenSchedulerEvent,
   listenTurboCopyUpdated,
   moveDownloadPriority,
+  openConfirmWindow,
   openDownloadedFile,
   openDownloadFolder,
   openProgressWindow,
@@ -65,6 +73,32 @@ import { TurboCopyPanel } from "./components/TurboCopyPanel";
 import { MediaToolsPanel } from "./components/MediaToolsPanel";
 import { SiteGrabberModal } from "./components/SiteGrabberModal";
 import { RefreshLinkModal } from "./components/RefreshLinkModal";
+
+function extractHttpUrlsFromText(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (
+      !line ||
+      line === "<" ||
+      line === ">" ||
+      line.startsWith("#") ||
+      line.toLowerCase().startsWith("cookie:") ||
+      line.toLowerCase().startsWith("referer:")
+    ) {
+      continue;
+    }
+    for (const token of line.split(/\s+/)) {
+      const candidate = token.trim();
+      if (isValidHttpUrl(candidate) && !seen.has(candidate)) {
+        seen.add(candidate);
+        out.push(candidate);
+      }
+    }
+  }
+  return out;
+}
 
 const DEFAULT_SETTINGS: AppSettings = {
   defaultSaveDir: "",
@@ -118,6 +152,7 @@ export const App: React.FC = () => {
   const [refreshTarget, setRefreshTarget] = useState<DownloadItem | null>(null);
   const [clipboardPrompt, setClipboardPrompt] = useState<ClipboardUrlEvent | null>(null);
   const [turboPrefillDir, setTurboPrefillDir] = useState<string | null>(null);
+  const [isDragOver, setIsDragOver] = useState(false);
 
   // Real-time throughput tracking
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
@@ -238,6 +273,18 @@ export const App: React.FC = () => {
     currentSpeedRef.current = aggregateSpeed;
   }, [aggregateSpeed]);
 
+  const handleIncomingUrls = useCallback(async (urls: string[]) => {
+    if (urls.length === 1) {
+      await openConfirmWindow({
+        url: urls[0],
+        isMedia: isMediaPlatformUrl(urls[0]),
+      });
+    } else if (urls.length > 1) {
+      setBatchInitialText(urls.join("\n"));
+      setBatchModalOpen(true);
+    }
+  }, []);
+
   // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -249,6 +296,15 @@ export const App: React.FC = () => {
           target.tagName === "SELECT" ||
           target.isContentEditable);
 
+      const noModalOpen =
+        !deleteTarget &&
+        !propertiesTarget &&
+        !refreshTarget &&
+        !grabberModalOpen &&
+        !addModalOpen &&
+        !batchModalOpen &&
+        !settingsModalOpen;
+
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") {
         e.preventDefault();
         setAddModalInitialUrl("");
@@ -256,6 +312,35 @@ export const App: React.FC = () => {
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
         e.preventDefault();
         searchInputRef.current?.focus();
+      } else if (
+        (e.ctrlKey || e.metaKey) &&
+        e.key.toLowerCase() === "v" &&
+        !isEditing &&
+        noModalOpen
+      ) {
+        e.preventDefault();
+        void (async () => {
+          let raw = "";
+          try {
+            raw = await navigator.clipboard.readText();
+          } catch {
+            // Fallback to native Rust clipboard probe
+          }
+          let urls = extractHttpUrlsFromText(raw);
+          if (urls.length === 0) {
+            try {
+              const single = await getClipboardUrl();
+              if (single && isValidHttpUrl(single)) {
+                urls = [single];
+              }
+            } catch {
+              // ignore
+            }
+          }
+          if (urls.length > 0) {
+            await handleIncomingUrls(urls);
+          }
+        })();
       } else if (e.key === "Escape") {
         if (deleteTarget) setDeleteTarget(null);
         else if (propertiesTarget) setPropertiesTarget(null);
@@ -311,6 +396,7 @@ export const App: React.FC = () => {
     batchModalOpen,
     settingsModalOpen,
     selectedId,
+    handleIncomingUrls,
   ]);
 
   // Browser preview fallback for Clipboard URL Watch (native Tauri uses Rust clipboard-url-detected event)
@@ -591,8 +677,41 @@ export const App: React.FC = () => {
   const activeToken = bridgeStatus.token || settings.wsToken;
   const activeDownloadingCount = downloads.filter((d) => d.status === "downloading").length;
 
+  const handleRootDrop = async (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setIsDragOver(false);
+    const parts: string[] = [];
+    const uriList = e.dataTransfer.getData("text/uri-list");
+    const plain = e.dataTransfer.getData("text/plain");
+    if (uriList) parts.push(uriList);
+    if (plain) parts.push(plain);
+    for (const file of Array.from(e.dataTransfer.files || [])) {
+      if (/\.(txt|ef2)$/i.test(file.name)) {
+        try {
+          parts.push(await file.text());
+        } catch {
+          // ignore unreadable drop file
+        }
+      }
+    }
+    const urls = extractHttpUrlsFromText(parts.join("\n"));
+    if (urls.length > 0) {
+      await handleIncomingUrls(urls);
+    }
+  };
+
   return (
-    <div className="idm-app-shell">
+    <div
+      className={`idm-app-shell ${isDragOver ? "idm-drag-over" : ""}`}
+      onDragOver={(e) => {
+        e.preventDefault();
+        if (!isDragOver) setIsDragOver(true);
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setIsDragOver(false);
+      }}
+      onDrop={(e) => void handleRootDrop(e)}
+    >
       <Toolbar
         activeView={activeView}
         onSelectView={setActiveView}
@@ -670,6 +789,7 @@ export const App: React.FC = () => {
             defaultSaveDir={settings.defaultSaveDir}
             defaultConnections={settings.defaultConnections}
             cookieSource={settings.cookieSource}
+            language={language}
             onQueueRequests={handleBatchImport}
             onNotify={pushToast}
             t={t}

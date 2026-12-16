@@ -647,6 +647,7 @@ async fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String>
 
 #[tauri::command]
 async fn update_settings(
+    app: AppHandle,
     state: State<'_, AppState>,
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
@@ -654,6 +655,11 @@ async fn update_settings(
     let launch_on_startup = updated.launch_on_startup;
     let _ = tokio::task::spawn_blocking(move || shell_ext::set_launch_on_startup(launch_on_startup))
         .await;
+    if let Some(tray) = app.tray_by_id("hdm-tray") {
+        if let Ok(menu) = build_tray_menu(&app, &updated.language) {
+            let _ = tray.set_menu(Some(menu));
+        }
+    }
     state.bridge.emit_status().await;
     state.engine.schedule_queue().await;
     Ok(updated)
@@ -815,6 +821,28 @@ async fn probe_url(
     state.engine.probe_url_info(&url, headers.as_ref()).await
 }
 
+pub fn tray_labels(lang: &str) -> (&'static str, &'static str, &'static str, &'static str) {
+    match lang.trim().to_ascii_lowercase().as_str() {
+        "vi" => ("Mở HDM", "Tạm dừng tất cả", "Tiếp tục tất cả", "Thoát"),
+        "ja" => ("HDMを表示", "すべて一時停止", "すべて再開", "終了"),
+        "zh" => ("打开 HDM", "全部暂停", "全部继续", "退出"),
+        "ko" => ("HDM 열기", "모두 일시 중지", "모두 다시 시작", "종료"),
+        "es" => ("Abrir HDM", "Pausar todo", "Reanudar todo", "Salir"),
+        "fr" => ("Ouvrir HDM", "Tout suspendre", "Tout reprendre", "Quitter"),
+        "de" => ("HDM öffnen", "Alle pausieren", "Alle fortsetzen", "Beenden"),
+        _ => ("Show HDM", "Pause All", "Resume All", "Quit"),
+    }
+}
+
+fn build_tray_menu<R: tauri::Runtime>(app: &AppHandle<R>, lang: &str) -> tauri::Result<Menu<R>> {
+    let (show_lbl, pause_lbl, resume_lbl, quit_lbl) = tray_labels(lang);
+    let show_i = MenuItem::with_id(app, "show", show_lbl, true, None::<&str>)?;
+    let pause_i = MenuItem::with_id(app, "pause_all", pause_lbl, true, None::<&str>)?;
+    let resume_i = MenuItem::with_id(app, "resume_all", resume_lbl, true, None::<&str>)?;
+    let quit_i = MenuItem::with_id(app, "quit", quit_lbl, true, None::<&str>)?;
+    Menu::with_items(app, &[&show_i, &pause_i, &resume_i, &quit_i])
+}
+
 pub fn show_main_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
@@ -923,12 +951,13 @@ pub fn run() {
 
             clipboard::start_clipboard_watcher(app.handle().clone(), Arc::clone(&engine.settings));
 
-            // System tray: Show / Pause All / Resume All / Quit
-            let show_i = MenuItem::with_id(app, "show", "Show HDM", true, None::<&str>)?;
-            let pause_i = MenuItem::with_id(app, "pause_all", "Pause All", true, None::<&str>)?;
-            let resume_i = MenuItem::with_id(app, "resume_all", "Resume All", true, None::<&str>)?;
-            let quit_i = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_i, &pause_i, &resume_i, &quit_i])?;
+            // System tray: localized Show / Pause All / Resume All / Quit
+            let init_lang = engine
+                .settings
+                .try_read()
+                .map(|s| s.language.clone())
+                .unwrap_or_else(|_| "vi".to_string());
+            let menu = build_tray_menu(app.handle(), &init_lang)?;
 
             let mut tray = TrayIconBuilder::with_id("hdm-tray")
                 .tooltip("HDM — Hyper Download Manager")
@@ -1084,4 +1113,22 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running HDM application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_tray_labels_all_eight_languages() {
+        for lang in ["en", "vi", "ja", "zh", "ko", "es", "fr", "de"] {
+            let (show, pause, resume, quit) = tray_labels(lang);
+            assert!(!show.is_empty());
+            assert!(!pause.is_empty());
+            assert!(!resume.is_empty());
+            assert!(!quit.is_empty());
+        }
+        assert_eq!(tray_labels("vi").0, "Mở HDM");
+        assert_eq!(tray_labels("unknown").0, "Show HDM");
+    }
 }

@@ -18,7 +18,7 @@ import {
   Volume2,
   Wrench,
 } from "lucide-react";
-import type { AddDownloadRequest, MediaToolsStatus } from "../types";
+import type { AddDownloadRequest, Language, MediaToolsStatus } from "../types";
 import type { TranslationKey } from "../i18n";
 import {
   checkMediaTools,
@@ -44,6 +44,7 @@ interface MediaToolsPanelProps {
   defaultSaveDir: string;
   defaultConnections: number;
   cookieSource?: string;
+  language: Language;
   onQueueRequests: (requests: AddDownloadRequest[]) => Promise<void>;
   onNotify: (text: string, tone?: "info" | "success" | "warning" | "error") => void;
   t: (key: TranslationKey) => string;
@@ -106,10 +107,12 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
   defaultSaveDir,
   defaultConnections,
   cookieSource,
+  language,
   onQueueRequests,
   onNotify,
   t,
 }) => {
+  const L = (en: string, vi: string) => (language === "vi" ? vi : en);
   const [tab, setTab] = useState<MediaToolsTab>("converter");
   const [toolsStatus, setToolsStatus] = useState<MediaToolsStatus | null>(null);
   const [encoders, setEncoders] = useState<string[]>(["libx264"]);
@@ -399,7 +402,7 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
       <div className="media-tools-body">
         {needsFfmpegBanner && (
           <div className="idm-ffmpeg-inline">
-            <span>FFmpeg is required for local video/audio processing.</span>
+            <span>{L("FFmpeg is required for local video/audio processing.", "Cần FFmpeg để xử lý video/âm thanh trên máy.")}</span>
             <button
               type="button"
               className="idm-mini-btn primary"
@@ -408,11 +411,11 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
             >
               {installingFfmpeg ? (
                 <>
-                  <Loader2 size={12} className="spin" /> Installing…
+                  <Loader2 size={12} className="spin" /> {t("installingEllipsis")}
                 </>
               ) : (
                 <>
-                  <Wrench size={12} /> Install FFmpeg
+                  <Wrench size={12} /> {t("btnInstallFfmpeg")}
                 </>
               )}
             </button>
@@ -425,7 +428,7 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
             <div className="idm-playlist-head">
               <div className="media-tool-card-title">
                 <FileAudio size={14} />
-                <span>Batch Media Converter &amp; Trimmer</span>
+                <span>{L("Batch Media Converter & Trimmer", "Chuyển đổi & Cắt hàng loạt")}</span>
               </div>
               <div className="idm-standalone-footer-right">
                 <button
@@ -439,7 +442,7 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
                     }
                   }}
                 >
-                  <Plus size={13} /> Add Files
+                  <Plus size={13} /> {L("Add Files", "Thêm tệp")}
                 </button>
                 {convertInputs.length > 0 && (
                   <button
@@ -447,7 +450,7 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
                     className="idm-mini-btn"
                     onClick={() => setConvertInputs([])}
                   >
-                    Clear
+                    {t("btnClear")}
                   </button>
                 )}
               </div>
@@ -466,7 +469,7 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
                       onClick={() =>
                         setConvertInputs((prev) => prev.filter((item) => item !== p))
                       }
-                      aria-label="Remove"
+                      aria-label={t("actionDelete")}
                     >
                       <Trash2 size={13} />
                     </button>
@@ -475,14 +478,17 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
               </div>
             ) : (
               <div className="media-drop-hint">
-                Click <strong>Add Files</strong> to pick 1 or more video/audio files.
+                {L(
+                  "Click Add Files to pick 1 or more video/audio files.",
+                  "Nhấn Thêm tệp để chọn 1 hoặc nhiều tệp video/âm thanh."
+                )}
               </div>
             )}
 
             <div className="media-studio-grid-4">
               <div className="idm-confirm-row">
                 <label className="idm-confirm-label" htmlFor="mt-fmt">
-                  Format
+                  {L("Format", "Định dạng")}
                 </label>
                 <select
                   id="mt-fmt"
@@ -500,7 +506,7 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
 
               <div className="idm-confirm-row">
                 <label className="idm-confirm-label" htmlFor="mt-res">
-                  Resolution
+                  {L("Resolution", "Độ phân giải")}
                 </label>
                 <select
                   id="mt-res"
@@ -508,7 +514,7 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
                   value={resolution}
                   onChange={(e) => setResolution(e.target.value)}
                 >
-                  <option value="">Original</option>
+                  <option value="">{L("Original", "Bản gốc")}</option>
                   <option value="2160">4K (2160p)</option>
                   <option value="1080">1080p HD</option>
                   <option value="720">720p</option>
@@ -518,7 +524,7 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
 
               <div className="idm-confirm-row">
                 <label className="idm-confirm-label" htmlFor="mt-qual">
-                  Quality
+                  {L("Quality", "Chất lượng")}
                 </label>
                 <select
                   id="mt-qual"
@@ -526,15 +532,15 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
                   value={quality}
                   onChange={(e) => setQuality(e.target.value)}
                 >
-                  <option value="high">High</option>
-                  <option value="balanced">Balanced</option>
-                  <option value="small">Small</option>
+                  <option value="high">{L("High", "Cao")}</option>
+                  <option value="balanced">{L("Balanced", "Cân bằng")}</option>
+                  <option value="small">{L("Small", "Nhỏ gọn")}</option>
                 </select>
               </div>
 
               <div className="idm-confirm-row">
                 <label className="idm-confirm-label" htmlFor="mt-enc">
-                  Encoder
+                  {L("Encoder", "Bộ mã hóa")}
                 </label>
                 <select
                   id="mt-enc"
@@ -542,7 +548,7 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
                   value={encoder}
                   onChange={(e) => setEncoder(e.target.value)}
                 >
-                  <option value="auto">Auto</option>
+                  <option value="auto">{L("Auto", "Tự động")}</option>
                   {encoders.map((enc) => (
                     <option key={enc} value={enc}>
                       {enc}
@@ -554,7 +560,7 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
 
             <div className="idm-media-inline-row">
               <div className="idm-trim-group">
-                <span className="idm-confirm-label">Audio</span>
+                <span className="idm-confirm-label">{L("Audio", "Âm thanh")}</span>
                 <select
                   className="idm-standalone-input"
                   style={{ width: 96 }}
@@ -564,11 +570,11 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
                   <option value="320k">320 kbps</option>
                   <option value="192k">192 kbps</option>
                   <option value="128k">128 kbps</option>
-                  <option value="">Default</option>
+                  <option value="">{L("Default", "Mặc định")}</option>
                 </select>
 
                 <span className="idm-confirm-label" style={{ marginLeft: 8 }}>
-                  Trim
+                  {L("Trim", "Cắt đoạn")}
                 </span>
                 <input
                   type="text"
@@ -594,11 +600,11 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
               >
                 {converting ? (
                   <>
-                    <Loader2 size={13} className="spin" /> Converting…
+                    <Loader2 size={13} className="spin" /> {L("Converting…", "Đang chuyển đổi…")}
                   </>
                 ) : (
                   <>
-                    <FileAudio size={13} /> Convert ({convertInputs.length})
+                    <FileAudio size={13} /> {L("Convert", "Chuyển đổi")} ({convertInputs.length})
                   </>
                 )}
               </button>
@@ -606,7 +612,7 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
 
             {convertError && <div className="dl-error-banner">{convertError}</div>}
             {convertResults.length > 0 && (
-              <OutputFileBanner path={convertResults[convertResults.length - 1]} />
+              <OutputFileBanner path={convertResults[convertResults.length - 1]} language={language} />
             )}
           </form>
         )}
@@ -618,7 +624,7 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
             <form className="media-tool-card" onSubmit={handleMux}>
               <div className="media-tool-card-title">
                 <Layers size={14} />
-                <span>Mux Separate Video + Audio (Fix Split .f616.mp4 + .f251.webm)</span>
+                <span>{L("Mux Separate Video + Audio", "Ghép tệp Video + Audio rời (Mux)")}</span>
               </div>
 
               <div className="idm-confirm-row-2">
@@ -628,7 +634,7 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
                     className="idm-standalone-input"
                     value={muxVideoPath}
                     onChange={(e) => setMuxVideoPath(e.target.value)}
-                    placeholder="Video stream (.mp4 / .webm)…"
+                    placeholder={L("Video stream (.mp4 / .webm)…", "Tệp Video (.mp4 / .webm)…")}
                   />
                   <button
                     type="button"
@@ -648,7 +654,7 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
                     className="idm-standalone-input"
                     value={muxAudioPath}
                     onChange={(e) => setMuxAudioPath(e.target.value)}
-                    placeholder="Audio stream (.m4a / .webm / .mp3)…"
+                    placeholder={L("Audio stream (.m4a / .webm / .mp3)…", "Tệp Audio (.m4a / .webm / .mp3)…")}
                   />
                   <button
                     type="button"
@@ -676,16 +682,16 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
                 <button type="submit" className="idm-mini-btn primary" disabled={muxing}>
                   {muxing ? (
                     <>
-                      <Loader2 size={13} className="spin" /> Muxing…
+                      <Loader2 size={13} className="spin" /> {L("Muxing…", "Đang ghép…")}
                     </>
                   ) : (
-                    <span>Mux into {muxOutFmt.toUpperCase()}</span>
+                    <span>{L("Mux into", "Ghép thành")} {muxOutFmt.toUpperCase()}</span>
                   )}
                 </button>
               </div>
 
               {muxError && <div className="dl-error-banner">{muxError}</div>}
-              {muxOutput && <OutputFileBanner path={muxOutput} />}
+              {muxOutput && <OutputFileBanner path={muxOutput} language={language} />}
             </form>
 
             {/* 2B: Concat / Merge 2+ Videos */}
@@ -693,7 +699,7 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
               <div className="idm-playlist-head">
                 <div className="media-tool-card-title">
                   <Combine size={14} />
-                  <span>Concat / Merge Multiple Videos</span>
+                  <span>{L("Concat / Merge Multiple Videos", "Nối nhiều tệp Video")}</span>
                 </div>
                 <div className="idm-standalone-footer-right">
                   <button
@@ -707,7 +713,7 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
                       }
                     }}
                   >
-                    <Plus size={13} /> Add Clips
+                    <Plus size={13} /> {L("Add Clips", "Thêm video")}
                   </button>
                   <select
                     className="idm-standalone-input"
@@ -723,7 +729,7 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
                     className="idm-mini-btn primary"
                     disabled={merging || mergePaths.length < 2}
                   >
-                    {merging ? <Loader2 size={13} className="spin" /> : "Merge Videos"}
+                    {merging ? <Loader2 size={13} className="spin" /> : L("Merge Videos", "Nối Video")}
                   </button>
                 </div>
               </div>
@@ -762,7 +768,7 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
                         onClick={() =>
                           setMergePaths((prev) => prev.filter((_, i) => i !== idx))
                         }
-                        aria-label="Remove"
+                        aria-label={t("actionDelete")}
                       >
                         <Trash2 size={12} />
                       </button>
@@ -772,14 +778,14 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
               )}
 
               {mergeError && <div className="dl-error-banner">{mergeError}</div>}
-              {mergeOutput && <OutputFileBanner path={mergeOutput} />}
+              {mergeOutput && <OutputFileBanner path={mergeOutput} language={language} />}
             </form>
 
             {/* 2C: Smart Compress */}
             <form className="media-tool-card" onSubmit={handleCompress}>
               <div className="media-tool-card-title">
                 <Minimize2 size={14} />
-                <span>Smart Video Compressor (Target MB / CRF)</span>
+                <span>{L("Smart Video Compressor (Target MB / CRF)", "Nén Video thông minh (Dung lượng MB / CRF)")}</span>
               </div>
 
               <div className="input-with-btn">
@@ -788,7 +794,7 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
                   className="idm-standalone-input"
                   value={compressInput}
                   onChange={(e) => setCompressInput(e.target.value)}
-                  placeholder="Pick a video to compress…"
+                  placeholder={L("Pick a video to compress…", "Chọn tệp video cần nén…")}
                 />
                 <button
                   type="button"
@@ -798,7 +804,7 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
                     if (p) setCompressInput(p);
                   }}
                 >
-                  <FolderOpen size={13} /> Browse
+                  <FolderOpen size={13} /> {t("browse")}
                 </button>
               </div>
 
@@ -844,7 +850,7 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
                   className={`filter-chip ${compressMode === "crf" ? "active" : ""}`}
                   onClick={() => setCompressMode("crf")}
                 >
-                  CRF Quality
+                  {L("CRF Quality", "Chất lượng CRF")}
                 </button>
               </div>
 
@@ -852,7 +858,7 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
                 <div className="idm-trim-group">
                   {compressMode === "target" ? (
                     <>
-                      <span className="idm-confirm-label">Target MB</span>
+                      <span className="idm-confirm-label">{L("Target MB", "Đích (MB)")}</span>
                       <input
                         type="number"
                         min={1}
@@ -881,7 +887,7 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
                     value={compressRes}
                     onChange={(e) => setCompressRes(e.target.value)}
                   >
-                    <option value="">Original Res</option>
+                    <option value="">{L("Original Res", "Độ phân giải gốc")}</option>
                     <option value="1080">1080p</option>
                     <option value="720">720p</option>
                     <option value="480">480p</option>
@@ -895,23 +901,23 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
                 >
                   {compressing ? (
                     <>
-                      <Loader2 size={13} className="spin" /> Compressing…
+                      <Loader2 size={13} className="spin" /> {L("Compressing…", "Đang nén…")}
                     </>
                   ) : (
-                    <span>Compress</span>
+                    <span>{L("Compress", "Nén Video")}</span>
                   )}
                 </button>
               </div>
 
               {compressError && <div className="dl-error-banner">{compressError}</div>}
-              {compressOutput && <OutputFileBanner path={compressOutput} />}
+              {compressOutput && <OutputFileBanner path={compressOutput} language={language} />}
             </form>
 
             {/* 2D: Transform / 9:16 Shorts */}
             <form className="media-tool-card" onSubmit={handleTransform}>
               <div className="media-tool-card-title">
                 <RotateCw size={14} />
-                <span>Video Transform &amp; 9:16 Vertical Shorts Crop</span>
+                <span>{L("Video Transform & 9:16 Vertical Shorts Crop", "Xoay / Tốc độ / Cắt dọc 9:16 Shorts")}</span>
               </div>
 
               <div className="input-with-btn">
@@ -920,7 +926,7 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
                   className="idm-standalone-input"
                   value={transformInput}
                   onChange={(e) => setTransformInput(e.target.value)}
-                  placeholder="Pick a video to change speed, rotate, or crop 9:16…"
+                  placeholder={L("Pick a video to change speed, rotate, or crop 9:16…", "Chọn video để đổi tốc độ, xoay hoặc cắt dọc 9:16…")}
                 />
                 <button
                   type="button"
@@ -930,13 +936,13 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
                     if (p) setTransformInput(p);
                   }}
                 >
-                  <FolderOpen size={13} /> Browse
+                  <FolderOpen size={13} /> {t("browse")}
                 </button>
               </div>
 
               <div className="idm-media-inline-row">
                 <div className="idm-trim-group">
-                  <span className="idm-confirm-label">Speed</span>
+                  <span className="idm-confirm-label">{L("Speed", "Tốc độ")}</span>
                   <select
                     className="idm-standalone-input tnum"
                     style={{ width: 78 }}
@@ -952,7 +958,7 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
                   </select>
 
                   <span className="idm-confirm-label" style={{ marginLeft: 6 }}>
-                    Rotate
+                    {L("Rotate", "Xoay")}
                   </span>
                   <select
                     className="idm-standalone-input"
@@ -960,11 +966,11 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
                     value={transformRotate}
                     onChange={(e) => setTransformRotate(e.target.value)}
                   >
-                    <option value="">None</option>
+                    <option value="">{t("optNone")}</option>
                     <option value="90cw">90° CW</option>
                     <option value="90ccw">90° CCW</option>
                     <option value="180">180°</option>
-                    <option value="hflip">Flip H</option>
+                    <option value="hflip">{L("Flip H", "Lật ngang")}</option>
                   </select>
 
                   <label className="idm-check-row" style={{ marginLeft: 6 }}>
@@ -973,7 +979,7 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
                       checked={transformCropVertical}
                       onChange={(e) => setTransformCropVertical(e.target.checked)}
                     />
-                    <span>Crop 9:16 Shorts</span>
+                    <span>{L("Crop 9:16 Shorts", "Cắt dọc 9:16")}</span>
                   </label>
                 </div>
 
@@ -984,23 +990,23 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
                 >
                   {transforming ? (
                     <>
-                      <Loader2 size={13} className="spin" /> Transforming…
+                      <Loader2 size={13} className="spin" /> {L("Transforming…", "Đang xử lý…")}
                     </>
                   ) : (
-                    <span>Apply Transform</span>
+                    <span>{L("Apply Transform", "Áp dụng")}</span>
                   )}
                 </button>
               </div>
 
               {transformError && <div className="dl-error-banner">{transformError}</div>}
-              {transformOutput && <OutputFileBanner path={transformOutput} />}
+              {transformOutput && <OutputFileBanner path={transformOutput} language={language} />}
             </form>
           </div>
         )}
 
         {/* TAB 3: AUDIO & TTS */}
         {tab === "audio" && (
-          <AudioTtsTab defaultSaveDir={defaultSaveDir} onNotify={onNotify} />
+          <AudioTtsTab defaultSaveDir={defaultSaveDir} language={language} onNotify={onNotify} />
         )}
 
         {/* TAB 4: SUBTITLES & HARDSUB */}
@@ -1008,6 +1014,7 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
           <SubtitlesStudioTab
             defaultSaveDir={defaultSaveDir}
             cookieSource={cookieSource}
+            language={language}
             onNotify={onNotify}
           />
         )}
@@ -1018,12 +1025,13 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
             defaultSaveDir={defaultSaveDir}
             defaultConnections={defaultConnections}
             cookieSource={cookieSource}
+            language={language}
             onQueueRequests={onQueueRequests}
           />
         )}
 
         {/* TAB 6: INSPECTOR & FRAME */}
-        {tab === "inspector" && <InspectorFrameTab onNotify={onNotify} />}
+        {tab === "inspector" && <InspectorFrameTab language={language} onNotify={onNotify} />}
       </div>
     </section>
   );
