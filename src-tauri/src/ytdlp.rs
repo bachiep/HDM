@@ -1882,7 +1882,8 @@ pub async fn probe_media_info(
                         has_direct_url: true,
                     });
                 }
-                let ffmpeg_avail = resolve_ffmpeg_path(configured_ffmpeg).is_some();
+                let ffmpeg_avail = resolve_ffmpeg_path(configured_ffmpeg).is_some()
+        && resolve_ffprobe_path(configured_ffmpeg).is_some();
                 return Ok(MediaProbeResult {
                     title: tk.title,
                     uploader: tk.uploader,
@@ -1900,7 +1901,8 @@ pub async fn probe_media_info(
         return Err(format!("Media probe failed: {}", stderr.trim()));
     }
 
-    let ffmpeg_avail = resolve_ffmpeg_path(configured_ffmpeg).is_some();
+    let ffmpeg_avail = resolve_ffmpeg_path(configured_ffmpeg).is_some()
+        && resolve_ffprobe_path(configured_ffmpeg).is_some();
     let stdout = String::from_utf8_lossy(&output.stdout);
     parse_media_probe_json(&stdout, ffmpeg_avail)
 }
@@ -2030,17 +2032,15 @@ pub fn format_ytdlp_output_template(save_dir: &Path, desired_filename: Option<&s
             // Strip any known trailing media container extension and substitute `.%(ext)s` so
             // yt-dlp never creates double extensions like `Title.mp4.mkv`.
             let lower = safe.to_ascii_lowercase();
-            let stripped = [
+            let stem = [
                 ".mp4", ".mkv", ".webm", ".mov", ".avi", ".flv", ".ts",
                 ".m4a", ".mp3", ".opus", ".ogg", ".flac", ".wav",
             ]
             .iter()
             .find_map(|ext| lower.ends_with(ext).then(|| &safe[..safe.len() - ext.len()]))
-            .filter(|stem| !stem.trim().is_empty());
-            let final_tpl = match stripped {
-                Some(stem) => format!("{}.%(ext)s", stem),
-                None => safe,
-            };
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(safe.as_str());
+            let final_tpl = format!("{}.%(ext)s", stem);
             save_dir.join(final_tpl).to_string_lossy().to_string()
         }
         None => save_dir
@@ -2652,6 +2652,9 @@ mod tests {
         // Non-media extensions stay intact; media extensions become .%(ext)s (prevents .mp4.mkv)
         let mkv_tpl = format_ytdlp_output_template(dir, Some("Movie.MKV"));
         assert!(mkv_tpl.ends_with("Movie.%(ext)s"), "got: {}", mkv_tpl);
+        // Extensionless titles (e.g. clicking Start Download before mediaProbe finishes) still get .%(ext)s
+        let bare_tpl = format_ytdlp_output_template(dir, Some("My Video Title"));
+        assert!(bare_tpl.ends_with("My Video Title.%(ext)s"), "got: {}", bare_tpl);
         let default_tpl = format_ytdlp_output_template(dir, None);
         assert!(default_tpl.ends_with("%(title).180B.%(ext)s"));
 

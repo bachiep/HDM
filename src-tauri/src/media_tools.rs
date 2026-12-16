@@ -6,8 +6,8 @@
 
 use crate::engine::validate_url;
 use crate::ytdlp::{
-    apply_common_ytdlp_flags, apply_cookie_arg, resolve_ffmpeg_path, resolve_ytdlp_path,
-    validate_media_target, validate_subtitle_lang, validate_trim_timestamp,
+    apply_common_ytdlp_flags, apply_cookie_arg, resolve_ffmpeg_path, resolve_ffprobe_path,
+    resolve_ytdlp_path, validate_media_target, validate_subtitle_lang, validate_trim_timestamp,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -424,6 +424,10 @@ pub async fn download_subtitle_only(
     let started = SystemTime::now();
     let template = dir.join("%(title).120B.%(ext)s").to_string_lossy().to_string();
 
+    let has_ffmpeg_suite =
+        resolve_ffmpeg_path(configured_ffmpeg).is_some()
+            && resolve_ffprobe_path(configured_ffmpeg).is_some();
+
     let mut cmd = Command::new(resolve_ytdlp_path());
     cmd.arg("--skip-download")
         .arg("--no-warnings")
@@ -431,11 +435,11 @@ pub async fn download_subtitle_only(
         .arg("--write-subs")
         .arg("--write-auto-subs")
         .arg("--sub-langs")
-        .arg(&valid_lang)
-        .arg("--convert-subs")
-        .arg(&valid_fmt)
-        .arg("-o")
-        .arg(&template);
+        .arg(&valid_lang);
+    if has_ffmpeg_suite {
+        cmd.arg("--convert-subs").arg(&valid_fmt);
+    }
+    cmd.arg("-o").arg(&template);
     apply_common_ytdlp_flags(&mut cmd);
 
     if let Some(ff) = resolve_ffmpeg_path(configured_ffmpeg) {
@@ -467,6 +471,7 @@ pub async fn download_subtitle_only(
 
     let cutoff = started.checked_sub(Duration::from_secs(2)).unwrap_or(started);
     let mut created = Vec::new();
+    let mut fallback_raw = Vec::new();
     if let Ok(mut entries) = tokio::fs::read_dir(&dir).await {
         while let Ok(Some(entry)) = entries.next_entry().await {
             let p = entry.path();
@@ -474,15 +479,33 @@ pub async fn download_subtitle_only(
             if !meta.is_file() || meta.len() == 0 {
                 continue;
             }
-            let ext_ok = p
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case(&valid_fmt));
-            if !ext_ok {
+            if !meta.modified().is_ok_and(|m| m >= cutoff) {
                 continue;
             }
-            if meta.modified().is_ok_and(|m| m >= cutoff) {
+            let ext_lc = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            if ext_lc == valid_fmt {
                 created.push(p.to_string_lossy().to_string());
+            } else if matches!(ext_lc.as_str(), "vtt" | "srt" | "ass") {
+                fallback_raw.push(p);
+            }
+        }
+    }
+
+    // Pure-Rust fallback conversion when yt-dlp skipped `--convert-subs` (e.g. missing ffprobe)
+    if created.is_empty() && !fallback_raw.is_empty() {
+        for raw_path in fallback_raw {
+            if let Ok(raw_text) = tokio::fs::read_to_string(&raw_path).await {
+                if let Ok(converted) = convert_subtitle_content_with_offset(&raw_text, &valid_fmt, None) {
+                    let target_path = unique_sibling_path(&raw_path, None, &valid_fmt);
+                    if tokio::fs::write(&target_path, converted.as_bytes()).await.is_ok() {
+                        let _ = tokio::fs::remove_file(&raw_path).await;
+                        created.push(target_path.to_string_lossy().to_string());
+                    }
+                }
             }
         }
     }
@@ -959,6 +982,8 @@ pub async fn mux_video_audio(
         args.push("copy".to_string());
         args.push("-c:a".to_string());
         args.push("aac".to_string());
+        args.push("-movflags".to_string());
+        args.push("+faststart".to_string());
     }
     args.push("-shortest".to_string());
     args.push(strip_windows_unc_prefix(&out_path));
@@ -1030,6 +1055,8 @@ pub async fn compress_video(
             "aac".to_string(),
             "-b:a".to_string(),
             format!("{}k", audio_kbps),
+            "-movflags".to_string(),
+            "+faststart".to_string(),
         ]);
     } else {
         let crf_val = crf.unwrap_or(26).clamp(18, 36);
@@ -1044,6 +1071,8 @@ pub async fn compress_video(
             "aac".to_string(),
             "-b:a".to_string(),
             "128k".to_string(),
+            "-movflags".to_string(),
+            "+faststart".to_string(),
         ]);
     }
 
@@ -1179,8 +1208,14 @@ pub async fn burn_subtitles(
         strip_windows_unc_prefix(&vid),
         "-vf".to_string(),
         format!("subtitles={}", escaped_sub),
+        "-c:v".to_string(),
+        "libx264".to_string(),
+        "-pix_fmt".to_string(),
+        "yuv420p".to_string(),
         "-c:a".to_string(),
-        "copy".to_string(),
+        "aac".to_string(),
+        "-movflags".to_string(),
+        "+faststart".to_string(),
         strip_windows_unc_prefix(&out_path),
     ];
 
@@ -1220,7 +1255,7 @@ pub fn build_transform_filters(
     }
 
     if crop_vertical == Some(true) {
-        vf_parts.push(r"crop=min(iw\,ih*9/16):ih".to_string());
+        vf_parts.push(r"crop=floor(min(iw\,ih*9/16)/2)*2:floor(ih/2)*2".to_string());
     }
 
     if vf_parts.is_empty() && af_part.is_none() {
@@ -1257,13 +1292,22 @@ pub async fn transform_video(
         args.push("-vf".to_string());
         args.push(v);
     }
+    args.extend([
+        "-c:v".to_string(),
+        "libx264".to_string(),
+        "-pix_fmt".to_string(),
+        "yuv420p".to_string(),
+    ]);
     if let Some(a) = af {
         args.push("-af".to_string());
         args.push(a);
-        args.extend(["-c:a".to_string(), "aac".to_string()]);
-    } else {
-        args.extend(["-c:a".to_string(), "copy".to_string()]);
     }
+    args.extend([
+        "-c:a".to_string(),
+        "aac".to_string(),
+        "-movflags".to_string(),
+        "+faststart".to_string(),
+    ]);
     args.push(strip_windows_unc_prefix(&out_path));
 
     run_ffmpeg_to_output(&ffmpeg_exe, &args, &out_path, 900, "FFmpeg transform").await
@@ -1838,7 +1882,7 @@ mod tests {
         let vf_str = vf.unwrap();
         assert!(vf_str.contains("setpts=0.6667*PTS"));
         assert!(vf_str.contains("transpose=1"));
-        assert!(vf_str.contains(r"crop=min(iw\,ih*9/16):ih"));
+        assert!(vf_str.contains(r"crop=floor(min(iw\,ih*9/16)/2)*2:floor(ih/2)*2"));
         assert_eq!(af.as_deref(), Some("atempo=1.500"));
 
         assert!(build_transform_filters(Some(0.2), None, None).is_err());

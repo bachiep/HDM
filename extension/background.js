@@ -1625,6 +1625,7 @@ async function dispatchInterceptedDownload({
   fileSize,
   contentType,
 }) {
+  await configLoadedPromise;
   const headers = await buildHeadersWithCookies(targetUrl, referrer, null, originalUrl);
   const payload = {
     type: "add_download",
@@ -1787,16 +1788,16 @@ function tryInterceptBrowserDownload(downloadItem, resolvedFilename, options = {
     }
   }
 
-  // Deduplicate rapid redirect / double-event triggers for the same URL within 3 seconds
+  // Deduplicate rapid onCreated + onDeterminingFilename triggers for the same URL (800ms)
   const now = Date.now();
   const prevUrlTs = recentInterceptedUrls.get(targetUrl);
-  if (typeof prevUrlTs === "number" && now - prevUrlTs < 3000) {
+  if (typeof prevUrlTs === "number" && now - prevUrlTs < 800) {
     return false;
   }
   recentInterceptedUrls.set(targetUrl, now);
   if (recentInterceptedUrls.size > 100) {
     for (const [k, ts] of recentInterceptedUrls.entries()) {
-      if (now - ts >= 3000) recentInterceptedUrls.delete(k);
+      if (now - ts >= 800) recentInterceptedUrls.delete(k);
     }
   }
 

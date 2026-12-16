@@ -2084,6 +2084,13 @@ impl DownloadEngine {
                 return Ok(());
             }
 
+            if item.is_media && item.status == "error" {
+                item.chunks.clear();
+                item.downloaded_size = 0;
+                item.total_size = None;
+                item.status_detail = None;
+            }
+
             item.status = "queued".to_string();
             item.error = None;
             item.speed_bytes_per_sec = 0;
@@ -3889,12 +3896,19 @@ impl DownloadEngine {
         let header_map = build_header_map(headers);
 
         let client = self.http_client();
-        // Step 1: Try HEAD request
-        let head_res = client
-            .head(url)
-            .headers(header_map.clone())
-            .send()
-            .await;
+        let is_presigned_s3_or_r2 =
+            url.contains("X-Amz-Signature=") || url.contains("X-Amz-Algorithm=");
+        // Step 1: Try HEAD request (skip for GET-presigned S3/R2 URLs which return HTTP 403 on HEAD)
+        let head_res = if is_presigned_s3_or_r2 {
+            None
+        } else {
+            client
+                .head(url)
+                .headers(header_map.clone())
+                .send()
+                .await
+                .ok()
+        };
 
         let mut total_size: Option<u64> = None;
         let mut resumable = false;
@@ -3904,7 +3918,7 @@ impl DownloadEngine {
         let mut final_url: Option<String> = None;
         let mut last_modified: Option<SystemTime> = None;
 
-        if let Ok(resp) = head_res {
+        if let Some(resp) = head_res {
             if resp.status().is_success() {
                 final_url = Some(resp.url().to_string());
                 if let Some(lm) = resp.headers().get(LAST_MODIFIED).and_then(|v| v.to_str().ok()) {
