@@ -1,22 +1,22 @@
 import React from "react";
-import {
-  Archive,
-  CheckCircle2,
-  Clock,
-  Download,
-  File,
-  FileText,
-  Film,
-  Folder,
-  Music,
-  Package,
-  PauseCircle,
-  Sliders,
-  Zap,
-} from "lucide-react";
 import type { ActiveView, DownloadCategory, DownloadItem, StatusFilter } from "../types";
 import type { TranslationKey } from "../i18n";
 import { normalizeCategory } from "../lib/format";
+import {
+  SidebarAllFolderIcon,
+  SidebarArchivesFolderIcon,
+  SidebarAudioFolderIcon,
+  SidebarCompletedIcon,
+  SidebarDocumentsFolderIcon,
+  SidebarDownloadingIcon,
+  SidebarMediaStudioIcon,
+  SidebarOtherFolderIcon,
+  SidebarPausedIcon,
+  SidebarProgramsFolderIcon,
+  SidebarQueuedIcon,
+  SidebarTurboCopyIcon,
+  SidebarVideosFolderIcon,
+} from "./HdmIcons";
 
 interface SidebarProps {
   downloads: DownloadItem[];
@@ -32,12 +32,12 @@ interface SidebarProps {
 }
 
 const CATEGORIES: Array<{ key: DownloadCategory; icon: React.ReactNode }> = [
-  { key: "Archives", icon: <Archive size={14} /> },
-  { key: "Documents", icon: <FileText size={14} /> },
-  { key: "Audio", icon: <Music size={14} /> },
-  { key: "Programs", icon: <Package size={14} /> },
-  { key: "Videos", icon: <Film size={14} /> },
-  { key: "Other", icon: <File size={14} /> },
+  { key: "Archives", icon: <SidebarArchivesFolderIcon size={16} /> },
+  { key: "Documents", icon: <SidebarDocumentsFolderIcon size={16} /> },
+  { key: "Audio", icon: <SidebarAudioFolderIcon size={16} /> },
+  { key: "Programs", icon: <SidebarProgramsFolderIcon size={16} /> },
+  { key: "Videos", icon: <SidebarVideosFolderIcon size={16} /> },
+  { key: "Other", icon: <SidebarOtherFolderIcon size={16} /> },
 ];
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -92,7 +92,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         }}
       >
         <span className="idm-tree-left">
-          <Folder size={14} />
+          <SidebarAllFolderIcon size={16} />
           <span>{t("navAll")}</span>
         </span>
         {countByStatus("all") > 0 && (
@@ -139,7 +139,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         }}
       >
         <span className="idm-tree-left">
-          <Download size={14} />
+          <SidebarDownloadingIcon size={16} />
           <span>{t("navDownloading")}</span>
         </span>
         {countByStatus("downloading") > 0 && (
@@ -161,7 +161,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         }}
       >
         <span className="idm-tree-left">
-          <PauseCircle size={14} />
+          <SidebarPausedIcon size={16} />
           <span>{t("navPaused")}</span>
         </span>
         {countByStatus("paused") > 0 && (
@@ -183,7 +183,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         }}
       >
         <span className="idm-tree-left">
-          <Clock size={14} />
+          <SidebarQueuedIcon size={16} />
           <span>{t("navQueued")}</span>
         </span>
         {countByStatus("queued") > 0 && (
@@ -205,7 +205,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         }}
       >
         <span className="idm-tree-left">
-          <CheckCircle2 size={14} />
+          <SidebarCompletedIcon size={16} />
           <span>{t("navCompleted")}</span>
         </span>
         {countByStatus("completed") > 0 && (
@@ -221,7 +221,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         onClick={() => onSelectView("turbocopy")}
       >
         <span className="idm-tree-left">
-          <Zap size={14} />
+          <SidebarTurboCopyIcon size={16} />
           <span>{t("navTurboCopy")}</span>
         </span>
         {turboActiveCount > 0 && (
@@ -235,7 +235,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         onClick={() => onSelectView("mediatools")}
       >
         <span className="idm-tree-left">
-          <Sliders size={14} />
+          <SidebarMediaStudioIcon size={16} />
           <span>{t("mediaTools")}</span>
         </span>
       </button>

@@ -3,22 +3,17 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   AlertTriangle,
-  Archive,
   CheckSquare,
   ChevronDown,
   ChevronRight,
   Clock,
-  Cpu,
   Download,
-  File,
-  FileText,
-  Film,
   ListVideo,
   Loader2,
-  Music,
   Square,
   Wrench,
 } from "lucide-react";
+import { FileTypeIcon } from "./HdmIcons";
 import type {
   AppSettings,
   DownloadCategory,
@@ -127,23 +122,6 @@ function computeCategorizedDir(
   if (!autoCat) return trimmed;
   const sep = trimmed.includes("\\") ? "\\" : "/";
   return `${trimmed}${sep}${cat}`;
-}
-
-function renderPreviewIcon(cat: DownloadCategory): React.ReactNode {
-  switch (cat) {
-    case "Archives":
-      return <Archive size={36} strokeWidth={1.7} />;
-    case "Videos":
-      return <Film size={36} strokeWidth={1.7} />;
-    case "Audio":
-      return <Music size={36} strokeWidth={1.7} />;
-    case "Programs":
-      return <Cpu size={36} strokeWidth={1.7} />;
-    case "Documents":
-      return <FileText size={36} strokeWidth={1.7} />;
-    default:
-      return <File size={36} strokeWidth={1.7} />;
-  }
 }
 
 export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = ({
@@ -1089,8 +1067,8 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
 
             {/* Right Column: Classic 108px IDM File Type Icon + Size + Resume Preview */}
             <aside className="idm-confirm-preview" aria-label={t("confirmWindowTitle")}>
-              <div className={`idm-preview-icon cat-${category}`}>
-                {renderPreviewIcon(category)}
+              <div className="idm-preview-icon">
+                <FileTypeIcon filename={filename} category={category} size={40} />
               </div>
               <span className="idm-preview-ext">{fileExt}</span>
               <div className="idm-preview-size tnum">

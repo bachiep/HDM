@@ -1317,3 +1317,20 @@ export async function listenTurboCopyUpdated(
     mockTurboListeners.delete(handler);
   };
 }
+
+export async function getFileIcon(
+  filename: string,
+  savePath?: string | null,
+  completed?: boolean
+): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<string | null>("get_file_icon", {
+      filename,
+      savePath: savePath ?? null,
+      completed: Boolean(completed),
+    });
+  } catch {
+    return null;
+  }
+}

@@ -1,18 +1,13 @@
 import React, { useMemo, useState } from "react";
 import {
-  Archive,
   ArrowDown,
   ArrowUp,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   Copy,
-  File,
   FileText,
-  Film,
   FolderOpen,
-  Music,
-  Package,
   Pause,
   Play,
   RefreshCw,
@@ -20,8 +15,9 @@ import {
   Trash2,
   ExternalLink,
 } from "lucide-react";
-import type { DownloadCategory, DownloadItem } from "../types";
+import type { DownloadItem } from "../types";
 import type { TranslationKey } from "../i18n";
+import { FileTypeIcon } from "./HdmIcons";
 import {
   formatBytes,
   formatEta,
@@ -53,26 +49,6 @@ interface ContextMenuState {
   x: number;
   y: number;
   item: DownloadItem;
-}
-
-function CategoryIcon({ category }: { category: DownloadCategory }) {
-  const icon = (() => {
-    switch (category) {
-      case "Videos":
-        return <Film size={13} className="idm-file-ico" />;
-      case "Audio":
-        return <Music size={13} className="idm-file-ico" />;
-      case "Documents":
-        return <FileText size={13} className="idm-file-ico" />;
-      case "Archives":
-        return <Archive size={13} className="idm-file-ico" />;
-      case "Programs":
-        return <Package size={13} className="idm-file-ico" />;
-      default:
-        return <File size={13} className="idm-file-ico" />;
-    }
-  })();
-  return <span className={`idm-file-badge badge-${category}`}>{icon}</span>;
 }
 
 function formatShortDate(iso: string): string {
@@ -279,7 +255,13 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
                   >
                     <td className="col-name" title={item.savePath || item.url}>
                       <div className="idm-name-cell">
-                        <CategoryIcon category={cat} />
+                        <FileTypeIcon
+                          filename={item.filename}
+                          savePath={item.savePath}
+                          completed={item.status === "completed"}
+                          category={cat}
+                          size={20}
+                        />
                         <span className="idm-filename">{item.filename}</span>
                         {item.hashMatched === true && (
                           <CheckCircle2 size={13} className="idm-hash-ok" />

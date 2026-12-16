@@ -1,27 +1,21 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
-  Archive,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
-  Cpu,
   ExternalLink,
-  File,
-  FileText,
-  Film,
   FolderOpen,
-  Music,
   Pause,
   Play,
   RefreshCw,
 } from "lucide-react";
 import type {
   AppSettings,
-  DownloadCategory,
   DownloadItem,
   Language,
   ThemeMode,
 } from "../types";
+import { FileTypeIcon } from "./HdmIcons";
 import { getTranslator, normalizeLanguage } from "../i18n";
 import {
   formatBytes,
@@ -52,23 +46,6 @@ interface StandaloneProgressWindowProps {
 }
 
 type ProgressTab = "status" | "limiter" | "options";
-
-function renderCompleteIcon(cat: DownloadCategory): React.ReactNode {
-  switch (cat) {
-    case "Archives":
-      return <Archive size={34} strokeWidth={1.7} />;
-    case "Videos":
-      return <Film size={34} strokeWidth={1.7} />;
-    case "Audio":
-      return <Music size={34} strokeWidth={1.7} />;
-    case "Programs":
-      return <Cpu size={34} strokeWidth={1.7} />;
-    case "Documents":
-      return <FileText size={34} strokeWidth={1.7} />;
-    default:
-      return <File size={34} strokeWidth={1.7} />;
-  }
-}
 
 export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> = ({
   downloadId,
@@ -299,8 +276,14 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
       <div className="idm-standalone-win">
         <div className="idm-standalone-body idm-complete-body">
           <div className="idm-complete-header">
-            <div className={`idm-preview-icon cat-${cat}`}>
-              {renderCompleteIcon(cat)}
+            <div className="idm-preview-icon">
+              <FileTypeIcon
+                filename={item.filename}
+                savePath={item.savePath}
+                completed={true}
+                category={cat}
+                size={40}
+              />
             </div>
             <div className="idm-complete-meta">
               <div className="idm-complete-badge">

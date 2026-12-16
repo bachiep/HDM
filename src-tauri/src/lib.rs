@@ -1,5 +1,6 @@
 pub mod clipboard;
 pub mod engine;
+pub mod file_icon;
 pub mod gdrive;
 pub mod grabber;
 pub mod hasher;
@@ -598,6 +599,15 @@ async fn install_ffmpeg_local(state: State<'_, AppState>) -> Result<String, Stri
 }
 
 #[tauri::command]
+async fn get_file_icon(
+    filename: String,
+    save_path: Option<String>,
+    completed: Option<bool>,
+) -> Result<Option<String>, String> {
+    file_icon::resolve_file_icon(filename, save_path, completed.unwrap_or(false)).await
+}
+
+#[tauri::command]
 async fn get_downloads(state: State<'_, AppState>) -> Result<Vec<DownloadItem>, String> {
     Ok(state.engine.get_downloads().await)
 }
@@ -1053,6 +1063,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            get_file_icon,
             get_downloads,
             add_download,
             pause_download,

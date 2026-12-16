@@ -1,18 +1,17 @@
 import React, { useState } from "react";
-import {
-  Globe,
-  Pause,
-  Play,
-  Plus,
-  Search,
-  Settings,
-  Square,
-  Trash2,
-  X,
-} from "lucide-react";
+import { Search, X } from "lucide-react";
 import type { ActiveView, DownloadItem, Language, ThemeMode } from "../types";
 import type { TranslationKey } from "../i18n";
 import { LANGUAGES } from "../i18n";
+import {
+  ToolbarAddIcon,
+  ToolbarDeleteIcon,
+  ToolbarGrabberIcon,
+  ToolbarPauseAllIcon,
+  ToolbarPauseIcon,
+  ToolbarResumeIcon,
+  ToolbarSettingsIcon,
+} from "./HdmIcons";
 
 interface ToolbarProps {
   activeView: ActiveView;
@@ -264,7 +263,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
       <header className="idm-toolbar" role="toolbar" aria-label="HDM Toolbar">
         <div className="idm-toolbar-actions">
           <button type="button" className="idm-tool-btn" onClick={onOpenAdd}>
-            <Plus size={19} className="ico-add" />
+            <ToolbarAddIcon size={22} />
             <span>{t("addUrl")}</span>
           </button>
 
@@ -274,7 +273,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             disabled={!canResume}
             onClick={onResumeSelected}
           >
-            <Play size={19} className="ico-resume" />
+            <ToolbarResumeIcon size={22} />
             <span>{t("actionResume")}</span>
           </button>
 
@@ -284,7 +283,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             disabled={!canPause}
             onClick={onPauseSelected}
           >
-            <Pause size={19} className="ico-stop" />
+            <ToolbarPauseIcon size={22} />
             <span>{t("actionPause")}</span>
           </button>
 
@@ -294,7 +293,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             disabled={!hasActiveDownloads}
             onClick={onPauseAll}
           >
-            <Square size={18} className="ico-stopall" />
+            <ToolbarPauseAllIcon size={22} />
             <span>{t("pauseAll")}</span>
           </button>
 
@@ -304,19 +303,19 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             disabled={!selectedItem}
             onClick={onDeleteSelected}
           >
-            <Trash2 size={19} className="ico-delete" />
+            <ToolbarDeleteIcon size={22} />
             <span>{t("actionDelete")}</span>
           </button>
 
           <div className="idm-toolbar-sep" />
 
           <button type="button" className="idm-tool-btn" onClick={onOpenSettings}>
-            <Settings size={19} />
+            <ToolbarSettingsIcon size={22} />
             <span>{t("settings")}</span>
           </button>
 
           <button type="button" className="idm-tool-btn" onClick={onOpenSiteGrabber}>
-            <Globe size={19} className="ico-accent" />
+            <ToolbarGrabberIcon size={22} />
             <span>{t("siteGrabber")}</span>
           </button>
         </div>

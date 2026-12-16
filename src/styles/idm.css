@@ -185,15 +185,18 @@
 
 .idm-tool-btn:disabled {
   opacity: 0.42;
+  filter: grayscale(0.35);
   cursor: default;
 }
 
-.idm-tool-btn .ico-add { color: var(--idm-green); }
-.idm-tool-btn .ico-resume { color: var(--idm-green); }
-.idm-tool-btn .ico-stop { color: var(--idm-orange); }
-.idm-tool-btn .ico-stopall { color: var(--idm-red); }
-.idm-tool-btn .ico-delete { color: var(--idm-red); }
-.idm-tool-btn .ico-accent { color: var(--idm-accent); }
+.idm-tb-svg {
+  flex-shrink: 0;
+  filter: drop-shadow(0 1px 1px rgba(15, 23, 42, 0.12));
+}
+
+.idm-sb-svg {
+  flex-shrink: 0;
+}
 
 .idm-toolbar-sep {
   width: 1px;
@@ -489,48 +492,25 @@
   color: var(--idm-text);
 }
 
-.idm-file-badge {
-  width: 22px;
-  height: 22px;
-  border-radius: 5px;
+.idm-file-icon-wrap {
+  width: 20px;
+  height: 20px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
 }
 
-.idm-file-badge.badge-Videos {
-  background: rgba(139, 92, 246, 0.11);
-  color: #7c3aed;
-}
-.idm-file-badge.badge-Audio {
-  background: rgba(236, 72, 153, 0.11);
-  color: #db2777;
-}
-.idm-file-badge.badge-Documents {
-  background: rgba(37, 99, 235, 0.11);
-  color: #2563eb;
-}
-.idm-file-badge.badge-Archives {
-  background: rgba(217, 119, 6, 0.11);
-  color: #d97706;
-}
-.idm-file-badge.badge-Programs {
-  background: rgba(5, 150, 105, 0.11);
-  color: #059669;
-}
-.idm-file-badge.badge-Other {
-  background: rgba(100, 116, 139, 0.11);
-  color: var(--idm-text-muted);
+.idm-native-file-ico,
+.idm-fluent-file-svg {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  flex-shrink: 0;
+  pointer-events: none;
 }
 
-:root[data-theme="dark"] .idm-file-badge.badge-Videos { color: #a78bfa; }
-:root[data-theme="dark"] .idm-file-badge.badge-Audio { color: #f472b6; }
-:root[data-theme="dark"] .idm-file-badge.badge-Documents { color: #60a5fa; }
-:root[data-theme="dark"] .idm-file-badge.badge-Archives { color: #fbbf24; }
-:root[data-theme="dark"] .idm-file-badge.badge-Programs { color: #34d399; }
-
-.idm-file-ico { flex-shrink: 0; }
 .idm-hash-ok { color: var(--idm-green); flex-shrink: 0; }
 
 .idm-status-cell {
@@ -1198,21 +1178,15 @@
 }
 
 .idm-preview-icon {
-  width: 60px;
-  height: 60px;
+  width: 58px;
+  height: 58px;
   border-radius: 10px;
   display: grid;
   place-items: center;
-  background: var(--idm-bg);
-  border: 1px solid var(--idm-border);
-  color: var(--idm-text-muted);
+  background: var(--idm-header-bg);
+  border: 1px solid var(--idm-border-subtle);
+  flex-shrink: 0;
 }
-
-.idm-preview-icon.cat-Archives { color: var(--idm-orange); }
-.idm-preview-icon.cat-Videos { color: #8b5cf6; }
-.idm-preview-icon.cat-Audio { color: #ec4899; }
-.idm-preview-icon.cat-Programs { color: var(--idm-green); }
-.idm-preview-icon.cat-Documents { color: var(--idm-accent); }
 
 .idm-preview-ext {
   font-size: 10.5px;
