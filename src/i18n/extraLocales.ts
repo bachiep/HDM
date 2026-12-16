@@ -362,6 +362,7 @@ export const extraLocales: Record<ExtraLang, Record<TranslationKey, string>> = {
     mediaTabSubtitles: "자막",
     mediaTabChannel: "채널 / 재생목록",
     mediaTabInspector: "미디어 정보",
+    grabberFilterCustom: "사용자 지정",
   },
   es: {
     appTitle: "HDM",
@@ -722,6 +723,7 @@ export const extraLocales: Record<ExtraLang, Record<TranslationKey, string>> = {
     mediaTabSubtitles: "Subtítulos",
     mediaTabChannel: "Canal / Lista",
     mediaTabInspector: "Inspector",
+    grabberFilterCustom: "Personalizado",
   },
   fr: {
     appTitle: "HDM",
@@ -1082,6 +1084,7 @@ export const extraLocales: Record<ExtraLang, Record<TranslationKey, string>> = {
     mediaTabSubtitles: "Sous-titres",
     mediaTabChannel: "Chaîne / Playlist",
     mediaTabInspector: "Inspecteur",
+    grabberFilterCustom: "Personnalisé",
   },
   de: {
     appTitle: "HDM",
@@ -1442,5 +1445,6 @@ export const extraLocales: Record<ExtraLang, Record<TranslationKey, string>> = {
     mediaTabSubtitles: "Untertitel",
     mediaTabChannel: "Kanal / Playlist",
     mediaTabInspector: "Inspektor",
+    grabberFilterCustom: "Benutzerdefiniert",
   },
 };

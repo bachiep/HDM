@@ -214,7 +214,7 @@ fn write_native_message(val: &Value) -> io::Result<()> {
 
 pub fn is_bridge_running(ws_port: u16) -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], ws_port));
-    TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()
+    TcpStream::connect_timeout(&addr, Duration::from_millis(60)).is_ok()
 }
 
 /// Handles `{"action": "ping"}` without spawning `hdm.exe`.
@@ -254,9 +254,9 @@ pub fn with_request_id(mut reply: Value, request_id: Option<&Value>) -> Value {
 
 fn wait_for_bridge_ready(ws_port: u16) -> Result<(), String> {
     let addr = SocketAddr::from(([127, 0, 0, 1], ws_port));
-    for _ in 0..30 {
-        std::thread::sleep(Duration::from_millis(200));
-        if TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok() {
+    for _ in 0..170 {
+        std::thread::sleep(Duration::from_millis(35));
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_ok() {
             return Ok(());
         }
     }
@@ -292,7 +292,16 @@ fn launch_hdm_main_gui(ws_port: u16) -> Result<(), String> {
     wait_for_bridge_ready(ws_port)
 }
 
-async fn forward_to_bridge(port: u16, token: &str, msg: Value) -> Result<Value, String> {
+type BridgeWsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+struct CachedBridgeWs {
+    port: u16,
+    token: String,
+    ws: BridgeWsStream,
+}
+
+async fn connect_and_auth_bridge(port: u16, token: &str) -> Result<CachedBridgeWs, String> {
     let url = format!("ws://127.0.0.1:{}", port);
     let (mut ws, _) = tokio_tungstenite::connect_async(&url)
         .await
@@ -315,23 +324,64 @@ async fn forward_to_bridge(port: u16, token: &str, msg: Value) -> Result<Value, 
         return Err(format!("WS auth rejected: {}", auth_reply));
     }
 
+    Ok(CachedBridgeWs {
+        port,
+        token: token.to_string(),
+        ws,
+    })
+}
+
+async fn send_on_ws(ws: &mut BridgeWsStream, msg: &Value) -> Result<Value, String> {
     let msg_type = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
     if msg_type == "add_download" || msg_type == "show_main" {
         ws.send(Message::Text(msg.to_string()))
             .await
             .map_err(|e| format!("WS forward failed: {}", e))?;
-        if let Some(Ok(Message::Text(txt))) = ws.next().await {
-            let _ = ws.close(None).await;
-            return Ok(serde_json::from_str(&txt).unwrap_or_else(|_| json!({ "ok": true })));
+        match ws.next().await {
+            Some(Ok(Message::Text(txt))) => {
+                return Ok(serde_json::from_str(&txt).unwrap_or_else(|_| json!({ "ok": true })));
+            }
+            Some(Ok(Message::Close(_))) | None => {
+                return Err("WS closed before ACK".to_string());
+            }
+            Some(Err(e)) => {
+                return Err(format!("WS recv failed: {}", e));
+            }
+            _ => {}
         }
     }
-
-    let _ = ws.close(None).await;
     Ok(json!({ "ok": true, "launched": true }))
 }
 
+async fn send_via_cached_ws(
+    cache: &mut Option<CachedBridgeWs>,
+    port: u16,
+    token: &str,
+    msg: &Value,
+) -> Result<Value, String> {
+    let needs_new = match cache.as_ref() {
+        Some(c) => c.port != port || c.token != token,
+        None => true,
+    };
+
+    if !needs_new {
+        if let Some(cached) = cache.as_mut() {
+            if let Ok(reply) = send_on_ws(&mut cached.ws, msg).await {
+                return Ok(reply);
+            }
+        }
+        *cache = None;
+    }
+
+    let mut fresh = connect_and_auth_bridge(port, token).await?;
+    let reply = send_on_ws(&mut fresh.ws, msg).await?;
+    *cache = Some(fresh);
+    Ok(reply)
+}
+
 /// Entry point when invoked by Chrome/Edge Native Messaging.
-/// Keeps a persistent `connectNative` stdio loop until the browser closes stdin (EOF).
+/// Keeps a persistent `connectNative` stdio loop and reusable authenticated WS bridge
+/// until the browser closes stdin (EOF).
 pub fn run_native_host() {
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -343,6 +393,8 @@ pub fn run_native_host() {
             return;
         }
     };
+
+    let mut ws_cache: Option<CachedBridgeWs> = None;
 
     loop {
         let msg = match read_native_message() {
@@ -368,15 +420,17 @@ pub fn run_native_host() {
         if is_show_main_action(&msg) {
             let reply = if is_bridge_running(settings.ws_port) {
                 let ws_msg = json!({ "type": "show_main" });
-                match rt.block_on(forward_to_bridge(
+                match rt.block_on(send_via_cached_ws(
+                    &mut ws_cache,
                     settings.ws_port,
                     &settings.ws_token,
-                    ws_msg,
+                    &ws_msg,
                 )) {
                     Ok(r) => json!({ "ok": true, "reply": r }),
                     Err(e) => json!({ "ok": false, "error": e }),
                 }
             } else {
+                ws_cache = None;
                 match launch_hdm_main_gui(settings.ws_port) {
                     Ok(()) => json!({ "ok": true, "launched": true }),
                     Err(e) => json!({ "ok": false, "error": e }),
@@ -390,13 +444,25 @@ pub fn run_native_host() {
         }
 
         if is_add_download_action(&msg) {
-            if let Err(e) = ensure_hdm_gui_running(settings.ws_port) {
-                let out = with_request_id(json!({ "ok": false, "error": e }), request_id.as_ref());
-                if write_native_message(&out).is_err() {
-                    break;
+            let was_running = is_bridge_running(settings.ws_port);
+            if !was_running {
+                ws_cache = None;
+                if let Err(e) = ensure_hdm_gui_running(settings.ws_port) {
+                    let out =
+                        with_request_id(json!({ "ok": false, "error": e }), request_id.as_ref());
+                    if write_native_message(&out).is_err() {
+                        break;
+                    }
+                    continue;
                 }
-                continue;
             }
+
+            // Reload settings after cold-wake in case a brand-new ws_token was generated on boot.
+            let fresh_settings = if was_running {
+                settings
+            } else {
+                storage::load_settings()
+            };
 
             let mut forward_msg = msg;
             if forward_msg.get("type").and_then(|v| v.as_str()).is_none() {
@@ -405,13 +471,27 @@ pub fn run_native_host() {
                 }
             }
 
-            let reply = match rt.block_on(forward_to_bridge(
-                settings.ws_port,
-                &settings.ws_token,
-                forward_msg,
+            let reply = match rt.block_on(send_via_cached_ws(
+                &mut ws_cache,
+                fresh_settings.ws_port,
+                &fresh_settings.ws_token,
+                &forward_msg,
             )) {
                 Ok(r) => json!({ "ok": true, "reply": r }),
-                Err(e) => json!({ "ok": false, "error": e }),
+                Err(first_err) => {
+                    // Retry once with freshly loaded settings in case token rotated.
+                    let reloaded = storage::load_settings();
+                    ws_cache = None;
+                    match rt.block_on(send_via_cached_ws(
+                        &mut ws_cache,
+                        reloaded.ws_port,
+                        &reloaded.ws_token,
+                        &forward_msg,
+                    )) {
+                        Ok(r) => json!({ "ok": true, "reply": r }),
+                        Err(_) => json!({ "ok": false, "error": first_err }),
+                    }
+                }
             };
             let out = with_request_id(reply, request_id.as_ref());
             if write_native_message(&out).is_err() {
@@ -533,5 +613,73 @@ mod tests {
         assert_eq!(r_unsup["ok"], false);
         assert_eq!(r_unsup["error"], "Unsupported action");
         assert_eq!(r_unsup["requestId"], "abc-123");
+    }
+
+    #[tokio::test]
+    async fn test_cached_ws_reuses_single_authenticated_connection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let accept_ref = Arc::clone(&accept_count);
+
+        let srv = tokio::spawn(async move {
+            for conn_idx in 0..2 {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                accept_ref.fetch_add(1, Ordering::SeqCst);
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                // First message must be auth
+                if let Some(Ok(Message::Text(txt))) = ws.next().await {
+                    assert!(txt.contains("tok_secret"));
+                    ws.send(Message::Text(json!({ "type": "auth_ok" }).to_string()))
+                        .await
+                        .unwrap();
+                }
+                let max_msgs = if conn_idx == 0 { 2 } else { 1 };
+                for _ in 0..max_msgs {
+                    if let Some(Ok(Message::Text(txt))) = ws.next().await {
+                        let v: Value = serde_json::from_str(&txt).unwrap();
+                        ws.send(Message::Text(
+                            json!({ "ok": true, "echo": v["type"] }).to_string(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                }
+                let _ = ws.close(None).await;
+            }
+        });
+
+        let mut cache: Option<CachedBridgeWs> = None;
+        let r1 = send_via_cached_ws(
+            &mut cache,
+            port,
+            "tok_secret",
+            &json!({ "type": "add_download", "url": "https://example.com/a.zip" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r1["echo"], "add_download");
+
+        let r2 = send_via_cached_ws(&mut cache, port, "tok_secret", &json!({ "type": "show_main" }))
+            .await
+            .unwrap();
+        assert_eq!(r2["echo"], "show_main");
+        // Both calls reused 1 single TCP/WS connection!
+        assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+
+        // Server closed conn 0 after 2 messages; 3rd call must transparently reconnect!
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let r3 = send_via_cached_ws(&mut cache, port, "tok_secret", &json!({ "type": "show_main" }))
+            .await
+            .unwrap();
+        assert_eq!(r3["echo"], "show_main");
+        assert_eq!(accept_count.load(Ordering::SeqCst), 2);
+
+        srv.abort();
     }
 }

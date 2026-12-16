@@ -389,6 +389,7 @@ export const translations = {
     mediaTabSubtitles: "Subtitles",
     mediaTabChannel: "Channel / Playlist",
     mediaTabInspector: "Inspector",
+    grabberFilterCustom: "Custom",
   },
   vi: {
     appTitle: "HDM",
@@ -749,6 +750,7 @@ export const translations = {
     mediaTabSubtitles: "Phụ đề",
     mediaTabChannel: "Kênh / Playlist",
     mediaTabInspector: "Thông tin tệp",
+    grabberFilterCustom: "Tùy chỉnh",
   },
   ja: {
     appTitle: "HDM",
@@ -1109,6 +1111,7 @@ export const translations = {
     mediaTabSubtitles: "字幕",
     mediaTabChannel: "チャンネル",
     mediaTabInspector: "メディア情報",
+    grabberFilterCustom: "カスタム",
   },
   zh: {
     appTitle: "HDM",
@@ -1469,6 +1472,7 @@ export const translations = {
     mediaTabSubtitles: "字幕",
     mediaTabChannel: "频道 / 列表",
     mediaTabInspector: "媒体检查",
+    grabberFilterCustom: "自定义",
   },
 } as const;
 

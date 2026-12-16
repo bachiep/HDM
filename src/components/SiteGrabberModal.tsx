@@ -121,7 +121,7 @@ export const SiteGrabberModal: React.FC<SiteGrabberModalProps> = ({
     { id: "archives", label: t("catArchives") },
     { id: "documents", label: t("catDocuments") },
     { id: "images", label: t("grabberFilterImages") },
-    { id: "custom", label: "Custom" },
+    { id: "custom", label: t("grabberFilterCustom") },
   ];
 
   return (
@@ -231,14 +231,14 @@ export const SiteGrabberModal: React.FC<SiteGrabberModalProps> = ({
               <div className="toolbar-group">
                 <button
                   type="button"
-                  className="bridge-copy-btn"
+                  className="idm-mini-btn"
                   onClick={() => setSelectedUrls(new Set(resources.map((r) => r.url)))}
                 >
                   {t("grabberSelectAll")}
                 </button>
                 <button
                   type="button"
-                  className="bridge-copy-btn"
+                  className="idm-mini-btn"
                   onClick={() => setSelectedUrls(new Set())}
                 >
                   {t("grabberDeselectAll")}

@@ -3,12 +3,22 @@
 </p>
 
 <p align="center">
-  <strong>Hyper Download Manager (HDM) v2.5.0</strong> — A modern, open-source, high-speed multi-connection download manager and adaptive small-file transfer accelerator built with <strong>Rust</strong>, <strong>Tauri v2</strong>, and <strong>React + TypeScript</strong>.
+  <strong>Hyper Download Manager (HDM) v2.9.0</strong> — A clean, instant, open-source multi-connection download manager, Pro Media Studio, and adaptive small-file transfer accelerator built with <strong>Rust</strong>, <strong>Tauri v2</strong>, and <strong>React + TypeScript</strong>.
 </p>
 
 ---
 
-## Highlights (v2.5.0)
+## Highlights (v2.9.0)
+
+- **Instant `0 ms` Browser Takeover & `< 30 ms` Pre-Warmed IDM Dialogs (`background.js`, `native_host.rs`, `prompts.rs`)**:
+  - **Synchronous `0 ms` Interception**: Suppresses the Edge/Chrome downloads bubble (`downloads.ui`), cancels and erases browser downloads on the first tick before any `await`, captures `totalBytes` + `webRequest` LRU headers (`Content-Length`, `Content-Type`, RFC 5987 `Content-Disposition`), parses S3 / Cloudflare R2 / ZeroFS signed query-param filenames (`response-content-disposition`, `rscd`, `filename`) and 302 redirects, forwards session cookies (`chrome.cookies.getAll`), and supports `Alt+Click` 3-second bypass.
+  - **Pre-Warmed Standby Window & Persistent Native Host Bridge**: Keeps a hidden `confirm-pool-*` WebView2 dialog ready for `< 30 ms` pop-up without flashing the main window; `hdm.exe --native-host` uses `35 ms` cold-wake polling and a persistent authenticated WebSocket connection (`CachedBridgeWs`) with automatic token-sync retry.
+  - **1:1 Classic IDM Clean UI**: Compact 4-field **Download File Info (`540×296` / `540×348` for media)** with collapsible **Advanced options**, **Download Progress (`560×460` / `560×285`)** with formatted per-connection byte progress, **Download Complete (`560×255`)**, **5-Tab Options** dialog, zero-noise Sidebar tree, Light-by-default + Dark theme, flat `256px` Extension popup, and 8-language localization aligned with `idm_vn.lng`.
+
+- **High-Throughput Rust Engine (`engine.rs`, `gdrive.rs`, `ytdlp.rs`)**:
+  - **HTTP/1.1 & HTTP/2 Adaptive-Window 8–32 Connection Engine**: Enabled with `.tcp_nodelay(true)`, `.tcp_keepalive(30s)`, `.http2_adaptive_window(true)`, dynamic work-stealing (`StealBoard`), 1.5s sliding-window speed/ETA, per-chunk exponential-backoff auto-retry (`429/500/502/503/504`), Windows disk-space pre-check (`GetDiskFreeSpaceExW`), HTML login-trap warning banner, and single-broadcast 250ms WebView2 IPC.
+  - **Adaptive 8-Connection Video + Audio + FFmpeg Fast-Mux**: Resolves YouTube & 70+ sites (`--js-runtimes node`), downloads video & audio streams in parallel with 8 connections and preserves temp state across Pause/Resume, then fast-muxes with `-c:v copy -c:a aac -movflags +faststart`.
+  - **SPA-Resilient Video Hover Button (`content.js`)**: Hover-only floating download button (auto-hides after 1.5s and in fullscreen) that cleanly resets on YouTube/Facebook/TikTok/X SPA `<video>` reuse (`yt-navigate-finish` / `popstate`) and never downloads bare homepages.
 
 - **IDM Core Engine & Power-User Parity (Rounds 1–4)**:
   - **Per-Chunk Auto-Retry & Windows Disk-Space Pre-Check (`engine.rs`)**: Automatically retries transient network drops and HTTP `429/500/502/503/504` from exact byte offsets (`Range: bytes=<offset>-<end>`) with exponential backoff (`max_retries`, `retry_delay_secs`), and checks volume free space via `GetDiskFreeSpaceExW` before pre-allocating files.
@@ -38,8 +48,8 @@
 - **Download Scheduler + System Tray + Windows Clipboard Watcher**: Local `HH:MM` active-window scheduler with post-completion actions (`notify`, `none`, `sleep`, `shutdown`), single-instance system tray (`Show HDM`, `Pause All`, `Resume All`, `Quit`, minimize-to-tray), and live clipboard URL detection banner.
 - **HDM TurboCopy (AIMD Adaptive Multi-Thread Small-File Transfer)**: Decoupled multi-reader RAM-buffered pipeline (`auto` with Win32 `GetDriveTypeW` + `GetVolumeInformationW` FAT32/exFAT/NTFS detection and AIMD writer tuning `2..=12`, `ssd`, `removable`, and `burst_tar` POSIX USTAR 0%-store sequential archiver) + Windows Explorer HKCU context menu (`Transfer with HDM TurboCopy`).
 - **Built-in Cryptographic Integrity Verification**: Single-pass streaming SHA-256 & MD5 hashing with instant match/mismatch badges against expected checksums.
-- **Chrome & Edge Manifest V3 Extension (v2.5.0)**: Zero-error Native Messaging ping check when HDM is closed, pause-while-waking auto-interception with Chromium history-replay (`state === "in_progress"`, `< 15s`), `excludedDomains` (`localhost`, `127.0.0.1`), and 3s duplicate guards, Google Drive auto-interception & right-click download support, context menus (`Download video / playlist with HDM`), per-tab HLS/DASH/video/audio media sniffer, and **Send All Page Media**.
-- **Apple HIG Liquid Glass UI + 8 Languages**: Dark & Light themes, 60-tick throughput sparkline, per-chunk visual progress bars, tabular numerals (`tnum`), and live-switchable **English (`en`)**, **Vietnamese (`vi`)**, **Japanese (`ja`)**, **Simplified Chinese (`zh`)**, **Korean (`ko`)**, **Spanish (`es`)**, **French (`fr`)**, and **German (`de`)**.
+- **Chrome & Edge Manifest V3 Extension (v2.9.0)**: Zero-error Native Messaging bridge with zero idle polling when HDM is closed, synchronous `0 ms` first-tick interception (`downloads.ui` suppression + `totalBytes` + S3/R2/ZeroFS query-param & 302 redirect detection), Chromium history-replay & `byExtensionId` guards, `Alt+Click` bypass, session cookie forwarding, Google Drive support, SPA-resilient hover video button, and flat `256px` Light/Dark popup.
+- **Classic IDM Desktop UI + 8 Languages**: Clean Light (default) & Dark themes, 5-tab Options dialog, per-chunk visual progress bars, tabular numerals (`tnum`), and live-switchable **English (`en`)**, **Vietnamese (`vi`)**, **Japanese (`ja`)**, **Simplified Chinese (`zh`)**, **Korean (`ko`)**, **Spanish (`es`)**, **French (`fr`)**, and **German (`de`)**.
 
 ---
 
@@ -58,7 +68,7 @@
 | **Built-in SHA-256 & MD5 Verifier** | Single-pass streaming hash + expected checksum match | Not built-in |
 | **Adaptive Small-File Copy (TurboCopy)** | AIMD multi-thread (`auto`, `ssd`, `removable`, `burst_tar`) + Explorer menu | Not available |
 | **Browser Integration Security** | Localhost `127.0.0.1` WS + Origin allowlist + 64-hex constant-time token | Native messaging host |
-| **UI & Themes** | Liquid Glass Dark & Light themes, 60-tick speed graph | Classic Windows 98/XP era UI |
+| **UI & Themes** | Clean Classic IDM Light & Dark themes, standalone dialogs, 5-tab Options | Classic Windows 98/XP era UI |
 | **Multi-Language UI** | Live switchable `en`, `vi`, `ja`, `zh`, `ko`, `es`, `fr`, `de` | Separate language packs |
 
 ---
@@ -67,11 +77,11 @@
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────┐
-│                    HDM Desktop App v2.5.0 (Tauri v2)                    │
+│                    HDM Desktop App v2.9.0 (Tauri v2)                    │
 ├───────────────────────────────────┬─────────────────────────────────────┤
 │   Frontend (React + TypeScript)   │      Backend (Rust + Tokio)         │
-│  • Liquid Glass UI & Dark/Light   │  • engine.rs: Range/Retry/Queue/EF2 │
-│  • Sortable Table + Properties    │  • gdrive.rs: Drive Direct Resolver │
+│  • Classic IDM Clean UI & 5-Tab   │  • engine.rs: HTTP/2 Range/Retry/EF2│
+│  • Pre-Warmed Confirm & Progress  │  • native_host.rs: Persistent Bridge│
 │  • Wildcard [01-24] + Refresh Link│  • media_parser.rs: Native HLS/DASH │
 │  • 6-Tab Pro Media Studio + Shorts│  • media_tools.rs: Mux/Compress/TTS │
 │  • TurboCopy Panel & Benchmark    │  • grabber.rs: Same-host crawler    │
@@ -84,10 +94,10 @@
                                                        │ ws://127.0.0.1:45890
                                                        │ Origin Check + 64-hex Auth
                                     ┌──────────────────┴──────────────────┐
-                                    │ Chrome / Edge MV3 Extension v2.5.0  │
-                                    │ • Auto-intercept + Site Exclusions  │
-                                    │ • Context menus + Send All Media    │
-                                    │ • HLS/DASH/Video/Audio sniffer      │
+                                    │ Chrome / Edge MV3 Extension v2.9.0  │
+                                    │ • 0ms Takeover + Cookies + Alt    │
+                                    │ • Signed-CDN / R2 / S3 + 302 Match│
+                                    │ • SPA Video Button + HLS/DASH     │
                                     └─────────────────────────────────────┘
 ```
 

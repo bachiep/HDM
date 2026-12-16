@@ -2004,6 +2004,45 @@
   color: var(--idm-text);
 }
 
+/* Crisp Flat Site Grabber Filter Chips & Result Rows */
+.filter-chip {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 4px;
+  font-size: 11.5px;
+  font-weight: 500;
+  background: var(--idm-surface);
+  border: 1px solid var(--idm-border);
+  color: var(--idm-text-muted);
+}
+
+.filter-chip:hover {
+  border-color: var(--idm-accent);
+  color: var(--idm-text);
+}
+
+.filter-chip.active {
+  background: var(--idm-row-selected);
+  border-color: var(--idm-accent);
+  color: var(--idm-accent);
+}
+
+.grabber-list {
+  border-radius: 4px;
+  border: 1px solid var(--idm-border);
+  background: var(--idm-surface);
+}
+
+.grabber-row {
+  border-radius: 0;
+  border-bottom: 1px solid var(--idm-border-subtle);
+  background: transparent;
+}
+
+.grabber-row.selected {
+  background: var(--idm-row-selected);
+}
+
 
 
 
