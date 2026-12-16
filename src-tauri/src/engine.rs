@@ -267,6 +267,143 @@ pub fn scrub_sensitive_headers(hdrs: &mut HashMap<String, String>) {
     });
 }
 
+const SHARED_HOSTING_SUFFIXES: &[&str] = &[
+    "github.io",
+    "githubusercontent.com",
+    "pages.dev",
+    "workers.dev",
+    "vercel.app",
+    "netlify.app",
+    "onrender.com",
+    "web.app",
+    "firebaseapp.com",
+    "fly.dev",
+    "railway.app",
+    "r2.dev",
+    "cloudfront.net",
+    "amazonaws.com",
+    "azurewebsites.net",
+    "blogspot.com",
+];
+
+const CCTLD_SECOND_LEVELS: &[&str] = &[
+    "com", "co", "net", "org", "edu", "gov", "ac", "mil", "or", "ne", "go",
+];
+
+/// Computes the registrable domain (eTLD+1) while respecting multi-label ccTLDs
+/// (`.edu.vn`, `.com.vn`, `.co.uk`, `.co.jp`, ...) and multi-tenant shared hosting suffixes
+/// (`github.io`, `workers.dev`, `pages.dev`, `vercel.app`, `r2.dev`, ...).
+pub fn registrable_domain(url: &Url) -> Option<String> {
+    if let Some(ip) = parse_url_ip(url) {
+        return Some(ip.to_string());
+    }
+    let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = host.split('.').filter(|p| !p.is_empty()).collect();
+    if parts.len() <= 2 {
+        return Some(host);
+    }
+    let last_two = format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]);
+    if SHARED_HOSTING_SUFFIXES.contains(&last_two.as_str()) {
+        return Some(format!(
+            "{}.{}",
+            parts[parts.len() - 3],
+            last_two
+        ));
+    }
+    let tld = parts[parts.len() - 1];
+    let sld = parts[parts.len() - 2];
+    if tld.len() == 2
+        && tld.bytes().all(|b| b.is_ascii_alphabetic())
+        && CCTLD_SECOND_LEVELS.contains(&sld)
+    {
+        return Some(format!(
+            "{}.{}.{}",
+            parts[parts.len() - 3],
+            sld,
+            tld
+        ));
+    }
+    Some(last_two)
+}
+
+/// Returns true only when two URLs belong to the same registrable domain (or identical IP).
+pub fn shares_same_registrable_domain(a: &Url, b: &Url) -> bool {
+    if parse_url_ip(a).is_some() || parse_url_ip(b).is_some() {
+        return parse_url_ip(a) == parse_url_ip(b);
+    }
+    match (registrable_domain(a), registrable_domain(b)) {
+        (Some(da), Some(db)) => da == db,
+        _ => false,
+    }
+}
+
+/// Validates a sub-resource URL (such as an HLS master variant playlist or media segment)
+/// against scheme, cloud-metadata/link-local, and cross-boundary SSRF rules.
+pub fn validate_subresource_url(origin: &Url, target: &Url) -> Result<(), String> {
+    if target.scheme() != "http" && target.scheme() != "https" {
+        return Err(format!(
+            "Blocked sub-resource with non-HTTP(S) scheme '{}'",
+            target.scheme()
+        ));
+    }
+    if is_link_local_or_unspecified_url(target) {
+        return Err("Blocked sub-resource targeting cloud metadata or link-local address".to_string());
+    }
+    if !is_internal_or_private_url(origin) && is_internal_or_private_url(target) {
+        return Err(
+            "Blocked cross-boundary SSRF from public manifest to internal/private address"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Clones `headers` and strips sensitive credentials (`Cookie`, `Cookie2`, `Authorization`,
+/// `Proxy-Authorization`) whenever `target` does not share `origin`'s registrable domain.
+pub fn sanitize_header_map_for_target(
+    origin: &Url,
+    target: &Url,
+    headers: &HeaderMap,
+) -> HeaderMap {
+    let mut out = headers.clone();
+    if !shares_same_registrable_domain(origin, target) {
+        out.remove("cookie");
+        out.remove("cookie2");
+        out.remove(reqwest::header::AUTHORIZATION);
+        out.remove(reqwest::header::PROXY_AUTHORIZATION);
+    }
+    out
+}
+
+/// Stamps Windows NTFS Mark-of-the-Web (`:Zone.Identifier`, `ZoneId=3`) on completed files
+/// downloaded from external Internet URLs so Windows Defender SmartScreen and Office
+/// Protected View remain active (matching Edge, Chrome, and IDM).
+pub fn apply_mark_of_the_web(path: &Path, source_url: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        let Ok(parsed) = Url::parse(source_url.trim()) else {
+            return;
+        };
+        if (parsed.scheme() != "http" && parsed.scheme() != "https")
+            || is_internal_or_private_url(&parsed)
+        {
+            return;
+        }
+        if !path.is_file() {
+            return;
+        }
+        let ads_path = format!("{}:Zone.Identifier", path.to_string_lossy());
+        let _ = std::fs::write(&ads_path, "[ZoneTransfer]\r\nZoneId=3\r\n");
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (path, source_url);
+    }
+}
+
 /// Redirect policy shared by every HDM HTTP client: max 10 hops, http(s) only,
 /// never downgrades from https to http, blocks cloud metadata / link-local targets,
 /// and blocks cross-boundary redirects from public hosts to loopback/private LAN hosts.
@@ -1861,6 +1998,15 @@ impl DownloadEngine {
             list.remove(pos)
         };
 
+        // Purge per-download in-memory credentials & rate-limit/tracking maps
+        self.ephemeral_auth.write().await.remove(id);
+        if let Ok(mut limits) = self.item_limits.write() {
+            limits.remove(id);
+        }
+        self.item_buckets.lock().await.remove(id);
+        self.speed_tracker.lock().await.remove(id);
+        self.scheduler_paused.lock().await.remove(id);
+
         let id_prefix = format!(".hdm_{}_", id);
         let save_path_buf = PathBuf::from(&removed.save_path);
         let parent_dir = save_path_buf.parent().map(Path::to_path_buf);
@@ -2189,6 +2335,13 @@ impl DownloadEngine {
             return Err("Export path cannot be empty".to_string());
         }
         let out_path = PathBuf::from(trimmed_path);
+        let ext_matches = out_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case(&fmt));
+        if !ext_matches {
+            return Err(format!("Export file path must end with .{}", fmt));
+        }
         if let Some(parent) = out_path.parent() {
             if !parent.as_os_str().is_empty() {
                 tokio::fs::create_dir_all(parent)
@@ -2277,15 +2430,15 @@ impl DownloadEngine {
             match outcome {
                 Ok(ControlSignal::Run) => {
                     // Never trust "finished": the file must really exist and be non-empty.
-                    let target_path = engine
+                    let target_info = engine
                         .downloads
                         .read()
                         .await
                         .iter()
                         .find(|d| d.id == id)
-                        .map(|d| d.save_path.clone());
-                    let guard_err: Option<String> = match target_path {
-                        Some(p) => match tokio::fs::metadata(&p).await {
+                        .map(|d| (d.save_path.clone(), d.url.clone()));
+                    let guard_err: Option<String> = match target_info.as_ref() {
+                        Some((p, _)) => match tokio::fs::metadata(p).await {
                             Ok(m) if m.is_file() && m.len() > 0 => None,
                             Ok(m) if m.is_file() => {
                                 Some("Download finished but the file is empty (0 bytes)".to_string())
@@ -2297,6 +2450,12 @@ impl DownloadEngine {
                         },
                         None => None,
                     };
+
+                    if guard_err.is_none() {
+                        if let Some((p, u)) = target_info.as_ref() {
+                            apply_mark_of_the_web(Path::new(p), u);
+                        }
+                    }
 
                     // Finished downloading! Run auto-hash if expected_hash is present.
                     let auto_hash = {
@@ -2967,13 +3126,14 @@ impl DownloadEngine {
     ) -> Result<DownloadItem, String> {
         let new_url = validate_url(&req.new_url)?;
 
-        let (old_total, old_headers, status, is_media, segmented) = {
+        let (old_url, old_total, old_headers, status, is_media, segmented) = {
             let list = self.downloads.read().await;
             let it = list
                 .iter()
                 .find(|d| d.id == req.id)
                 .ok_or_else(|| format!("Download '{}' not found", req.id))?;
             (
+                it.url.clone(),
                 it.total_size,
                 it.headers.clone(),
                 it.status.clone(),
@@ -2990,7 +3150,18 @@ impl DownloadEngine {
             _ => {}
         }
 
-        let headers = req.headers.clone().or(old_headers);
+        let headers = match req.headers.clone() {
+            Some(explicit) => Some(explicit),
+            None => old_headers.map(|mut inherited| {
+                let same_site = Url::parse(&old_url)
+                    .map(|old_u| shares_same_registrable_domain(&old_u, &new_url))
+                    .unwrap_or(false);
+                if !same_site {
+                    scrub_sensitive_headers(&mut inherited);
+                }
+                inherited
+            }),
+        };
 
         // Guard against pointing a half-finished file at a different resource.
         if !is_media && !segmented {
@@ -3269,8 +3440,15 @@ impl DownloadEngine {
             .await
             .map_err(|e| format!("Seek error: {}", e))?;
 
+        let manifest_url = Url::parse(&snap.url).map_err(|e| format!("Invalid manifest URL: {}", e))?;
         let urls = Arc::new(urls);
-        let hdrs = Arc::new(header_map);
+        let same_site_hdrs = Arc::new(header_map.clone());
+        let mut cross_map = header_map;
+        cross_map.remove("cookie");
+        cross_map.remove("cookie2");
+        cross_map.remove(reqwest::header::AUTHORIZATION);
+        cross_map.remove(reqwest::header::PROXY_AUTHORIZATION);
+        let cross_site_hdrs = Arc::new(cross_map);
         let client = self.http_client();
         let workers = 6usize;
 
@@ -3279,7 +3457,11 @@ impl DownloadEngine {
                 .map(move |i| {
                     let client = client.clone();
                     let urls = Arc::clone(&urls);
-                    let hdrs = Arc::clone(&hdrs);
+                    let hdrs = if shares_same_registrable_domain(&manifest_url, &urls[i]) {
+                        Arc::clone(&same_site_hdrs)
+                    } else {
+                        Arc::clone(&cross_site_hdrs)
+                    };
                     async move {
                         fetch_segment(&client, urls[i].as_str(), &hdrs)
                             .await
@@ -3493,10 +3675,19 @@ impl DownloadEngine {
                 .ok_or_else(|| "Download not found".to_string())?
         };
 
+        let expected_disk_len = item_snapshot
+            .chunks
+            .iter()
+            .map(|c| c.end.saturating_add(1))
+            .max()
+            .unwrap_or(0);
         let is_resuming = item_snapshot.resumable
             && !item_snapshot.chunks.is_empty()
             && item_snapshot.total_size.is_some()
-            && Path::new(&item_snapshot.save_path).exists();
+            && expected_disk_len > 0
+            && std::fs::metadata(&item_snapshot.save_path)
+                .map(|m| m.is_file() && m.len() == expected_disk_len)
+                .unwrap_or(false);
 
         let effective_url = item_snapshot
             .direct_url
@@ -6302,5 +6493,63 @@ https://example.com/file2.iso
         assert!(is_internal_or_private_url(&Url::parse("http://192.168.1.1/admin").unwrap()));
         assert!(is_internal_or_private_url(&Url::parse("http://10.0.0.5/internal").unwrap()));
         assert!(!is_internal_or_private_url(&Url::parse("https://releases.ubuntu.com/24.04/ubuntu.iso").unwrap()));
+    }
+
+    #[test]
+    fn test_bh08_bh11_registrable_domain_and_cross_origin_header_scrub() {
+        let u_phenikaa = Url::parse("https://canvas.phenikaa-uni.edu.vn/files/1").unwrap();
+        let u_phenikaa_cdn = Url::parse("https://cdn.phenikaa-uni.edu.vn/files/1").unwrap();
+        let u_evil_edu_vn = Url::parse("https://evil.edu.vn/steal").unwrap();
+        assert!(shares_same_registrable_domain(&u_phenikaa, &u_phenikaa_cdn));
+        assert!(!shares_same_registrable_domain(&u_phenikaa, &u_evil_edu_vn));
+
+        let u_gh_a = Url::parse("https://victim.github.io/app.zip").unwrap();
+        let u_gh_b = Url::parse("https://attacker.github.io/app.zip").unwrap();
+        assert!(!shares_same_registrable_domain(&u_gh_a, &u_gh_b));
+
+        let u_gdrive_a = Url::parse("https://drive.google.com/uc?id=1").unwrap();
+        let u_gdrive_b = Url::parse("https://drive.usercontent.google.com/download?id=1").unwrap();
+        assert!(shares_same_registrable_domain(&u_gdrive_a, &u_gdrive_b));
+
+        let mut hm = HeaderMap::new();
+        hm.insert("cookie", HeaderValue::from_static("SID=secret"));
+        hm.insert(
+            reqwest::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer tok"),
+        );
+        hm.insert(
+            reqwest::header::USER_AGENT,
+            HeaderValue::from_static("HDM/3.1"),
+        );
+
+        let same = sanitize_header_map_for_target(&u_phenikaa, &u_phenikaa_cdn, &hm);
+        assert!(same.contains_key("cookie"));
+        assert!(same.contains_key(reqwest::header::AUTHORIZATION));
+
+        let cross = sanitize_header_map_for_target(&u_phenikaa, &u_evil_edu_vn, &hm);
+        assert!(!cross.contains_key("cookie"));
+        assert!(!cross.contains_key(reqwest::header::AUTHORIZATION));
+        assert!(cross.contains_key(reqwest::header::USER_AGENT));
+    }
+
+    #[tokio::test]
+    async fn test_bh14_export_extension_enforced_and_motw_stamps_ntfs() {
+        let engine = DownloadEngine::new_for_test();
+        let bad = engine
+            .export_downloads_list("C:\\temp\\evil.bat".to_string(), "txt".to_string())
+            .await;
+        assert!(bad.is_err(), "export_downloads_list must reject non-.txt/.ef2 paths");
+
+        #[cfg(target_os = "windows")]
+        {
+            let tmp = std::env::temp_dir().join(format!("hdm_motw_{}.bin", Uuid::new_v4()));
+            std::fs::write(&tmp, b"hello-motw").unwrap();
+            apply_mark_of_the_web(&tmp, "https://releases.ubuntu.com/test.bin");
+            let ads = format!("{}:Zone.Identifier", tmp.to_string_lossy());
+            if let Ok(content) = std::fs::read_to_string(&ads) {
+                assert!(content.contains("ZoneId=3"));
+            }
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 }

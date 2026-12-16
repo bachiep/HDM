@@ -1188,6 +1188,34 @@ impl TurboCopyManager {
         dst_root.join(format!("{} - {}{}", stem, Uuid::new_v4(), ext))
     }
 
+    /// Collision-safe destination directory name when pasting a folder into its own parent
+    /// (`Folder` -> `Folder - Copy`, `Folder - Copy (2)`, ...).
+    pub(crate) fn resolve_paste_dir_dest(
+        src_dir: &Path,
+        dst_root: &Path,
+        folder_name: &str,
+    ) -> PathBuf {
+        let mut target = dst_root.join(folder_name);
+        let same_dir = match (fs::canonicalize(src_dir), fs::canonicalize(&target)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        };
+        if !same_dir {
+            return target;
+        }
+        target = dst_root.join(format!("{} - Copy", folder_name));
+        let mut n = 2u32;
+        while target.exists() && n < 10_000 {
+            target = dst_root.join(format!("{} - Copy ({})", folder_name, n));
+            n += 1;
+        }
+        if target.exists() {
+            dst_root.join(format!("{} - {}", folder_name, Uuid::new_v4()))
+        } else {
+            target
+        }
+    }
+
     /// 1-click automatic paste from Windows Explorer (`Ctrl+C` -> Right-click `HDM TurboCopy: Dán vào đây`).
     /// Supports both copied folders and arbitrary lists of individual files.
     pub async fn start_paste_job(
@@ -1209,11 +1237,11 @@ impl TurboCopyManager {
             .map_err(|e| format!("Cannot access destination folder: {}", e))?;
         let dst_canon = fs::canonicalize(&dst_root).unwrap_or_else(|_| dst_root.clone());
 
-        // Guard against pasting a folder into itself or a subdirectory of itself
+        // Guard against pasting a folder into itself (dst == src) or any subdirectory of itself
         for s in &valid_sources {
             if s.is_dir() {
                 if let Ok(src_canon) = fs::canonicalize(s) {
-                    if dst_canon.starts_with(&src_canon) && dst_canon != src_canon {
+                    if dst_canon.starts_with(&src_canon) {
                         return Err(format!(
                             "Cannot paste folder '{}' inside itself",
                             s.display()
@@ -1229,19 +1257,7 @@ impl TurboCopyManager {
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| "CopiedFolder".to_string());
-            let mut target = dst_root.join(&folder_name);
-            let same_dir = match (fs::canonicalize(&valid_sources[0]), fs::canonicalize(&target)) {
-                (Ok(a), Ok(b)) => a == b,
-                _ => false,
-            };
-            if same_dir {
-                target = dst_root.join(format!("{} - Copy", folder_name));
-                let mut n = 2u32;
-                while target.exists() && n < 10_000 {
-                    target = dst_root.join(format!("{} - Copy ({})", folder_name, n));
-                    n += 1;
-                }
-            }
+            let target = Self::resolve_paste_dir_dest(&valid_sources[0], &dst_root, &folder_name);
             return self
                 .start_job(TurboCopyRequest {
                     source_dir: valid_sources[0].to_string_lossy().to_string(),
@@ -1312,13 +1328,7 @@ impl TurboCopyManager {
                             .map(|n| n.to_string_lossy().to_string())
                             .unwrap_or_else(|| "folder".to_string());
                         if let Ok((dirs, files, _)) = scan_source_tree(&s) {
-                            let mut sub_dst = dst_scan.join(&base_name);
-                            if matches!(
-                                (fs::canonicalize(&s), fs::canonicalize(&sub_dst)),
-                                (Ok(a), Ok(b)) if a == b
-                            ) {
-                                sub_dst = dst_scan.join(format!("{} - Copy", base_name));
-                            }
+                            let sub_dst = Self::resolve_paste_dir_dest(&s, &dst_scan, &base_name);
                             let _ = fs::create_dir_all(&sub_dst);
                             for d in dirs {
                                 let _ = fs::create_dir_all(sub_dst.join(d));
@@ -1790,5 +1800,35 @@ mod tests {
             .expect("long Vietnamese UTF-8 header must succeed");
         let name_end = out_vi[..100].iter().position(|&b| b == 0).unwrap_or(100);
         assert!(std::str::from_utf8(&out_vi[..name_end]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_bh12_paste_into_self_rejected_and_copy_dir_collision_incremented() {
+        let base = std::env::temp_dir().join(format!("hdm_bh12_{}", Uuid::new_v4()));
+        let folder = base.join("Project");
+        let existing_copy = base.join("Project - Copy");
+        let extra_file = base.join("readme.txt");
+        fs::create_dir_all(&folder).unwrap();
+        fs::create_dir_all(&existing_copy).unwrap();
+        fs::write(&extra_file, b"hi").unwrap();
+
+        // 1. Pasting [Project, readme.txt] into Project itself (dst == src) must be rejected!
+        let mgr = TurboCopyManager::new();
+        let err = mgr
+            .start_paste_job(
+                vec![
+                    folder.to_string_lossy().to_string(),
+                    extra_file.to_string_lossy().to_string(),
+                ],
+                folder.to_string_lossy().to_string(),
+            )
+            .await;
+        assert!(err.is_err(), "pasting folder into itself must fail");
+
+        // 2. Pasting Project into its parent where "Project - Copy" already exists must pick "Project - Copy (2)"
+        let next = TurboCopyManager::resolve_paste_dir_dest(&folder, &base, "Project");
+        assert_eq!(next, base.join("Project - Copy (2)"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

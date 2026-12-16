@@ -145,18 +145,74 @@ function isPlaceholderFilename(name) {
   );
 }
 
+const SHARED_HOSTING_SUFFIXES = new Set([
+  "github.io",
+  "githubusercontent.com",
+  "pages.dev",
+  "workers.dev",
+  "vercel.app",
+  "netlify.app",
+  "onrender.com",
+  "web.app",
+  "firebaseapp.com",
+  "fly.dev",
+  "railway.app",
+  "r2.dev",
+  "cloudfront.net",
+  "amazonaws.com",
+  "azurewebsites.net",
+  "blogspot.com",
+]);
+
+const CCTLD_SECOND_LEVELS = new Set([
+  "com",
+  "co",
+  "net",
+  "org",
+  "edu",
+  "gov",
+  "ac",
+  "mil",
+  "or",
+  "ne",
+  "go",
+]);
+
+function isIpLiteralHost(host) {
+  if (!host) return false;
+  if (host.startsWith("[") && host.endsWith("]")) return true;
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) return true;
+  return host.includes(":");
+}
+
+function getRegistrableDomain(rawHost) {
+  const host = String(rawHost || "").toLowerCase().replace(/\.+$/, "");
+  if (!host) return "";
+  if (isIpLiteralHost(host)) return host;
+  const parts = host.split(".").filter(Boolean);
+  if (parts.length <= 2) return host;
+  const lastTwo = `${parts[parts.length - 2]}.${parts[parts.length - 1]}`;
+  if (SHARED_HOSTING_SUFFIXES.has(lastTwo)) {
+    return `${parts[parts.length - 3]}.${lastTwo}`;
+  }
+  const tld = parts[parts.length - 1];
+  const sld = parts[parts.length - 2];
+  if (/^[a-z]{2}$/.test(tld) && CCTLD_SECOND_LEVELS.has(sld)) {
+    return `${parts[parts.length - 3]}.${sld}.${tld}`;
+  }
+  return lastTwo;
+}
+
 function sharesSameRootDomain(urlA, urlB) {
   try {
-    const hostA = new URL(urlA).hostname.toLowerCase();
-    const hostB = new URL(urlB).hostname.toLowerCase();
+    const hostA = new URL(urlA).hostname.toLowerCase().replace(/\.+$/, "");
+    const hostB = new URL(urlB).hostname.toLowerCase().replace(/\.+$/, "");
     if (!hostA || !hostB) return false;
     if (hostA === hostB) return true;
-    const partsA = hostA.split(".");
-    const partsB = hostB.split(".");
-    if (partsA.length < 2 || partsB.length < 2) return false;
-    const rootA = partsA.slice(-2).join(".");
-    const rootB = partsB.slice(-2).join(".");
-    return rootA === rootB;
+    if (isIpLiteralHost(hostA) || isIpLiteralHost(hostB)) return false;
+    const regA = getRegistrableDomain(hostA);
+    const regB = getRegistrableDomain(hostB);
+    return Boolean(regA && regB && regA === regB);
   } catch {
     return false;
   }
@@ -1615,9 +1671,27 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
   }
 });
 
+function isTrustedExtensionSender(sender) {
+  if (
+    typeof chrome !== "undefined" &&
+    chrome.runtime &&
+    chrome.runtime.id &&
+    sender &&
+    sender.id !== undefined
+  ) {
+    return sender.id === chrome.runtime.id;
+  }
+  return true;
+}
+
+function isExtensionUiSender(sender) {
+  return isTrustedExtensionSender(sender) && !sender?.tab;
+}
+
 // Message router for popup.js and content.js
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg !== "object") return false;
+  if (!isTrustedExtensionSender(sender)) return false;
 
   if (msg.type === "content_media_detected") {
     const tabId = sender?.tab?.id;
@@ -1640,6 +1714,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "get_state") {
+    if (!isExtensionUiSender(sender)) {
+      sendResponse({ ok: false, error: "Unauthorized sender" });
+      return false;
+    }
     if (connectionState === "disconnected") {
       void connectWebSocket();
     }
@@ -1667,12 +1745,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "alt_bypass") {
+    if (sender?.tab && sender.tab.active === false) {
+      sendResponse({ ok: false, error: "Inactive tab ignored" });
+      return false;
+    }
     altBypassUntil = Date.now() + 3000;
     sendResponse({ ok: true, altBypassUntil });
     return false;
   }
 
   if (msg.type === "open_hdm_main") {
+    if (!isExtensionUiSender(sender)) {
+      sendResponse({ ok: false, error: "Unauthorized sender" });
+      return false;
+    }
     sendViaNativeHost({ action: "show_main" }).then((res) => {
       sendResponse(res);
     });
@@ -1685,6 +1771,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "update_config") {
+    if (!isExtensionUiSender(sender)) {
+      sendResponse({ ok: false, error: "Unauthorized sender" });
+      return false;
+    }
     const patch = msg.config && typeof msg.config === "object" ? msg.config : {};
     const nextConfig = {
       ...config,
@@ -1726,6 +1816,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "reconnect") {
+    if (!isExtensionUiSender(sender)) {
+      sendResponse({ ok: false, error: "Unauthorized sender" });
+      return false;
+    }
     authFailedNotified = false;
     autoPairAttempted = false;
     reconnectAttempts = 0;
@@ -1735,12 +1829,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "ping") {
+    if (!isExtensionUiSender(sender)) {
+      sendResponse({ ok: false, error: "Unauthorized sender" });
+      return false;
+    }
     const ok = sendPing();
     sendResponse({ ok, connectionState, lastPingLatencyMs });
     return false;
   }
 
   if (msg.type === "send_all_media") {
+    if (!isExtensionUiSender(sender)) {
+      sendResponse({ ok: false, error: "Unauthorized sender" });
+      return false;
+    }
     const res = sendAllTabMedia(
       msg.tabId,
       msg.referrer || "",
@@ -1842,6 +1944,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "send_download") {
+    if (!isExtensionUiSender(sender)) {
+      sendResponse({ ok: false, error: "Unauthorized sender" });
+      return false;
+    }
     const headers = {
       ...getCachedHeadersForUrl(msg.url, msg.referrer || ""),
       ...(msg.headers && typeof msg.headers === "object" ? msg.headers : {}),
@@ -1857,6 +1963,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "clear_tab_media") {
+    if (!isExtensionUiSender(sender)) {
+      sendResponse({ ok: false, error: "Unauthorized sender" });
+      return false;
+    }
     if (typeof msg.tabId === "number" && msg.tabId >= 0) {
       tabMediaMap.delete(msg.tabId);
       updateTabBadge(msg.tabId);
@@ -1934,6 +2044,8 @@ if (typeof globalThis !== "undefined") {
     recentInterceptedUrls,
     parseContentDisposition,
     isPlaceholderFilename,
+    getRegistrableDomain,
+    sharesSameRootDomain,
     extractFilenameFromQueryParams,
     extractFilenameFromUrl,
     matchesInterceptExtension,

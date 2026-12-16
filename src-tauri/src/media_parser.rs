@@ -908,7 +908,10 @@ pub async fn resolve_segment_plan(
             HlsPlaylist::Master(variants) => {
                 let best = pick_best_variant(&variants)
                     .ok_or_else(|| "HLS master playlist has no variants".to_string())?;
-                let media_text = fetch_text(client, &best.url, headers).await?;
+                crate::engine::validate_subresource_url(&parsed, &best.url)?;
+                let variant_headers =
+                    crate::engine::sanitize_header_map_for_target(&parsed, &best.url, headers);
+                let media_text = fetch_text(client, &best.url, &variant_headers).await?;
                 match parse_hls(&best.url, &media_text)? {
                     HlsPlaylist::Media(m) => plan_from_hls_media(m),
                     HlsPlaylist::Master(_) => {
@@ -1090,5 +1093,43 @@ mod tests {
         assert_eq!(img.attr("src"), Some("i.png"));
         assert!(img.self_closing);
         assert!(!tags.iter().any(|t| t.is("a") && t.attr("href") == Some("x")));
+    }
+
+    #[tokio::test]
+    async fn test_bh08_hls_master_blocks_metadata_variant_ssrf() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=5000000\nhttp://169.254.169.254/latest/meta-data/\n";
+
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    master.len(),
+                    master
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = Client::new();
+        let res = resolve_segment_plan(
+            &client,
+            &format!("http://{}/master.m3u8", addr),
+            &HeaderMap::new(),
+            Some(ManifestKind::Hls),
+        )
+        .await;
+        let _ = srv.await;
+        assert!(res.is_err());
+        assert!(res
+            .unwrap_err()
+            .to_ascii_lowercase()
+            .contains("link-local"));
     }
 }

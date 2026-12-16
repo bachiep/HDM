@@ -58,6 +58,8 @@ pub enum CookieArg {
 const ZERO_BYTE_ERROR: &str = "yt-dlp did not produce a valid video file (0 bytes)";
 const FFMPEG_ZIP_URL: &str = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
 const MAX_PLAYLIST_ENTRIES: usize = 200;
+const MAX_YTDLP_BIN_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_FFMPEG_ZIP_BYTES: u64 = 250 * 1024 * 1024;
 
 /// Hosts where a bare homepage (no video id) is never a downloadable video.
 const VIDEO_SITE_HOSTS: &[&str] = &[
@@ -533,6 +535,7 @@ pub async fn update_ytdlp_tool() -> Result<String, String> {
             .await
             .map_err(|e| format!("Failed creating temp yt-dlp file: {}", e))?;
         let mut stream = resp.bytes_stream();
+        let mut total_written = 0u64;
         while let Some(chunk) = stream.next().await {
             let bytes = match chunk {
                 Ok(b) => b,
@@ -541,6 +544,12 @@ pub async fn update_ytdlp_tool() -> Result<String, String> {
                     return Err(format!("Failed reading yt-dlp download stream: {}", e));
                 }
             };
+            total_written = total_written.saturating_add(bytes.len() as u64);
+            if total_written > MAX_YTDLP_BIN_BYTES {
+                drop(out);
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return Err("Downloaded yt-dlp binary exceeds 64 MiB safety limit".to_string());
+            }
             if let Err(e) = out.write_all(&bytes).await {
                 let _ = tokio::fs::remove_file(&tmp_path).await;
                 return Err(format!("Failed writing temp yt-dlp file: {}", e));
@@ -598,9 +607,20 @@ pub async fn update_ytdlp_tool() -> Result<String, String> {
         return Err("Downloaded yt-dlp returned empty version".to_string());
     }
 
-    if let Err(e) = tokio::fs::rename(&tmp_path, &final_path).await {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        return Err(format!("Failed installing yt-dlp binary: {}", e));
+    if let Err(first_err) = tokio::fs::rename(&tmp_path, &final_path).await {
+        if final_path.exists() {
+            let _ = tokio::fs::remove_file(&final_path).await;
+            if let Err(e) = tokio::fs::rename(&tmp_path, &final_path).await {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return Err(format!(
+                    "Failed installing yt-dlp binary (initial: {}): {}",
+                    first_err, e
+                ));
+            }
+        } else {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(format!("Failed installing yt-dlp binary: {}", first_err));
+        }
     }
 
     Ok(version)
@@ -636,15 +656,33 @@ pub async fn install_ffmpeg_local() -> Result<String, String> {
             .await
             .map_err(|e| format!("Failed creating temp zip: {}", e))?;
         let mut stream = resp.bytes_stream();
+        let mut total_written = 0u64;
         while let Some(chunk) = stream.next().await {
-            let bytes = chunk.map_err(|e| format!("Download stream error: {}", e))?;
-            tokio::io::AsyncWriteExt::write_all(&mut out, &bytes)
-                .await
-                .map_err(|e| format!("Write error: {}", e))?;
+            let bytes = match chunk {
+                Ok(b) => b,
+                Err(e) => {
+                    drop(out);
+                    let _ = tokio::fs::remove_file(&zip_path).await;
+                    return Err(format!("Download stream error: {}", e));
+                }
+            };
+            total_written = total_written.saturating_add(bytes.len() as u64);
+            if total_written > MAX_FFMPEG_ZIP_BYTES {
+                drop(out);
+                let _ = tokio::fs::remove_file(&zip_path).await;
+                return Err("FFmpeg archive exceeds 250 MiB safety limit".to_string());
+            }
+            if let Err(e) = tokio::io::AsyncWriteExt::write_all(&mut out, &bytes).await {
+                drop(out);
+                let _ = tokio::fs::remove_file(&zip_path).await;
+                return Err(format!("Write error: {}", e));
+            }
         }
-        tokio::io::AsyncWriteExt::flush(&mut out)
-            .await
-            .map_err(|e| format!("Flush error: {}", e))?;
+        if let Err(e) = tokio::io::AsyncWriteExt::flush(&mut out).await {
+            drop(out);
+            let _ = tokio::fs::remove_file(&zip_path).await;
+            return Err(format!("Flush error: {}", e));
+        }
     }
 
     let bin_dir_clone = bin_dir.clone();
@@ -655,7 +693,8 @@ pub async fn install_ffmpeg_local() -> Result<String, String> {
         let mut archive = zip::ZipArchive::new(f)
             .map_err(|e| format!("Invalid FFmpeg zip archive: {}", e))?;
 
-        let mut found_ffmpeg: Option<PathBuf> = None;
+        let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut staged_ffmpeg_tmp: Option<PathBuf> = None;
         for i in 0..archive.len() {
             let mut entry = archive
                 .by_index(i)
@@ -669,23 +708,34 @@ pub async fn install_ffmpeg_local() -> Result<String, String> {
                 .unwrap_or("")
                 .to_ascii_lowercase();
             if file_name == "ffmpeg.exe" || file_name == "ffprobe.exe" {
-                let target = bin_dir_clone.join(&file_name);
-                let mut out = std::fs::File::create(&target)
-                    .map_err(|e| format!("Failed writing {:?}: {}", target, e))?;
-                std::io::copy(&mut entry, &mut out)
-                    .map_err(|e| format!("Failed extracting {}: {}", file_name, e))?;
-                if file_name == "ffmpeg.exe" {
-                    found_ffmpeg = Some(target);
+                let tmp_target = bin_dir_clone.join(format!("{}.tmp", file_name));
+                let final_target = bin_dir_clone.join(&file_name);
+                let mut out = std::fs::File::create(&tmp_target)
+                    .map_err(|e| format!("Failed writing {:?}: {}", tmp_target, e))?;
+                if let Err(e) = std::io::copy(&mut entry, &mut out) {
+                    let _ = std::fs::remove_file(&tmp_target);
+                    return Err(format!("Failed extracting {}: {}", file_name, e));
                 }
+                if file_name == "ffmpeg.exe" {
+                    staged_ffmpeg_tmp = Some(tmp_target.clone());
+                }
+                staged.push((tmp_target, final_target));
             }
         }
         let _ = std::fs::remove_file(&zip_path_clone);
 
-        let ffmpeg_exe = found_ffmpeg
-            .ok_or_else(|| "FFmpeg archive did not contain ffmpeg.exe".to_string())?;
+        let ffmpeg_tmp = match staged_ffmpeg_tmp {
+            Some(p) => p,
+            None => {
+                for (tmp, _) in &staged {
+                    let _ = std::fs::remove_file(tmp);
+                }
+                return Err("FFmpeg archive did not contain ffmpeg.exe".to_string());
+            }
+        };
 
-        // Verify installed binary executes cleanly
-        let mut verify_cmd = std::process::Command::new(&ffmpeg_exe);
+        // Verify staged binary executes cleanly BEFORE replacing installed ffmpeg.exe
+        let mut verify_cmd = std::process::Command::new(&ffmpeg_tmp);
         verify_cmd
             .arg("-version")
             .stdin(Stdio::null())
@@ -696,14 +746,41 @@ pub async fn install_ffmpeg_local() -> Result<String, String> {
             use std::os::windows::process::CommandExt;
             verify_cmd.creation_flags(0x0800_0000);
         }
-        let status = verify_cmd
-            .status()
-            .map_err(|e| format!("Failed running installed ffmpeg.exe: {}", e))?;
-        if !status.success() {
-            return Err("Installed ffmpeg.exe failed verification".to_string());
+        let verified_ok = verify_cmd.status().map(|s| s.success()).unwrap_or(false);
+        if !verified_ok {
+            for (tmp, _) in &staged {
+                let _ = std::fs::remove_file(tmp);
+            }
+            return Err("Staged ffmpeg.exe failed verification".to_string());
         }
 
-        Ok(ffmpeg_exe)
+        let mut installed_ffmpeg = bin_dir_clone.join("ffmpeg.exe");
+        for (tmp, target) in staged {
+            if let Err(first_err) = std::fs::rename(&tmp, &target) {
+                if target.exists() {
+                    let _ = std::fs::remove_file(&target);
+                    if let Err(e) = std::fs::rename(&tmp, &target) {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(format!(
+                            "Failed installing {:?} (initial: {}): {}",
+                            target, first_err, e
+                        ));
+                    }
+                } else {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(format!("Failed installing {:?}: {}", target, first_err));
+                }
+            }
+            if target
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("ffmpeg.exe"))
+            {
+                installed_ffmpeg = target;
+            }
+        }
+
+        Ok(installed_ffmpeg)
     })
     .await
     .map_err(|e| format!("FFmpeg extraction panicked: {}", e))??;
@@ -1531,6 +1608,14 @@ pub async fn probe_media_info(
     parse_media_probe_json(&stdout, ffmpeg_avail)
 }
 
+pub fn is_valid_youtube_video_id(id: &str) -> bool {
+    let t = id.trim();
+    !t.is_empty()
+        && t.len() <= 32
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
 pub fn parse_playlist_json(raw: &str) -> Result<Vec<PlaylistEntry>, String> {
     let val: serde_json::Value = serde_json::from_str(raw.trim())
         .map_err(|e| format!("Invalid playlist JSON: {}", e))?;
@@ -1553,8 +1638,9 @@ pub fn parse_playlist_json(raw: &str) -> Result<Vec<PlaylistEntry>, String> {
         let resolved_url = if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
             raw_url.to_string()
         } else if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-            if !id.trim().is_empty() {
-                format!("https://www.youtube.com/watch?v={}", id.trim())
+            let trimmed_id = id.trim();
+            if is_valid_youtube_video_id(trimmed_id) {
+                format!("https://www.youtube.com/watch?v={}", trimmed_id)
             } else {
                 continue;
             }
@@ -2281,5 +2367,23 @@ mod tests {
                 "sponsor",
             ]
         );
+    }
+
+    #[test]
+    fn test_bh13_valid_youtube_video_id_blocks_query_injection() {
+        assert!(is_valid_youtube_video_id("5GYQDQ5Dbko"));
+        assert!(is_valid_youtube_video_id("abc_123-XYZ"));
+        assert!(!is_valid_youtube_video_id(""));
+        assert!(!is_valid_youtube_video_id("abc&list=evil"));
+        assert!(!is_valid_youtube_video_id("../admin"));
+        assert!(!is_valid_youtube_video_id("id#fragment"));
+
+        let playlist_json = r#"{"entries":[
+            {"id":"5GYQDQ5Dbko","title":"Valid"},
+            {"id":"bad&list=injected","title":"Injected"}
+        ]}"#;
+        let parsed = parse_playlist_json(playlist_json).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].url, "https://www.youtube.com/watch?v=5GYQDQ5Dbko");
     }
 }

@@ -680,8 +680,39 @@ async fn get_bridge_status(state: State<'_, AppState>) -> Result<BridgeStatus, S
     Ok(state.bridge.status().await)
 }
 
+pub fn is_dangerous_script_or_shortcut(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .is_some_and(|ext| {
+            matches!(
+                ext.as_str(),
+                "bat"
+                    | "cmd"
+                    | "ps1"
+                    | "vbs"
+                    | "vbe"
+                    | "js"
+                    | "jse"
+                    | "wsf"
+                    | "wsh"
+                    | "hta"
+                    | "scr"
+                    | "pif"
+                    | "lnk"
+                    | "reg"
+                    | "cpl"
+                    | "msc"
+            )
+        })
+}
+
 #[tauri::command]
-async fn open_download_folder(state: State<'_, AppState>, id: String) -> Result<(), String> {
+async fn open_download_folder(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), String> {
     let downloads = state.engine.get_downloads().await;
     let item = downloads
         .into_iter()
@@ -689,51 +720,21 @@ async fn open_download_folder(state: State<'_, AppState>, id: String) -> Result<
         .ok_or_else(|| format!("Download '{}' not found", id))?;
 
     let path = Path::new(&item.save_path);
-
-    #[cfg(target_os = "windows")]
-    {
-        if path.exists() {
-            std::process::Command::new("explorer")
-                .arg(format!("/select,{}", path.to_string_lossy()))
-                .spawn()
-                .map_err(|e| format!("Failed to open Explorer: {}", e))?;
-        } else if let Some(parent) = path.parent() {
-            std::process::Command::new("explorer")
-                .arg(parent)
-                .spawn()
-                .map_err(|e| format!("Failed to open folder in Explorer: {}", e))?;
-        } else {
-            return Err("Download folder does not exist".to_string());
+    if path.exists() {
+        return app
+            .opener()
+            .reveal_item_in_dir(path)
+            .map_err(|e| format!("Failed to reveal file: {}", e));
+    }
+    if let Some(parent) = path.parent() {
+        if parent.exists() {
+            return app
+                .opener()
+                .open_path(parent.to_string_lossy().as_ref(), None::<&str>)
+                .map_err(|e| format!("Failed to open folder: {}", e));
         }
-        return Ok(());
     }
-
-    #[cfg(target_os = "macos")]
-    {
-        if path.exists() {
-            std::process::Command::new("open")
-                .arg("-R")
-                .arg(path)
-                .spawn()
-                .map_err(|e| format!("Failed to reveal file in Finder: {}", e))?;
-        } else if let Some(parent) = path.parent() {
-            std::process::Command::new("open")
-                .arg(parent)
-                .spawn()
-                .map_err(|e| format!("Failed to open folder in Finder: {}", e))?;
-        }
-        return Ok(());
-    }
-
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    {
-        let target = path.parent().unwrap_or(path);
-        std::process::Command::new("xdg-open")
-            .arg(target)
-            .spawn()
-            .map_err(|e| format!("Failed to open folder: {}", e))?;
-        Ok(())
-    }
+    Err("Download folder does not exist".to_string())
 }
 
 #[tauri::command]
@@ -751,6 +752,15 @@ async fn open_downloaded_file(
     let path = Path::new(&item.save_path);
     if !path.exists() {
         return Err(format!("File does not exist: {}", item.save_path));
+    }
+
+    // Never directly execute active script/shortcut payloads on double-click/Enter;
+    // reveal them safely in Explorer instead.
+    if is_dangerous_script_or_shortcut(path) {
+        return app
+            .opener()
+            .reveal_item_in_dir(path)
+            .map_err(|e| format!("Failed to reveal file: {}", e));
     }
 
     app.opener()
@@ -1140,5 +1150,32 @@ mod tests {
         }
         assert_eq!(tray_labels("vi").0, "Mở HDM");
         assert_eq!(tray_labels("unknown").0, "Show HDM");
+    }
+
+    #[test]
+    fn test_bh10_dangerous_script_extensions_flagged() {
+        for risky in [
+            "invoice.bat",
+            "run.cmd",
+            "payload.ps1",
+            "script.vbs",
+            "dropper.hta",
+            "fake.lnk",
+            "screen.scr",
+            "evil.js",
+        ] {
+            assert!(
+                is_dangerous_script_or_shortcut(Path::new(risky)),
+                "expected {} to be flagged",
+                risky
+            );
+        }
+        for normal in ["movie.mp4", "archive.zip", "report.pdf", "setup.exe"] {
+            assert!(
+                !is_dangerous_script_or_shortcut(Path::new(normal)),
+                "did not expect {} to be flagged",
+                normal
+            );
+        }
     }
 }

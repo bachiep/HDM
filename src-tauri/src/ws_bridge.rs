@@ -184,39 +184,46 @@ impl WsBridge {
             Arc::new(std::sync::Mutex::new(None));
         let ext_origin_slot = Arc::clone(&verified_ext_origin);
 
-        let ws_stream = match tokio_tungstenite::accept_hdr_async_with_config(
-            stream,
-            move |req: &Request, response: Response| -> Result<Response, ErrorResponse> {
-                if let Some(origin_val) = req.headers().get("origin") {
-                    let origin_str = origin_val.to_str().unwrap_or("");
-                    if !is_allowed_origin(origin_str) {
-                        let reject = tokio_tungstenite::tungstenite::http::Response::builder()
-                            .status(403)
-                            .body(Some("Forbidden Origin".to_string()))
-                            .unwrap();
-                        return Err(reject);
-                    }
-                    if is_extension_origin(origin_str) {
-                        if let Ok(mut slot) = ext_origin_slot.lock() {
-                            *slot = Some(origin_str.to_string());
+        let ws_stream = match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio_tungstenite::accept_hdr_async_with_config(
+                stream,
+                move |req: &Request, response: Response| -> Result<Response, ErrorResponse> {
+                    let mut found_ext: Option<String> = None;
+                    for origin_val in req.headers().get_all("origin") {
+                        let origin_str = origin_val.to_str().unwrap_or("");
+                        if !is_allowed_origin(origin_str) {
+                            let reject = tokio_tungstenite::tungstenite::http::Response::builder()
+                                .status(403)
+                                .body(Some("Forbidden Origin".to_string()))
+                                .unwrap();
+                            return Err(reject);
+                        }
+                        if is_extension_origin(origin_str) {
+                            found_ext = Some(origin_str.to_string());
                         }
                     }
-                }
-                Ok(response)
-            },
-            Some(ws_config),
+                    if let Some(ext_orig) = found_ext {
+                        if let Ok(mut slot) = ext_origin_slot.lock() {
+                            *slot = Some(ext_orig);
+                        }
+                    }
+                    Ok(response)
+                },
+                Some(ws_config),
+            ),
         )
         .await
         {
-            Ok(ws) => ws,
-            Err(_) => return,
+            Ok(Ok(ws)) => ws,
+            _ => return,
         };
 
         let (mut write, mut read) = ws_stream.split();
 
-        // Step 1: First message MUST be a valid auth handshake within 10 seconds.
+        // Step 1: First message MUST be a valid auth handshake within 5 seconds.
         let auth_result = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(5),
             read.next(),
         )
         .await;
@@ -656,5 +663,39 @@ mod tests {
             IncomingWsMessage::ShowMain => {}
             other => panic!("unexpected variant: {:?}", other),
         }
+    }
+
+    #[tokio::test]
+    async fn test_bh14_duplicate_forged_origin_header_rejected() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let engine = DownloadEngine::new_for_test();
+        let bridge = WsBridge::new(Arc::clone(&engine));
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let b = Arc::clone(&bridge);
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                b.handle_connection(stream).await;
+            }
+        });
+
+        let mut sock = TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET / HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: chrome-extension://gaejfbhlipnfbboondppoleplofcdkeh\r\nOrigin: https://evil.example.com\r\n\r\n",
+            addr
+        );
+        sock.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = [0u8; 512];
+        let n = sock.read(&mut buf).await.unwrap();
+        let resp = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            resp.contains("403"),
+            "duplicate forged Origin header must be rejected with 403, got: {}",
+            resp
+        );
     }
 }

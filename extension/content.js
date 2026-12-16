@@ -40,8 +40,8 @@
   }
 
   function handleAltBypassEvent(e) {
+    if (!e || e.isTrusted === false) return;
     if (
-      e &&
       e.altKey &&
       typeof chrome !== "undefined" &&
       chrome.runtime &&
@@ -559,6 +559,7 @@
     closeBtn.title = "Hide";
 
     btn.addEventListener("click", (e) => {
+      if (e && e.isTrusted === false) return;
       e.preventDefault();
       e.stopPropagation();
 
@@ -602,6 +603,7 @@
     });
 
     closeBtn.addEventListener("click", (e) => {
+      if (e && e.isTrusted === false) return;
       e.preventDefault();
       e.stopPropagation();
       dismissedVideos.add(video);
