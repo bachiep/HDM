@@ -73,15 +73,32 @@ import { Sidebar } from "./components/Sidebar";
 import { Toolbar } from "./components/Toolbar";
 import { DownloadTable } from "./components/DownloadTable";
 import { AddDownloadModal } from "./components/AddDownloadModal";
-import { BatchImportModal } from "./components/BatchImportModal";
-import { SettingsModal } from "./components/SettingsModal";
 import { DeleteConfirmModal } from "./components/DeleteConfirmModal";
-import { DownloadPropertiesModal } from "./components/DownloadPropertiesModal";
-import { ZipPreviewModal } from "./components/ZipPreviewModal";
-import { TurboCopyPanel } from "./components/TurboCopyPanel";
-import { MediaToolsPanel } from "./components/MediaToolsPanel";
-import { SiteGrabberModal } from "./components/SiteGrabberModal";
 import { RefreshLinkModal } from "./components/RefreshLinkModal";
+
+const BatchImportModal = React.lazy(() =>
+  import("./components/BatchImportModal").then((m) => ({ default: m.BatchImportModal }))
+);
+const SettingsModal = React.lazy(() =>
+  import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal }))
+);
+const DownloadPropertiesModal = React.lazy(() =>
+  import("./components/DownloadPropertiesModal").then((m) => ({
+    default: m.DownloadPropertiesModal,
+  }))
+);
+const ZipPreviewModal = React.lazy(() =>
+  import("./components/ZipPreviewModal").then((m) => ({ default: m.ZipPreviewModal }))
+);
+const TurboCopyPanel = React.lazy(() =>
+  import("./components/TurboCopyPanel").then((m) => ({ default: m.TurboCopyPanel }))
+);
+const MediaToolsPanel = React.lazy(() =>
+  import("./components/MediaToolsPanel").then((m) => ({ default: m.MediaToolsPanel }))
+);
+const SiteGrabberModal = React.lazy(() =>
+  import("./components/SiteGrabberModal").then((m) => ({ default: m.SiteGrabberModal }))
+);
 
 function extractHttpUrlsFromText(raw: string): string[] {
   const seen = new Set<string>();
@@ -851,24 +868,28 @@ export const App: React.FC = () => {
         />
 
         {activeView === "turbocopy" ? (
-          <TurboCopyPanel
-            jobs={turboJobs}
-            prefillSourceDir={turboPrefillDir}
-            onStartJob={handleStartTurboCopy}
-            onCancelJob={handleCancelTurboCopy}
-            onRunBenchmark={runTurboBenchmark}
-            t={t}
-          />
+          <React.Suspense fallback={null}>
+            <TurboCopyPanel
+              jobs={turboJobs}
+              prefillSourceDir={turboPrefillDir}
+              onStartJob={handleStartTurboCopy}
+              onCancelJob={handleCancelTurboCopy}
+              onRunBenchmark={runTurboBenchmark}
+              t={t}
+            />
+          </React.Suspense>
         ) : activeView === "mediatools" ? (
-          <MediaToolsPanel
-            defaultSaveDir={settings.defaultSaveDir}
-            defaultConnections={settings.defaultConnections}
-            cookieSource={settings.cookieSource}
-            language={language}
-            onQueueRequests={handleBatchImport}
-            onNotify={pushToast}
-            t={t}
-          />
+          <React.Suspense fallback={null}>
+            <MediaToolsPanel
+              defaultSaveDir={settings.defaultSaveDir}
+              defaultConnections={settings.defaultConnections}
+              cookieSource={settings.cookieSource}
+              language={language}
+              onQueueRequests={handleBatchImport}
+              onNotify={pushToast}
+              t={t}
+            />
+          </React.Suspense>
         ) : (
           <DownloadTable
             items={filteredDownloads}
@@ -933,29 +954,70 @@ export const App: React.FC = () => {
         t={t}
       />
 
-      <BatchImportModal
-        open={batchModalOpen}
-        initialText={batchInitialText}
-        incomingBatch={incomingBatch}
-        defaultSaveDir={settings.defaultSaveDir}
-        defaultConnections={settings.defaultConnections}
-        onClose={() => {
-          setBatchModalOpen(false);
-          setBatchInitialText("");
-          setIncomingBatch(null);
-        }}
-        onSubmitBatch={handleBatchImport}
-        t={t}
-      />
+      <React.Suspense fallback={null}>
+        {batchModalOpen && (
+          <BatchImportModal
+            open={batchModalOpen}
+            initialText={batchInitialText}
+            incomingBatch={incomingBatch}
+            defaultSaveDir={settings.defaultSaveDir}
+            defaultConnections={settings.defaultConnections}
+            onClose={() => {
+              setBatchModalOpen(false);
+              setBatchInitialText("");
+              setIncomingBatch(null);
+            }}
+            onSubmitBatch={handleBatchImport}
+            t={t}
+          />
+        )}
 
-      <SiteGrabberModal
-        open={grabberModalOpen}
-        defaultSaveDir={settings.defaultSaveDir}
-        defaultConnections={settings.defaultConnections}
-        onClose={() => setGrabberModalOpen(false)}
-        onQueueSelected={handleBatchImport}
-        t={t}
-      />
+        {grabberModalOpen && (
+          <SiteGrabberModal
+            open={grabberModalOpen}
+            defaultSaveDir={settings.defaultSaveDir}
+            defaultConnections={settings.defaultConnections}
+            onClose={() => setGrabberModalOpen(false)}
+            onQueueSelected={handleBatchImport}
+            t={t}
+          />
+        )}
+
+        {settingsModalOpen && (
+          <SettingsModal
+            open={settingsModalOpen}
+            settings={settings}
+            onClose={() => setSettingsModalOpen(false)}
+            onSave={(next) => handlePersistSettings(next, true)}
+            onCopyToken={(token) => void handleCopyText(token, t("tokenCopied"))}
+            onNotify={pushToast}
+            t={t}
+          />
+        )}
+
+        {propertiesTarget && (
+          <DownloadPropertiesModal
+            item={propertiesTarget}
+            onClose={() => setPropertiesTarget(null)}
+            onCopyUrl={(url) => void handleCopyText(url, t("urlCopied"))}
+            onOpenFolder={(id) => void openDownloadFolder(id)}
+            onPreviewZip={(target) => void handleOpenZipPreview(target)}
+            t={t}
+          />
+        )}
+
+        {zipPreviewOpen && (
+          <ZipPreviewModal
+            open={zipPreviewOpen}
+            filename={zipPreviewFilename}
+            loading={zipPreviewLoading}
+            error={zipPreviewError}
+            result={zipPreviewResult}
+            onClose={() => setZipPreviewOpen(false)}
+            t={t}
+          />
+        )}
+      </React.Suspense>
 
       <RefreshLinkModal
         item={refreshTarget}
@@ -964,39 +1026,10 @@ export const App: React.FC = () => {
         t={t}
       />
 
-      <SettingsModal
-        open={settingsModalOpen}
-        settings={settings}
-        onClose={() => setSettingsModalOpen(false)}
-        onSave={(next) => handlePersistSettings(next, true)}
-        onCopyToken={(token) => void handleCopyText(token, t("tokenCopied"))}
-        onNotify={pushToast}
-        t={t}
-      />
-
       <DeleteConfirmModal
         item={deleteTarget}
         onClose={() => setDeleteTarget(null)}
         onConfirm={handleConfirmDelete}
-        t={t}
-      />
-
-      <DownloadPropertiesModal
-        item={propertiesTarget}
-        onClose={() => setPropertiesTarget(null)}
-        onCopyUrl={(url) => void handleCopyText(url, t("urlCopied"))}
-        onOpenFolder={(id) => void openDownloadFolder(id)}
-        onPreviewZip={(target) => void handleOpenZipPreview(target)}
-        t={t}
-      />
-
-      <ZipPreviewModal
-        open={zipPreviewOpen}
-        filename={zipPreviewFilename}
-        loading={zipPreviewLoading}
-        error={zipPreviewError}
-        result={zipPreviewResult}
-        onClose={() => setZipPreviewOpen(false)}
         t={t}
       />
 

@@ -1244,7 +1244,11 @@ pub fn apply_cookie_arg(cmd: &mut Command, cookie_source: Option<&str>) {
 pub fn resolve_node_dir() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
-        let mut candidates = vec![PathBuf::from(r"C:\Program Files\nodejs\node.exe")];
+        let mut candidates = Vec::new();
+        if let Some(nvm) = std::env::var_os("NVM_SYMLINK") {
+            candidates.push(PathBuf::from(nvm).join("node.exe"));
+        }
+        candidates.push(PathBuf::from(r"C:\Program Files\nodejs\node.exe"));
         if let Some(local) = dirs::data_local_dir() {
             candidates.push(local.join("Programs").join("nodejs").join("node.exe"));
         }
@@ -1259,40 +1263,44 @@ pub fn resolve_node_dir() -> Option<PathBuf> {
 
 /// Detects `node` on `PATH` (or standard Windows install dirs) so `yt-dlp` can use
 /// `--js-runtimes node --remote-components ejs:github` for YouTube EJS 4K/8K & anti-throttle.
+/// Result is cached in a process-wide `OnceLock` to avoid blocking Tokio workers repeatedly.
 pub fn is_node_available() -> bool {
-    let mut cmd = std::process::Command::new("node");
-    cmd.arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    if cmd.status().map(|s| s.success()).unwrap_or(false) {
-        return true;
-    }
-    if let Some(dir) = resolve_node_dir() {
-        let exe = if cfg!(target_os = "windows") {
-            dir.join("node.exe")
-        } else {
-            dir.join("node")
-        };
-        let mut fallback = std::process::Command::new(exe);
-        fallback
-            .arg("--version")
+    static NODE_AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NODE_AVAILABLE.get_or_init(|| {
+        let mut cmd = std::process::Command::new("node");
+        cmd.arg("--version")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::process::CommandExt;
-            fallback.creation_flags(0x0800_0000);
+            cmd.creation_flags(0x0800_0000);
         }
-        return fallback.status().map(|s| s.success()).unwrap_or(false);
-    }
-    false
+        if cmd.status().map(|s| s.success()).unwrap_or(false) {
+            return true;
+        }
+        if let Some(dir) = resolve_node_dir() {
+            let exe = if cfg!(target_os = "windows") {
+                dir.join("node.exe")
+            } else {
+                dir.join("node")
+            };
+            let mut fallback = std::process::Command::new(exe);
+            fallback
+                .arg("--version")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                fallback.creation_flags(0x0800_0000);
+            }
+            return fallback.status().map(|s| s.success()).unwrap_or(false);
+        }
+        false
+    })
 }
 
 pub fn build_common_ytdlp_args(node_available: bool) -> Vec<&'static str> {

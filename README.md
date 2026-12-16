@@ -3,12 +3,27 @@
 </p>
 
 <p align="center">
-  <strong>Hyper Download Manager (HDM) v3.2.1</strong> — A clean, instant, open-source multi-connection download manager, Pro Media Studio, and adaptive small-file transfer accelerator built with <strong>Rust</strong>, <strong>Tauri v2</strong>, and <strong>React + TypeScript</strong>.
+  <strong>Hyper Download Manager (HDM) v3.3.0</strong> — A clean, instant, open-source multi-connection download manager, Pro Media Studio, and adaptive small-file transfer accelerator built with <strong>Rust</strong>, <strong>Tauri v2</strong>, and <strong>React + TypeScript</strong>.
 </p>
 
 ---
 
-## Highlights (v3.2.1)
+## Quick Download & Install (GitHub Releases)
+
+Download the pre-built Windows 64-bit installer and Chrome/Edge MV3 extension directly from **[GitHub Releases](https://github.com/bachiep/HDM/releases/latest)**:
+
+- **Desktop App (Windows 10/11 x64)**: `HDM_3.3.0_x64-setup.exe` (NSIS installer — registers Native Messaging host `com.bachiep.hdm`, `.ef2` download list association, and Windows Explorer TurboCopy menu automatically).
+- **Browser Extension (Edge / Chrome MV3)**: `HDM-Extension-v3.3.0.zip` (unzip and load via **Load unpacked** — zero-config automatic pairing).
+
+---
+
+## Highlights (v3.3.0)
+
+- **Production Completion & Instant Standalone Dialogs (`v3.3.0`)**:
+  - **Route-Level Code-Splitting (`vite.config.ts`, `main.tsx`, `App.tsx`)**: Lazy-loads standalone IDM confirm/progress dialogs and secondary panels (`MediaToolsPanel`, `TurboCopyPanel`, `SettingsModal`, `BatchImportModal`, `SiteGrabberModal`, `ZipPreviewModal`, `DownloadPropertiesModal`) with vendor chunk splitting (`vendor-react`, `vendor-tauri`, `vendor-icons`) — zero `> 500 kB` warnings and 3×–4× lighter pre-warmed WebView2 dialogs.
+  - **Native Windows `.ef2` File Association (`tauri.conf.json`, `shell_ext.rs`, `lib.rs`)**: Double-clicking any IDM `.ef2` export list in Windows Explorer opens HDM's interactive batch checklist automatically.
+  - **Non-Blocking `OnceLock` Node EJS Detection (`ytdlp.rs`)**: Caches Node.js runtime discovery (`PATH`, `NVM_SYMLINK`, `Program Files\nodejs`) once per process instead of blocking Tokio worker threads.
+  - **Open-Source Release & CI (`LICENSE`, `.github/workflows/ci.yml`)**: Standard MIT `LICENSE`, automated Windows CI (`node --check`, `tsc && vite build`, `cargo test --lib`), and official GitHub Release artifacts.
 
 - **Security & Reliability Hardening (`v3.2.1` `/bughunter` Audit `BH-15`–`BH-21`)**:
   - **Cross-Domain Batch Cookie Isolation (`BH-15`)**: `BatchImportModal.tsx` and `extension/background.js` strip `Cookie`/`Authorization` and trim `Referer` to origin for cross-domain links in `add_batch_links`, with PSL-aware shared-hosting isolation (`github.io`, `pages.dev`, `s3.amazonaws.com`, etc.).
@@ -64,7 +79,7 @@
 - **Download Scheduler + System Tray + Windows Clipboard Watcher**: Local `HH:MM` active-window scheduler with post-completion actions (`notify`, `none`, `sleep`, `shutdown`), single-instance system tray (`Show HDM`, `Pause All`, `Resume All`, `Quit`, minimize-to-tray), and live clipboard URL detection banner.
 - **HDM TurboCopy (AIMD Adaptive Multi-Thread Small-File Transfer)**: Decoupled multi-reader RAM-buffered pipeline (`auto` with Win32 `GetDriveTypeW` + `GetVolumeInformationW` FAT32/exFAT/NTFS detection and AIMD writer tuning `2..=12`, `ssd`, `removable`, and `burst_tar` POSIX USTAR 0%-store sequential archiver) + Windows Explorer HKCU context menu (`Transfer with HDM TurboCopy`).
 - **Built-in Cryptographic Integrity Verification**: Single-pass streaming SHA-256 & MD5 hashing with instant match/mismatch badges against expected checksums.
-- **Chrome & Edge Manifest V3 Extension (v2.9.0)**: Zero-error Native Messaging bridge with zero idle polling when HDM is closed, synchronous `0 ms` first-tick interception (`downloads.ui` suppression + `totalBytes` + S3/R2/ZeroFS query-param & 302 redirect detection), Chromium history-replay & `byExtensionId` guards, `Alt+Click` bypass, session cookie forwarding, Google Drive support, SPA-resilient hover video button, and flat `256px` Light/Dark popup.
+- **Chrome & Edge Manifest V3 Extension (v3.3.0)**: Zero-error Native Messaging bridge with zero idle polling when HDM is closed, synchronous `0 ms` first-tick interception (`downloads.ui` suppression + `totalBytes` + S3/R2/ZeroFS query-param & 302 redirect detection), Chromium history-replay & `byExtensionId` guards, `Alt+Click` bypass, session cookie forwarding, Google Drive support, SPA-resilient hover video button, and flat `256px` Light/Dark popup.
 - **Classic IDM Desktop UI + 8 Languages**: Clean Light (default) & Dark themes, 5-tab Options dialog, per-chunk visual progress bars, tabular numerals (`tnum`), and live-switchable **English (`en`)**, **Vietnamese (`vi`)**, **Japanese (`ja`)**, **Simplified Chinese (`zh`)**, **Korean (`ko`)**, **Spanish (`es`)**, **French (`fr`)**, and **German (`de`)**.
 
 ---
@@ -93,7 +108,7 @@
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────┐
-│                    HDM Desktop App v3.2.0 (Tauri v2)                    │
+│                    HDM Desktop App v3.3.0 (Tauri v2)                    │
 ├───────────────────────────────────┬─────────────────────────────────────┤
 │   Frontend (React + TypeScript)   │      Backend (Rust + Tokio)         │
 │  • Classic IDM Clean UI & 5-Tab   │  • engine.rs: HTTP/2 Range/Retry/EF2│
@@ -111,7 +126,7 @@
                                                        │ ws://127.0.0.1:45890
                                                        │ Origin Check + 64-hex Auth
                                     ┌──────────────────┴──────────────────┐
-                                    │ Chrome / Edge MV3 Extension v3.2.0  │
+                                    │ Chrome / Edge MV3 Extension v3.3.0  │
                                     │ • 0ms Takeover + defexclist + Ping│
                                     │ • Selected/All Links + Multi-Stream│
                                     │ • Signed-CDN / R2 / S3 + 302 Match│
@@ -176,21 +191,20 @@ npm run tauri build
 
 Artifacts produced:
 - Standalone executable: `src-tauri/target/release/hdm.exe`
-- Windows NSIS installer: `src-tauri/target/release/bundle/nsis/HDM_3.2.0_x64-setup.exe`
+- Windows NSIS installer: `src-tauri/target/release/bundle/nsis/HDM_3.3.0_x64-setup.exe`
 
 ---
 
-## Chrome / Edge Browser Extension Setup
+## Chrome / Edge Browser Extension Setup (0-Click Auto-Pairing)
 
-1. Open **HDM** desktop app and click the **Bridge Status** pill in the top toolbar (or open **Settings**) to copy your **WS Auth Token** (default port `45890`).
+1. Install **HDM** using `HDM_3.3.0_x64-setup.exe` (the app registers the `com.bachiep.hdm` Native Messaging Host automatically on first launch).
 2. Open Chrome (`chrome://extensions`) or Microsoft Edge (`edge://extensions`).
 3. Enable **Developer mode** (top-right toggle).
-4. Click **Load unpacked** and select the `extension/` folder inside this repository (`g:\HDM\extension`).
-5. Pin the **HDM** extension icon, click it, paste your **Auth Token**, and click **Save & Connect**.
-6. Once the status dot turns green (**Connected to HDM**):
-   - Matching browser downloads are automatically intercepted and accelerated by HDM.
-   - Right-click any link, video, audio, or page and choose **Download with HDM**, **Download Media with HDM (yt-dlp)**, **Send All Page Media to HDM**, or **Send Page to HDM (Site Grabber / Media)**.
-   - Open the popup on any media page to see detected HLS/DASH/video/audio streams and send individual items or **Send All** in 1 click.
+4. Click **Load unpacked** and select either the `extension/` folder in this repository or the extracted `HDM-Extension-v3.3.0.zip` folder.
+5. **No manual token copy-paste is required**: the extension automatically pairs with HDM over Native Messaging (`com.bachiep.hdm`), stays silent with zero console errors when HDM is closed (**Ready (Standby)**), and cold-wakes HDM in `< 500 ms` on any download capture:
+   - Matching browser downloads are intercepted at `0 ms` (suppressing the browser downloads popup) and open HDM's pre-warmed **Download File Info** dialog.
+   - Hold **`Alt`** while clicking any link to bypass HDM for 3 seconds.
+   - Right-click any link, selection, video, or page for **Download with HDM**, **Download selected links with HDM**, **Download all links with HDM**, or **Send Page to HDM**.
 
 ---
 

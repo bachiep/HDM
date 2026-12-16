@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "HDM",
-  "version": "3.2.1",
+  "version": "3.3.0",
   "identifier": "com.bachiep.hdm",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -30,6 +30,18 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
+    "publisher": "HDM Open Source",
+    "copyright": "Copyright © 2026 bachiep — MIT License",
+    "category": "Utility",
+    "shortDescription": "HDM — Hyper Download Manager",
+    "fileAssociations": [
+      {
+        "ext": ["ef2"],
+        "name": "IDM Export File",
+        "description": "HDM / IDM Download List (.ef2)",
+        "role": "Viewer"
+      }
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

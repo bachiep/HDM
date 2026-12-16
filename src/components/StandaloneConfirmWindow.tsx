@@ -59,7 +59,9 @@ import {
   setCurrentWindowTitle,
   setDownloadSpeedLimit,
 } from "../lib/tauri";
-import { ZipPreviewModal } from "./ZipPreviewModal";
+const ZipPreviewModal = React.lazy(() =>
+  import("./ZipPreviewModal").then((m) => ({ default: m.ZipPreviewModal }))
+);
 
 interface StandaloneConfirmWindowProps {
   promptId: string;
@@ -1174,15 +1176,19 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
         </div>
       </div>
 
-      <ZipPreviewModal
-        open={zipPreviewOpen}
-        filename={filename}
-        loading={zipPreviewLoading}
-        error={zipPreviewError}
-        result={zipPreviewResult}
-        onClose={() => setZipPreviewOpen(false)}
-        t={t}
-      />
+      {zipPreviewOpen && (
+        <React.Suspense fallback={null}>
+          <ZipPreviewModal
+            open={zipPreviewOpen}
+            filename={filename}
+            loading={zipPreviewLoading}
+            error={zipPreviewError}
+            result={zipPreviewResult}
+            onClose={() => setZipPreviewOpen(false)}
+            t={t}
+          />
+        </React.Suspense>
+      )}
     </div>
   );
 };

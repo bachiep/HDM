@@ -54,6 +54,44 @@ pub async fn store_pending_batch_links(app: &AppHandle, batch: IncomingBatchLink
     show_main_window(app);
 }
 
+async fn open_ef2_from_cli(app: AppHandle, path: String) {
+    let Ok(urls) = engine::DownloadEngine::parse_import_file(path.clone()).await else {
+        return;
+    };
+    let links: Vec<models::BatchLinkEntry> = urls
+        .into_iter()
+        .filter_map(|u| {
+            let parsed = engine::validate_url(&u).ok()?;
+            if engine::is_link_local_or_unspecified_url(&parsed) {
+                return None;
+            }
+            Some(models::BatchLinkEntry {
+                url: parsed.to_string(),
+                filename: None,
+                label: None,
+            })
+        })
+        .take(500)
+        .collect();
+    if links.is_empty() {
+        return;
+    }
+    let page_title = Path::new(&path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(String::from);
+    store_pending_batch_links(
+        &app,
+        IncomingBatchLinks {
+            page_url: None,
+            page_title,
+            links,
+            headers: None,
+        },
+    )
+    .await;
+}
+
 const MAX_OPEN_CONFIRM_WINDOWS: usize = 5;
 
 /// Pre-warms a hidden standby `confirm-pool-<n>` WebView2 window so browser captures pop up in <30ms.
@@ -981,6 +1019,11 @@ pub fn run() {
                 });
             } else if let Some(dir) = shell_ext::parse_turbocopy_arg(args.iter()) {
                 let _ = app.emit("open-turbocopy-dir", dir);
+            } else if let Some(ef2_path) = shell_ext::parse_ef2_cli_arg(args.iter()) {
+                let h = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    open_ef2_from_cli(h, ef2_path).await;
+                });
             }
         }))
         .plugin(tauri_plugin_dialog::init())
@@ -1133,6 +1176,11 @@ pub fn run() {
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_millis(1800)).await;
                     let _ = h.emit("open-turbocopy-dir", dir);
+                });
+            } else if let Some(ef2_path) = shell_ext::parse_ef2_cli_arg(std::env::args()) {
+                let h = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    open_ef2_from_cli(h, ef2_path).await;
                 });
             }
 

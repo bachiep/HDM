@@ -28,6 +28,32 @@ where
     parse_flag_arg(args, "--turbocopy-paste")
 }
 
+/// Extracts an existing `.ef2` (IDM Export File) path passed as a positional CLI argument
+/// (e.g. when the user double-clicks a `.ef2` file associated with HDM in Windows Explorer).
+pub fn parse_ef2_cli_arg<I, S>(args: I) -> Option<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    for arg in args.into_iter().skip(1) {
+        let candidate = arg.as_ref().trim().trim_matches('"').trim();
+        if candidate.is_empty()
+            || candidate.starts_with('-')
+            || candidate.starts_with("chrome-extension://")
+            || candidate.starts_with("moz-extension://")
+            || candidate.starts_with("extension://")
+        {
+            continue;
+        }
+        if candidate.to_ascii_lowercase().ends_with(".ef2")
+            && std::path::Path::new(candidate).is_file()
+        {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
 fn parse_flag_arg<I, S>(args: I, flag: &str) -> Option<String>
 where
     I: IntoIterator<Item = S>,
@@ -220,6 +246,34 @@ mod tests {
         assert_eq!(parse_turbocopy_arg(["hdm.exe"]), None);
         assert_eq!(parse_turbocopy_arg(["hdm.exe", "--turbocopy"]), None);
         assert_eq!(parse_turbocopy_arg(["hdm.exe", "--turbocopy", "  "]), None);
+    }
+
+    #[test]
+    fn test_parse_ef2_cli_arg() {
+        let dir = std::env::temp_dir().join(format!("hdm_ef2_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ef2 = dir.join("batch.ef2");
+        std::fs::write(&ef2, "<\nhttps://example.org/a.zip\n>\n").unwrap();
+        let ef2_str = ef2.to_string_lossy().to_string();
+
+        assert_eq!(
+            parse_ef2_cli_arg(["hdm.exe", "--background", &ef2_str]),
+            Some(ef2_str.clone())
+        );
+        assert_eq!(
+            parse_ef2_cli_arg(["hdm.exe", &format!("\"{}\"", ef2_str)]),
+            Some(ef2_str)
+        );
+        assert_eq!(
+            parse_ef2_cli_arg(["hdm.exe", "--background", "chrome-extension://abc/"]),
+            None
+        );
+        assert_eq!(
+            parse_ef2_cli_arg(["hdm.exe", r"C:\does_not_exist\missing.ef2"]),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(target_os = "windows")]

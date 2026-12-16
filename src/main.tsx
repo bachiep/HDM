@@ -3,9 +3,18 @@ import ReactDOM from "react-dom/client";
 import "./styles/tokens.css";
 import "./styles/app.css";
 import "./styles/idm.css";
-import App from "./App";
-import { StandaloneConfirmWindow } from "./components/StandaloneConfirmWindow";
-import { StandaloneProgressWindow } from "./components/StandaloneProgressWindow";
+
+const App = React.lazy(() => import("./App"));
+const StandaloneConfirmWindow = React.lazy(() =>
+  import("./components/StandaloneConfirmWindow").then((m) => ({
+    default: m.StandaloneConfirmWindow,
+  }))
+);
+const StandaloneProgressWindow = React.lazy(() =>
+  import("./components/StandaloneProgressWindow").then((m) => ({
+    default: m.StandaloneProgressWindow,
+  }))
+);
 
 function renderRoot(): React.ReactNode {
   const params = new URLSearchParams(window.location.search);
@@ -29,5 +38,7 @@ function renderRoot(): React.ReactNode {
 }
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
-  <React.StrictMode>{renderRoot()}</React.StrictMode>
+  <React.StrictMode>
+    <React.Suspense fallback={null}>{renderRoot()}</React.Suspense>
+  </React.StrictMode>
 );
