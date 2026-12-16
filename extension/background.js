@@ -7,6 +7,7 @@ const DEFAULT_EXTENSIONS =
   ".zip,.rar,.7z,.tar,.gz,.bz2,.xz,.zst,.cab,.exe,.msi,.msix,.appx,.dmg,.pkg,.deb,.rpm,.iso,.img,.vhd,.vhdx,.ova,.bin,.torrent,.mp4,.mkv,.webm,.avi,.mov,.ts,.mp3,.m4a,.flac,.wav,.opus,.ogg,.pdf,.epub,.docx,.xlsx,.pptx,.apk";
 
 const DEFAULT_CONFIG = {
+  configSchemaVersion: 2,
   wsPort: 45890,
   wsToken: "",
   autoIntercept: true,
@@ -1136,21 +1137,57 @@ function sendAllTabMedia(tabId, referrer = "", pageTitle = "") {
   return { ok: false, count: 0, error: lastErr || "HDM desktop app is not connected" };
 }
 
+function syncActionBadge() {
+  if (typeof chrome === "undefined" || !chrome.action) return;
+  if (config.autoIntercept === false) {
+    try {
+      chrome.action.setBadgeBackgroundColor?.({ color: "#dc2626" })?.catch?.(() => {});
+      chrome.action.setBadgeText?.({ text: "OFF" })?.catch?.(() => {});
+    } catch {
+      // ignore
+    }
+  } else {
+    try {
+      chrome.action.setBadgeText?.({ text: "" })?.catch?.(() => {});
+    } catch {
+      // ignore
+    }
+  }
+}
+
 async function loadConfig() {
-  const stored = await chrome.storage.local.get(Object.keys(DEFAULT_CONFIG));
+  const stored = await chrome.storage.local.get([
+    ...Object.keys(DEFAULT_CONFIG),
+    "configSchemaVersion",
+  ]);
   const rawExts =
     !stored.interceptExtensions || stored.interceptExtensions === LEGACY_DEFAULT_EXTENSIONS
       ? DEFAULT_EXTENSIONS
       : stored.interceptExtensions;
+  const needsMigration =
+    !stored.configSchemaVersion || Number(stored.configSchemaVersion) < 2;
+  const autoIntercept = needsMigration ? true : stored.autoIntercept !== false;
   config = {
     ...DEFAULT_CONFIG,
     ...stored,
+    configSchemaVersion: 2,
     interceptExtensions: rawExts,
-    autoIntercept: stored.autoIntercept !== false,
+    autoIntercept,
     showVideoButton: stored.showVideoButton !== false,
     wsPort: sanitizePort(stored.wsPort ?? DEFAULT_CONFIG.wsPort),
   };
-  chrome.action?.setBadgeText?.({ text: "" }).catch?.(() => {});
+  if (needsMigration && typeof chrome !== "undefined" && chrome.storage?.local?.set) {
+    try {
+      await chrome.storage.local.set({
+        configSchemaVersion: 2,
+        autoIntercept: config.autoIntercept,
+        interceptExtensions: config.interceptExtensions,
+      });
+    } catch {
+      // ignore
+    }
+  }
+  syncActionBadge();
 }
 
 function setupContextMenus() {
@@ -1501,7 +1538,8 @@ function isWebDocumentMime(mime) {
     m === "text/javascript" ||
     m === "application/javascript" ||
     m === "application/json" ||
-    m === "image/svg+xml"
+    m === "image/svg+xml" ||
+    m.startsWith("multipart/related")
   );
 }
 
@@ -1531,6 +1569,10 @@ function isBinaryArchiveOrMediaMime(mime) {
     m.startsWith("application/epub+zip") ||
     m.startsWith("application/vnd.microsoft") ||
     m.startsWith("application/octet-stream") ||
+    m.startsWith("binary/octet-stream") ||
+    m.startsWith("application/force-download") ||
+    m.startsWith("application/x-download") ||
+    m.startsWith("application/download") ||
     m.startsWith("application/x-bittorrent") ||
     m.startsWith("application/pdf") ||
     m.startsWith("video/") ||
@@ -1681,9 +1723,16 @@ function tryInterceptBrowserDownload(downloadItem, resolvedFilename, options = {
         : -1;
   const effectiveMime = String(downloadItem.mime || meta?.contentType || "").toLowerCase();
 
+  const isGenericOctetOrForceMime =
+    effectiveMime.startsWith("application/octet-stream") ||
+    effectiveMime.startsWith("binary/octet-stream") ||
+    effectiveMime.startsWith("application/force-download") ||
+    effectiveMime.startsWith("application/x-download") ||
+    effectiveMime.startsWith("application/download");
+
   const isSpecificArchiveOrAppMime =
     isBinaryArchiveOrMediaMime(effectiveMime) &&
-    !effectiveMime.startsWith("application/octet-stream") &&
+    !isGenericOctetOrForceMime &&
     !effectiveMime.startsWith("application/pdf");
 
   if (phase === "created") {
@@ -1698,12 +1747,12 @@ function tryInterceptBrowserDownload(downloadItem, resolvedFilename, options = {
           matchesInterceptExtension(targetUrl, meta.filename, downloadItem.url)
       );
     const isImmediateOctetBinary =
-      effectiveMime.startsWith("application/octet-stream") &&
+      isGenericOctetOrForceMime &&
       (effectiveSize >= 256 * 1024 || Boolean(meta?.isAttachment));
     const isImmediateLargeBinary =
       !isWebDocumentMime(effectiveMime) &&
-      effectiveMime !== "" &&
-      effectiveSize >= 1024 * 1024;
+      ((effectiveMime !== "" && effectiveSize >= 1024 * 1024) ||
+        effectiveSize >= 5 * 1024 * 1024);
 
     if (
       !hasUrlPathExt &&
@@ -1718,8 +1767,7 @@ function tryInterceptBrowserDownload(downloadItem, resolvedFilename, options = {
   } else {
     const hasKnownExt = matchesInterceptExtension(targetUrl, filename, downloadItem.url);
     const isGenericBinaryLarge =
-      (effectiveMime.startsWith("application/octet-stream") ||
-        effectiveMime.startsWith("application/pdf")) &&
+      (isGenericOctetOrForceMime || effectiveMime.startsWith("application/pdf")) &&
       (effectiveSize >= 256 * 1024 || Boolean(meta?.isAttachment));
     const isLargeFile =
       !isWebDocumentMime(effectiveMime) && effectiveSize >= 1024 * 1024;
@@ -1997,6 +2045,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const patch = msg.config && typeof msg.config === "object" ? msg.config : {};
     const nextConfig = {
       ...config,
+      configSchemaVersion: 2,
       wsPort: sanitizePort(patch.wsPort ?? config.wsPort),
       wsToken: String(patch.wsToken ?? config.wsToken).trim(),
       autoIntercept:
@@ -2022,6 +2071,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       connectionState !== "connected";
 
     config = nextConfig;
+    syncActionBadge();
     authFailedNotified = false;
     autoPairAttempted = false;
     chrome.storage.local.set(config).then(() => {
@@ -2290,6 +2340,7 @@ if (typeof globalThis !== "undefined") {
       config = { ...config, ...patch };
     },
     loadConfig,
+    syncActionBadge,
     recordPreExistingDownloads,
     preExistingDownloadIds,
     interceptedDownloadIds,

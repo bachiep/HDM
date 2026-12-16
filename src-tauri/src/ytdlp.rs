@@ -333,7 +333,7 @@ pub fn resolve_safe_format_selector(
         if let Some(fmt) = requested_fmt.map(str::trim).filter(|s| !s.is_empty()) {
             if fmt == "b[ext=mp4]/b" {
                 return Ok(Some(
-                    "b[ext=mp4]/bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b".to_string(),
+                    "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b".to_string(),
                 ));
             }
         }
@@ -435,6 +435,49 @@ pub fn resolve_ffmpeg_path(configured: &str) -> Option<PathBuf> {
         let child = p.join(exe_name);
         if child.is_file() {
             return Some(child);
+        }
+    }
+
+    let local_bin = hdm_bin_dir().join(exe_name);
+    if local_bin.is_file() {
+        return Some(local_bin);
+    }
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(exe_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    None
+}
+
+/// Locates `ffprobe` alongside `configured` ffmpeg, in `%LOCALAPPDATA%\HDM\bin\ffprobe.exe`, or `PATH`.
+pub fn resolve_ffprobe_path(configured: &str) -> Option<PathBuf> {
+    let exe_name = if cfg!(target_os = "windows") {
+        "ffprobe.exe"
+    } else {
+        "ffprobe"
+    };
+
+    let cfg = configured.trim();
+    if !cfg.is_empty() {
+        let p = PathBuf::from(cfg);
+        if p.is_file() {
+            if let Some(parent) = p.parent() {
+                let sibling = parent.join(exe_name);
+                if sibling.is_file() {
+                    return Some(sibling);
+                }
+            }
+        } else {
+            let child = p.join(exe_name);
+            if child.is_file() {
+                return Some(child);
+            }
         }
     }
 
@@ -734,6 +777,18 @@ pub async fn install_ffmpeg_local() -> Result<String, String> {
             }
         };
 
+        let has_staged_ffprobe = staged.iter().any(|(_, t)| {
+            t.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("ffprobe.exe"))
+        });
+        if !has_staged_ffprobe {
+            for (tmp, _) in &staged {
+                let _ = std::fs::remove_file(tmp);
+            }
+            return Err("FFmpeg archive did not contain ffprobe.exe".to_string());
+        }
+
         // Verify staged binary executes cleanly BEFORE replacing installed ffmpeg.exe
         let mut verify_cmd = std::process::Command::new(&ffmpeg_tmp);
         verify_cmd
@@ -896,7 +951,7 @@ pub fn parse_progress_line(line: &str) -> Option<YtdlpProgressUpdate> {
 /// Returns true when `name --version` (or `-version` for ffmpeg) runs successfully.
 pub fn is_tool_available(name: &str) -> bool {
     if name == "ffmpeg" {
-        return resolve_ffmpeg_path("").is_some();
+        return resolve_ffmpeg_path("").is_some() && resolve_ffprobe_path("").is_some();
     }
     let mut cmd = std::process::Command::new(name);
     cmd.arg("--version")
@@ -1972,7 +2027,21 @@ pub fn format_ytdlp_output_template(save_dir: &Path, desired_filename: Option<&s
         Some(name) => {
             // Escape '%' as '%%' so user-supplied filenames cannot trigger yt-dlp template expansion.
             let safe = sanitize_filename(name).replace('%', "%%");
-            save_dir.join(safe).to_string_lossy().to_string()
+            // Strip any known trailing media container extension and substitute `.%(ext)s` so
+            // yt-dlp never creates double extensions like `Title.mp4.mkv`.
+            let lower = safe.to_ascii_lowercase();
+            let stripped = [
+                ".mp4", ".mkv", ".webm", ".mov", ".avi", ".flv", ".ts",
+                ".m4a", ".mp3", ".opus", ".ogg", ".flac", ".wav",
+            ]
+            .iter()
+            .find_map(|ext| lower.ends_with(ext).then(|| &safe[..safe.len() - ext.len()]))
+            .filter(|stem| !stem.trim().is_empty());
+            let final_tpl = match stripped {
+                Some(stem) => format!("{}.%(ext)s", stem),
+                None => safe,
+            };
+            save_dir.join(final_tpl).to_string_lossy().to_string()
         }
         None => save_dir
             .join("%(title).180B.%(ext)s")
@@ -1981,13 +2050,16 @@ pub fn format_ytdlp_output_template(save_dir: &Path, desired_filename: Option<&s
     }
 }
 
-pub fn build_ytdlp_embed_args(options: &YtdlpOptions, has_ffmpeg: bool) -> Vec<String> {
+pub fn build_ytdlp_embed_args(options: &YtdlpOptions, has_ffmpeg_suite: bool) -> Vec<String> {
+    if !has_ffmpeg_suite {
+        return Vec::new();
+    }
     let mut args = Vec::new();
     if options.embed_metadata {
         args.push("--embed-metadata".to_string());
         args.push("--embed-chapters".to_string());
     }
-    if options.embed_thumbnail && has_ffmpeg {
+    if options.embed_thumbnail {
         args.push("--embed-thumbnail".to_string());
     }
     if options.sponsorblock {
@@ -1995,6 +2067,17 @@ pub fn build_ytdlp_embed_args(options: &YtdlpOptions, has_ffmpeg: bool) -> Vec<S
         args.push("sponsor".to_string());
     }
     args
+}
+
+/// Detects unmerged yt-dlp split stream filenames like `Video.f616.mp4` or `Audio.f251.webm`.
+pub fn is_unmerged_split_filename(path: &Path) -> bool {
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if let Some((_, tag)) = stem.rsplit_once(".f") {
+        return !tag.is_empty() && tag.len() <= 5 && tag.chars().all(|c| c.is_ascii_digit());
+    }
+    false
 }
 
 async fn kill_child_tree(child: &mut tokio::process::Child) {
@@ -2073,6 +2156,13 @@ where
     }
 
     let has_ffmpeg = options.ffmpeg_location.is_some();
+    let has_ffprobe = options
+        .ffmpeg_location
+        .as_ref()
+        .and_then(|p| resolve_ffprobe_path(&p.to_string_lossy()))
+        .is_some()
+        || resolve_ffprobe_path("").is_some();
+    let has_ffmpeg_suite = has_ffmpeg && has_ffprobe;
     let safe_fmt = resolve_safe_format_selector(
         options.media_format_id.as_deref(),
         options.audio_only,
@@ -2102,9 +2192,10 @@ where
             cmd.arg("--write-subs")
                 .arg("--write-auto-subs")
                 .arg("--sub-langs")
-                .arg(valid_lang)
-                .arg("--convert-subs")
-                .arg("srt");
+                .arg(valid_lang);
+            if has_ffmpeg_suite {
+                cmd.arg("--convert-subs").arg("srt");
+            }
         }
     }
 
@@ -2128,7 +2219,7 @@ where
     }
 
     apply_cookie_arg(&mut cmd, options.cookie_source.as_deref());
-    cmd.args(build_ytdlp_embed_args(&options, has_ffmpeg));
+    cmd.args(build_ytdlp_embed_args(&options, has_ffmpeg_suite));
 
     if speed_limit_kbps > 0 {
         cmd.arg("--limit-rate").arg(format!("{}K", speed_limit_kbps));
@@ -2264,6 +2355,21 @@ where
         let verified = verify_output_file(&candidate)?;
         Ok(YtdlpOutcome::Completed(verified))
     } else {
+        // Recovery safety net: if yt-dlp already produced a complete, non-split merged media
+        // file and only failed in an optional post-processor (e.g., thumbnail/metadata embed),
+        // return the verified media file rather than failing a 100%-downloaded video.
+        if stderr_tail.contains("Postprocessing:") {
+            if let Some(candidate) = reported_path
+                .map(PathBuf::from)
+                .or_else(|| find_recent_output(save_dir, started_at))
+            {
+                if !is_unmerged_split_filename(&candidate) {
+                    if let Ok(verified) = verify_output_file(&candidate) {
+                        return Ok(YtdlpOutcome::Completed(verified));
+                    }
+                }
+            }
+        }
         let detail = if stderr_tail.trim().is_empty() {
             format!("yt-dlp exited with status {}", status)
         } else {
@@ -2541,10 +2647,18 @@ mod tests {
     fn test_format_ytdlp_output_template_escapes_percent() {
         let dir = Path::new("C:\\Downloads");
         let tpl = format_ytdlp_output_template(dir, Some("%(title)s_100%.mp4"));
-        assert!(tpl.ends_with("%%(title)s_100%%.mp4"), "got: {}", tpl);
+        assert!(tpl.ends_with("%%(title)s_100%%.%(ext)s"), "got: {}", tpl);
 
+        // Non-media extensions stay intact; media extensions become .%(ext)s (prevents .mp4.mkv)
+        let mkv_tpl = format_ytdlp_output_template(dir, Some("Movie.MKV"));
+        assert!(mkv_tpl.ends_with("Movie.%(ext)s"), "got: {}", mkv_tpl);
         let default_tpl = format_ytdlp_output_template(dir, None);
         assert!(default_tpl.ends_with("%(title).180B.%(ext)s"));
+
+        // Unmerged split detection
+        assert!(is_unmerged_split_filename(Path::new("Video.f616.mp4")));
+        assert!(is_unmerged_split_filename(Path::new("Video.f251.webm")));
+        assert!(!is_unmerged_split_filename(Path::new("Video.mp4")));
     }
 
     #[test]
@@ -2600,14 +2714,9 @@ mod tests {
         );
 
         let without_ff = build_ytdlp_embed_args(&opts, false);
-        assert_eq!(
-            without_ff,
-            vec![
-                "--embed-metadata",
-                "--embed-chapters",
-                "--sponsorblock-remove",
-                "sponsor",
-            ]
+        assert!(
+            without_ff.is_empty(),
+            "postprocessors requiring ffprobe must be skipped when ffmpeg/ffprobe suite is absent"
         );
     }
 

@@ -682,11 +682,17 @@ async fn check_media_tools(state: State<'_, AppState>) -> Result<MediaToolsStatu
     tokio::task::spawn_blocking(move || {
         let ytdlp_ver = ytdlp::get_ytdlp_version();
         let ffmpeg = ytdlp::resolve_ffmpeg_path(&configured_ffmpeg);
+        let ffprobe = ytdlp::resolve_ffprobe_path(&configured_ffmpeg);
+        let has_suite = ffmpeg.is_some() && ffprobe.is_some();
         MediaToolsStatus {
             ytdlp_available: ytdlp_ver.is_some(),
             ytdlp_version: ytdlp_ver,
-            ffmpeg_available: ffmpeg.is_some(),
-            ffmpeg_path: ffmpeg.map(|p| p.to_string_lossy().to_string()),
+            ffmpeg_available: has_suite,
+            ffmpeg_path: if has_suite {
+                ffmpeg.map(|p| p.to_string_lossy().to_string())
+            } else {
+                None
+            },
         }
     })
     .await

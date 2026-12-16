@@ -3265,6 +3265,9 @@ impl DownloadEngine {
 
         let downloads_ref = Arc::clone(&self.downloads);
         let id_owned = id.to_string();
+        let mut completed_tracks_bytes: u64 = 0;
+        let mut cur_track_dl: u64 = 0;
+        let mut cur_track_tot: u64 = 0;
 
         let outcome = match ytdlp::run_ytdlp_download(
             &url,
@@ -3278,10 +3281,25 @@ impl DownloadEngine {
                 if let Ok(mut list) = downloads_ref.try_write() {
                     if let Some(item) = list.iter_mut().find(|d| d.id == id_owned) {
                         if let Some(dl) = upd.downloaded_bytes {
-                            item.downloaded_size = dl;
-                        }
-                        if let Some(tot) = upd.total_bytes {
-                            item.total_size = Some(tot);
+                            if cur_track_dl > 0 && dl.saturating_add(65_536) < cur_track_dl {
+                                completed_tracks_bytes = completed_tracks_bytes
+                                    .saturating_add(cur_track_tot.max(cur_track_dl));
+                                cur_track_tot = 0;
+                            }
+                            cur_track_dl = dl;
+                            if let Some(tot) = upd.total_bytes {
+                                cur_track_tot = tot.max(dl);
+                            }
+                            item.downloaded_size =
+                                completed_tracks_bytes.saturating_add(cur_track_dl);
+                            if cur_track_tot > 0 {
+                                item.total_size =
+                                    Some(completed_tracks_bytes.saturating_add(cur_track_tot));
+                            }
+                        } else if let Some(tot) = upd.total_bytes {
+                            cur_track_tot = cur_track_tot.max(tot);
+                            item.total_size =
+                                Some(completed_tracks_bytes.saturating_add(cur_track_tot));
                         }
                         if let Some(spd) = upd.speed_bytes_per_sec {
                             item.speed_bytes_per_sec = spd;
