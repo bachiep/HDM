@@ -29,6 +29,7 @@ import {
   addDownload,
   cancelDownload,
   cancelTurboCopy,
+  clearFinishedTurboJobs,
   cleanupMissingDownloads,
   clearCompletedDownloads,
   exportDownloadsList,
@@ -62,6 +63,7 @@ import {
   resumeDownload,
   runTurboBenchmark,
   saveFileDialog,
+  setDownloadQueue,
   startQueue,
   startTurboCopy,
   stopQueue,
@@ -164,6 +166,7 @@ export const App: React.FC = () => {
   const [categoryFilter, setCategoryFilter] = useState<DownloadCategory | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
 
   // Modals & Prompts
@@ -399,7 +402,20 @@ export const App: React.FC = () => {
         else if (addModalOpen) setAddModalOpen(false);
         else if (batchModalOpen) setBatchModalOpen(false);
         else if (settingsModalOpen) setSettingsModalOpen(false);
-        else if (selectedId) setSelectedId(null);
+        else if (selectedId || selectedIds.size > 0) {
+          setSelectedId(null);
+          setSelectedIds(new Set());
+        }
+      } else if (
+        (e.ctrlKey || e.metaKey) &&
+        e.key.toLowerCase() === "a" &&
+        !isEditing &&
+        activeView === "downloads"
+      ) {
+        e.preventDefault();
+        const allIds = filteredDownloads.map((d) => d.id);
+        setSelectedIds(new Set(allIds));
+        if (allIds.length > 0 && !selectedId) setSelectedId(allIds[0]);
       } else if (
         !isEditing &&
         !deleteTarget &&
@@ -603,6 +619,65 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleStartSecondaryQueue = async () => {
+    try {
+      await startQueue("secondary");
+      pushToast(t("toastQueueStarted"), "info");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
+  const handleStopSecondaryQueue = async () => {
+    try {
+      await stopQueue("secondary");
+      pushToast(t("toastQueueStopped"), "info");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
+  const handleAssignQueue = async (ids: string[], queueName: string) => {
+    try {
+      for (const id of ids) {
+        await setDownloadQueue(id, queueName);
+      }
+      pushToast(
+        `${ids.length} → ${queueName === "secondary" ? t("secondaryQueue") : t("mainQueue")}`,
+        "info"
+      );
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
+  const handleSelectRow = (
+    id: string,
+    opts: { multi: boolean; range: boolean; orderedIds: string[] }
+  ) => {
+    if (opts.range && selectedId) {
+      const a = opts.orderedIds.indexOf(selectedId);
+      const b = opts.orderedIds.indexOf(id);
+      if (a >= 0 && b >= 0) {
+        const [lo, hi] = a < b ? [a, b] : [b, a];
+        setSelectedIds(new Set(opts.orderedIds.slice(lo, hi + 1)));
+        return;
+      }
+    }
+    if (opts.multi) {
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        if (next.has(id)) next.delete(id);
+        else next.add(id);
+        return next;
+      });
+      setSelectedId(id);
+      return;
+    }
+    setSelectedId(id);
+    setSelectedIds(new Set([id]));
+  };
+
   const handleClearCompleted = async () => {
     try {
       const count = await clearCompletedDownloads();
@@ -695,8 +770,17 @@ export const App: React.FC = () => {
 
   const handleConfirmDelete = async (id: string, deleteFile: boolean) => {
     try {
-      await cancelDownload(id, deleteFile);
-      if (selectedId === id) setSelectedId(null);
+      const targets =
+        selectedIds.size > 1 && selectedIds.has(id) ? Array.from(selectedIds) : [id];
+      for (const targetId of targets) {
+        await cancelDownload(targetId, deleteFile);
+      }
+      if (targets.includes(selectedId ?? "")) setSelectedId(null);
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        targets.forEach((tid) => next.delete(tid));
+        return next;
+      });
     } catch (err) {
       pushToast(err instanceof Error ? err.message : String(err), "error");
     }
@@ -825,21 +909,28 @@ export const App: React.FC = () => {
         onCleanupMissing={() => void handleCleanupMissing()}
         onOpenSettings={() => setSettingsModalOpen(true)}
         onResumeSelected={() => {
-          if (selectedItem && selectedItem.status !== "downloading" && selectedItem.status !== "completed") {
-            void resumeDownload(selectedItem.id);
+          const bulkIds = selectedIds.size > 1 ? Array.from(selectedIds) : selectedItem ? [selectedItem.id] : [];
+          const resumable = downloads.filter(
+            (d) => bulkIds.includes(d.id) && d.status !== "downloading" && d.status !== "completed"
+          );
+          if (resumable.length > 0) {
+            resumable.forEach((d) => void resumeDownload(d.id));
           } else {
             void handleResumeAll();
           }
         }}
         onPauseSelected={() => {
-          if (selectedItem && selectedItem.status === "downloading") {
-            void pauseDownload(selectedItem.id);
-          }
+          const bulkIds = selectedIds.size > 1 ? Array.from(selectedIds) : selectedItem ? [selectedItem.id] : [];
+          downloads
+            .filter((d) => bulkIds.includes(d.id) && d.status === "downloading")
+            .forEach((d) => void pauseDownload(d.id));
         }}
         onPauseAll={handlePauseAll}
         onResumeAll={handleResumeAll}
         onStartQueue={handleStartQueue}
         onStopQueue={handleStopQueue}
+        onStartSecondaryQueue={handleStartSecondaryQueue}
+        onStopSecondaryQueue={handleStopSecondaryQueue}
         onClearCompleted={() => void handleClearCompleted()}
         onDeleteSelected={() => {
           if (selectedItem) setDeleteTarget(selectedItem);
@@ -874,6 +965,11 @@ export const App: React.FC = () => {
               prefillSourceDir={turboPrefillDir}
               onStartJob={handleStartTurboCopy}
               onCancelJob={handleCancelTurboCopy}
+              onClearFinished={async () => {
+                await clearFinishedTurboJobs();
+                const list = await getTurboCopyJobs();
+                setTurboJobs(list);
+              }}
               onRunBenchmark={runTurboBenchmark}
               t={t}
             />
@@ -894,8 +990,13 @@ export const App: React.FC = () => {
           <DownloadTable
             items={filteredDownloads}
             selectedId={selectedId}
+            selectedIds={selectedIds}
             verifyingId={verifyingId}
-            onSelect={setSelectedId}
+            onSelect={(id) => {
+              setSelectedId(id);
+              setSelectedIds(id ? new Set([id]) : new Set());
+            }}
+            onSelectRow={handleSelectRow}
             onOpenProgress={(id) => void openProgressWindow(id)}
             onPause={(id) => void pauseDownload(id)}
             onResume={(id) => void resumeDownload(id)}
@@ -904,6 +1005,7 @@ export const App: React.FC = () => {
             onVerifyHash={(id) => void handleVerifyHash(id)}
             onCopyUrl={(url) => void handleCopyText(url, t("urlCopied"))}
             onMovePriority={(id, dir) => void handleMovePriority(id, dir)}
+            onAssignQueue={(ids, q) => void handleAssignQueue(ids, q)}
             onOpenProperties={(target) => setPropertiesTarget(target)}
             onPreviewZip={(target) => void handleOpenZipPreview(target)}
             onRequestRename={(target) => {
@@ -920,6 +1022,12 @@ export const App: React.FC = () => {
       <footer className="idm-statusbar">
         <div className="idm-status-group tnum">
           <span>{downloads.length} {t("navAll")}</span>
+          {selectedIds.size > 1 && (
+            <>
+              <span>•</span>
+              <span>{selectedIds.size} {t("selectedCountLabel")}</span>
+            </>
+          )}
           <span>•</span>
           <span>{activeDownloadingCount} {t("navDownloading")}</span>
           <span>•</span>

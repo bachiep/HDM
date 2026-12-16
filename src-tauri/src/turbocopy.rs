@@ -963,6 +963,24 @@ impl TurboCopyManager {
         Ok(())
     }
 
+    pub async fn clear_finished_jobs(&self) -> usize {
+        let removed = {
+            let mut list = self.jobs.write().await;
+            let before = list.len();
+            list.retain(|j| {
+                matches!(
+                    j.status.as_str(),
+                    "scanning" | "copying" | "verifying" | "running"
+                )
+            });
+            before - list.len()
+        };
+        if removed > 0 {
+            self.emit_jobs().await;
+        }
+        removed
+    }
+
     pub async fn start_job(
         self: &Arc<Self>,
         req: TurboCopyRequest,
@@ -1830,5 +1848,41 @@ mod tests {
         assert_eq!(next, base.join("Project - Copy (2)"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn test_v4_clear_finished_jobs() {
+        let mgr = TurboCopyManager::new();
+        let make_job = |id: &str, status: &str| TurboCopyJob {
+            id: id.to_string(),
+            source_dir: "C:\\src".to_string(),
+            dest_dir: "C:\\dst".to_string(),
+            mode: "auto".to_string(),
+            status: status.to_string(),
+            total_files: 10,
+            copied_files: 10,
+            total_bytes: 1000,
+            copied_bytes: 1000,
+            speed_bytes_per_sec: 0,
+            files_per_sec: 0.0,
+            reader_threads: 2,
+            writer_threads: 2,
+            verify_hash: false,
+            verified_count: 0,
+            error: None,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+        };
+        {
+            let mut guard = mgr.jobs.write().await;
+            guard.push(make_job("j1", "completed"));
+            guard.push(make_job("j2", "copying"));
+            guard.push(make_job("j3", "cancelled"));
+            guard.push(make_job("j4", "error"));
+        }
+        let removed = mgr.clear_finished_jobs().await;
+        assert_eq!(removed, 3);
+        let remaining = mgr.get_jobs().await;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "j2");
     }
 }

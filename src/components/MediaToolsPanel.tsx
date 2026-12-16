@@ -13,19 +13,22 @@ import {
   Plus,
   RotateCw,
   Scissors,
+  Square,
   Subtitles,
   Trash2,
   Volume2,
   Wrench,
 } from "lucide-react";
-import type { AddDownloadRequest, Language, MediaToolsStatus } from "../types";
+import type { AddDownloadRequest, Language, MediaToolProgress, MediaToolsStatus } from "../types";
 import type { TranslationKey } from "../i18n";
 import {
+  cancelMediaToolJob,
   checkMediaTools,
   compressVideo,
   convertLocalMedia,
   getAvailableEncoders,
   installFfmpegLocal,
+  listenMediaToolProgress,
   mergeMediaFiles,
   muxVideoAudio,
   pickFile,
@@ -117,6 +120,8 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
   const [toolsStatus, setToolsStatus] = useState<MediaToolsStatus | null>(null);
   const [encoders, setEncoders] = useState<string[]>(["libx264"]);
   const [installingFfmpeg, setInstallingFfmpeg] = useState(false);
+  const [mediaProgress, setMediaProgress] = useState<MediaToolProgress | null>(null);
+  const [cancellingMedia, setCancellingMedia] = useState(false);
 
   // Tab 1: Convert (Single or Batch)
   const [convertInputs, setConvertInputs] = useState<string[]>([]);
@@ -174,7 +179,31 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
         if (list.length > 0) setEncoders(list);
       })
       .catch(() => {});
+
+    let unlisten: (() => void) | null = null;
+    void listenMediaToolProgress((ev) => {
+      if (ev.done) {
+        setMediaProgress(null);
+        setCancellingMedia(false);
+      } else {
+        setMediaProgress(ev);
+      }
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
   }, []);
+
+  const handleCancelActiveMedia = async () => {
+    setCancellingMedia(true);
+    try {
+      await cancelMediaToolJob();
+    } catch {
+      // ignore if already finished
+    }
+  };
 
   const handleInstallFfmpeg = async () => {
     setInstallingFfmpeg(true);
@@ -400,6 +429,44 @@ export const MediaToolsPanel: React.FC<MediaToolsPanelProps> = ({
       </div>
 
       <div className="media-tools-body">
+        {mediaProgress && !mediaProgress.done && (
+          <div className="media-live-progress">
+            <div className="media-live-progress-head">
+              <span className="media-live-progress-title">
+                <Loader2 size={13} className="spin" />
+                <span>{mediaProgress.label || t("mediaProcessing")}</span>
+              </span>
+              <span className="media-live-progress-meta tnum">
+                {mediaProgress.percent != null ? `${mediaProgress.percent.toFixed(1)}%` : "…"}
+                {mediaProgress.speed ? ` · ${mediaProgress.speed}` : ""}
+                {mediaProgress.outTimeSecs > 0
+                  ? ` · ${Math.floor(mediaProgress.outTimeSecs)}s`
+                  : ""}
+              </span>
+              <button
+                type="button"
+                className="idm-mini-btn danger"
+                disabled={cancellingMedia}
+                onClick={() => void handleCancelActiveMedia()}
+              >
+                <Square size={11} /> {t("mediaCancelJob")}
+              </button>
+            </div>
+            <div className="media-live-progress-track">
+              <div
+                className="media-live-progress-fill"
+                style={{
+                  width: `${
+                    mediaProgress.percent != null
+                      ? Math.min(100, Math.max(2, mediaProgress.percent))
+                      : 35
+                  }%`,
+                }}
+              />
+            </div>
+          </div>
+        )}
+
         {needsFfmpegBanner && (
           <div className="idm-ffmpeg-inline">
             <span>{L("FFmpeg is required for local video/audio processing.", "Cần FFmpeg để xử lý video/âm thanh trên máy.")}</span>

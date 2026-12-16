@@ -35,7 +35,7 @@
 }
 
 body {
-  width: 256px;
+  width: 296px;
   font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
   font-size: 12.5px;
   color: var(--text);
@@ -137,7 +137,7 @@ body {
 .toggles-box {
   display: flex;
   flex-direction: column;
-  margin: 8px 10px;
+  margin: 8px 10px 6px;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 5px;
@@ -149,7 +149,7 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 8px 10px;
+  padding: 7px 10px;
   cursor: pointer;
   user-select: none;
 }
@@ -177,6 +177,13 @@ body {
   color: var(--text-muted);
 }
 
+.site-domain-hint {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 220px;
+}
+
 .native-check {
   width: 15px;
   height: 15px;
@@ -190,8 +197,186 @@ body {
   background: var(--border-subtle);
 }
 
+.media-box {
+  margin: 0 10px 6px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  overflow: hidden;
+}
+
+.media-box-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.media-box-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.media-count-badge {
+  padding: 0 5px;
+  border-radius: 99px;
+  background: rgba(59, 130, 246, 0.16);
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.media-list {
+  display: flex;
+  flex-direction: column;
+  max-height: 132px;
+  overflow-y: auto;
+}
+
+.media-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.media-item:last-child {
+  border-bottom: none;
+}
+
+.media-item-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+
+.media-item-name {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.media-item-sub {
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.ext-types-details {
+  margin: 0 10px 8px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 6px 9px;
+}
+
+.ext-types-details > summary {
+  cursor: pointer;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text);
+  user-select: none;
+}
+
+.ext-types-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.ext-types-input {
+  width: 100%;
+  resize: vertical;
+  min-height: 40px;
+  padding: 5px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 11px;
+}
+
+.ext-types-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.saved-hint {
+  font-size: 10.5px;
+  color: var(--status-green);
+  font-weight: 600;
+}
+
+.mini-action-btn {
+  padding: 2px 8px;
+  border-radius: 3px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.mini-action-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.mini-action-btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+.mini-action-btn.primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+  color: #ffffff;
+}
+
 .popup-footer {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
   padding: 0 10px 10px;
+}
+
+.secondary-btn {
+  width: 100%;
+  height: 28px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 0 6px;
+}
+
+.secondary-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 .open-hdm-btn {
@@ -212,7 +397,9 @@ body {
   border-color: var(--accent-hover);
 }
 
-.open-hdm-btn:disabled {
+.open-hdm-btn:disabled,
+.secondary-btn:disabled,
+.mini-action-btn:disabled {
   opacity: 0.6;
   cursor: default;
 }

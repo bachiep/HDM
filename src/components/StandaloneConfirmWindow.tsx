@@ -121,8 +121,11 @@ function isPlaceholderFilename(name: string | null | undefined): boolean {
 function computeCategorizedDir(
   baseDir: string,
   cat: DownloadCategory,
-  autoCat: boolean
+  autoCat: boolean,
+  categoryDirs?: Record<string, string>
 ): string {
+  const custom = categoryDirs?.[cat]?.trim();
+  if (custom) return custom;
   const trimmed = baseDir.trim().replace(/[\\/]+$/, "");
   if (!trimmed) return "";
   if (!autoCat) return trimmed;
@@ -253,7 +256,8 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
           computeCategorizedDir(
             loadedSettings.defaultSaveDir || "",
             initialCategory,
-            Boolean(loadedSettings.autoCategorize)
+            Boolean(loadedSettings.autoCategorize),
+            loadedSettings.categoryDirs
           )
         );
         setConnections(loadedSettings.defaultConnections || 8);
@@ -322,7 +326,8 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
                   computeCategorizedDir(
                     loadedSettings.defaultSaveDir || "",
                     nextCat,
-                    true
+                    true,
+                    loadedSettings.categoryDirs
                   )
                 );
               }

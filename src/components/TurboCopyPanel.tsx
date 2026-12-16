@@ -11,6 +11,7 @@ import {
   ShieldCheck,
   Sparkles,
   Square,
+  Trash2,
   Usb,
   Zap,
 } from "lucide-react";
@@ -22,13 +23,14 @@ import type {
 } from "../types";
 import type { TranslationKey } from "../i18n";
 import { formatBytes, formatPercent, formatSpeed } from "../lib/format";
-import { pickDirectory } from "../lib/tauri";
+import { openLocalFolder, pickDirectory } from "../lib/tauri";
 
 interface TurboCopyPanelProps {
   jobs: TurboCopyJob[];
   prefillSourceDir?: string | null;
   onStartJob: (req: TurboCopyRequest) => Promise<void>;
   onCancelJob: (id: string) => Promise<void>;
+  onClearFinished?: () => Promise<void>;
   onRunBenchmark: () => Promise<TurboBenchmarkResult>;
   t: (key: TranslationKey) => string;
 }
@@ -119,6 +121,7 @@ export const TurboCopyPanel: React.FC<TurboCopyPanelProps> = ({
   prefillSourceDir,
   onStartJob,
   onCancelJob,
+  onClearFinished,
   onRunBenchmark,
   t,
 }) => {
@@ -370,7 +373,18 @@ export const TurboCopyPanel: React.FC<TurboCopyPanelProps> = ({
       <section className="turbo-jobs-section" aria-label={t("turboJobsTitle")}>
         <div className="inspector-section-title">
           <span>{t("turboJobsTitle")}</span>
-          <span className="tnum">{jobs.length}</span>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            {onClearFinished && jobs.some((j) => !isTurboJobActive(j.status)) && (
+              <button
+                type="button"
+                className="idm-mini-btn"
+                onClick={() => void onClearFinished()}
+              >
+                <Trash2 size={12} /> {t("turboClearFinished")}
+              </button>
+            )}
+            <span className="tnum">{jobs.length}</span>
+          </div>
         </div>
 
         {jobs.length === 0 ? (
@@ -413,16 +427,27 @@ export const TurboCopyPanel: React.FC<TurboCopyPanelProps> = ({
                       </div>
                     </div>
 
-                    {isRunning && (
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
                       <button
                         type="button"
-                        className="btn btn-danger"
-                        onClick={() => void onCancelJob(job.id)}
+                        className="idm-mini-btn"
+                        title={job.destDir}
+                        onClick={() => void openLocalFolder(job.destDir)}
                       >
-                        <Square size={13} />
-                        <span>{t("turboCancel")}</span>
+                        <FolderOpen size={12} />
+                        <span>{t("turboOpenDest")}</span>
                       </button>
-                    )}
+                      {isRunning && (
+                        <button
+                          type="button"
+                          className="btn btn-danger"
+                          onClick={() => void onCancelJob(job.id)}
+                        >
+                          <Square size={13} />
+                          <span>{t("turboCancel")}</span>
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   <div className="chunk-bar-grid">

@@ -140,6 +140,14 @@ export interface MediaToolsStatus {
   ffmpegPath: string | null;
 }
 
+export interface MediaToolProgress {
+  percent: number | null;
+  outTimeSecs: number;
+  speed: string | null;
+  label: string;
+  done: boolean;
+}
+
 export interface LocalMediaInfo {
   filename: string;
   format: string | null;
@@ -200,6 +208,7 @@ export interface AppSettings {
   scheduler?: SchedulerConfig;
   minimizeToTray?: boolean;
   closeProgressOnComplete?: boolean;
+  openFileOnComplete?: boolean;
   launchOnStartup?: boolean;
   cookieSource?: string;
   ffmpegPath?: string;
@@ -213,6 +222,7 @@ export interface AppSettings {
   sponsorblock?: boolean;
   preserveServerTimestamp?: boolean;
   scanWithDefender?: boolean;
+  categoryDirs?: Record<string, string>;
 }
 
 export interface ToolCapabilities {

@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>Hyper Download Manager (HDM) v3.3.2</strong> — A clean, instant, open-source multi-connection download manager, Pro Media Studio, and adaptive small-file transfer accelerator built with <strong>Rust</strong>, <strong>Tauri v2</strong>, and <strong>React + TypeScript</strong>.
+  <strong>Hyper Download Manager (HDM) v4.0.0</strong> — A clean, instant, open-source multi-connection download manager, Pro Media Studio, and adaptive small-file transfer accelerator built with <strong>Rust</strong>, <strong>Tauri v2</strong>, and <strong>React + TypeScript</strong>.
 </p>
 
 ---
@@ -12,12 +12,20 @@
 
 Download the pre-built Windows 64-bit installer and Chrome/Edge MV3 extension directly from **[GitHub Releases](https://github.com/bachiep/HDM/releases/latest)**:
 
-- **Desktop App (Windows 10/11 x64)**: `HDM_3.3.2_x64-setup.exe` (NSIS installer — registers Native Messaging host `com.bachiep.hdm`, `.ef2` download list association, and Windows Explorer TurboCopy menu automatically).
-- **Browser Extension (Edge / Chrome MV3)**: `HDM-Extension-v3.3.2.zip` (unzip and load via **Load unpacked** — zero-config automatic pairing).
+- **Desktop App (Windows 10/11 x64)**: `HDM_4.0.0_x64-setup.exe` (NSIS installer — registers Native Messaging host `com.bachiep.hdm`, `.ef2` download list association, and Windows Explorer TurboCopy menu automatically).
+- **Browser Extension (Edge / Chrome MV3)**: `HDM-Extension-v4.0.0.zip` (unzip and load via **Load unpacked** — zero-config automatic pairing).
 
 ---
 
-## Highlights (v3.3.2)
+## Highlights (v4.0.0)
+
+- **Complete IDM Parity & Power-User Upgrade (`v4.0.0`)**:
+  - **Multi-Select Bulk Operations & Multi-Queue (`DownloadTable.tsx`, `Toolbar.tsx`, `App.tsx`, `engine.rs`)**: `Ctrl+Click`, `Shift+Click`, `Ctrl+A`, `Escape` selection with bulk Resume/Pause/Delete/Queue assignment; full **Main Queue** + **Secondary Queue (`Q2`)** with Start/Stop Secondary Queue controls.
+  - **Per-Category Custom Save Folders (`models.rs`, `engine.rs`, `SettingsModal.tsx`, `StandaloneConfirmWindow.tsx`)**: Configure dedicated save directories for `Archives`, `Documents`, `Audio`, `Programs`, `Videos`, and `Other` — automatically honored by both the engine and the standalone confirm dialog.
+  - **Live SVG Speed Sparkline & Persisted `Open File on Complete` (`StandaloneProgressWindow.tsx`)**: Real-time transfer-rate graph with peak speed readout in the standalone progress dialog.
+  - **Pro Media Studio Live FFmpeg Progress & Cancel (`media_tools.rs`, `MediaToolsPanel.tsx`)**: Streams `-nostats -progress pipe:1` progress (`%`, speed, elapsed time) and supports instant process-tree cancellation (`cancel_media_tool_job`).
+  - **TurboCopy Controls (`turbocopy.rs`, `TurboCopyPanel.tsx`)**: 1-click **Open Folder** on every transfer card and **Clear Finished** button for completed/cancelled/failed jobs.
+  - **MV3 Extension Popup Upgrade (`extension/popup.*`, `extension/background.js`)**: 1-click **Enable/Exclude on this site**, **Detected Media Streams** list with 1-click Download / Send All, collapsible **Intercepted File Types** editor, and **All Links** batch grabber button.
 
 - **Production Completion & Instant Standalone Dialogs (`v3.3.2`)**:
   - **Route-Level Code-Splitting (`vite.config.ts`, `main.tsx`, `App.tsx`)**: Lazy-loads standalone IDM confirm/progress dialogs and secondary panels (`MediaToolsPanel`, `TurboCopyPanel`, `SettingsModal`, `BatchImportModal`, `SiteGrabberModal`, `ZipPreviewModal`, `DownloadPropertiesModal`) with vendor chunk splitting (`vendor-react`, `vendor-tauri`, `vendor-icons`) — zero `> 500 kB` warnings and 3×–4× lighter pre-warmed WebView2 dialogs.

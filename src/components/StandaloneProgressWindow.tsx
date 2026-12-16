@@ -66,6 +66,7 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
   const [openOnComplete, setOpenOnComplete] = useState(false);
   const [scanWithDefender, setScanWithDefender] = useState(false);
   const [onAllCompleteAction, setOnAllCompleteAction] = useState<string>("notify");
+  const [speedHistory, setSpeedHistory] = useState<number[]>([]);
   const prevStatusRef = useRef<string | null>(null);
   const completeSizedRef = useRef(false);
 
@@ -92,6 +93,7 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
         if (!active) return;
         setSettings(loadedSettings);
         setCloseOnComplete(Boolean(loadedSettings.closeProgressOnComplete ?? false));
+        setOpenOnComplete(Boolean(loadedSettings.openFileOnComplete ?? false));
         setScanWithDefender(Boolean(loadedSettings.scanWithDefender ?? false));
         setOnAllCompleteAction(loadedSettings.scheduler?.onComplete || "notify");
         const found = list.find((d) => d.id === downloadId) ?? null;
@@ -109,6 +111,9 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
           if (!active) return;
           const found = items.find((d) => d.id === downloadId) ?? null;
           setItem(found);
+          if (found && found.status === "downloading") {
+            setSpeedHistory((prev) => [...prev.slice(-39), found.speedBytesPerSec || 0]);
+          }
         });
       } catch {
         // Ignore listener error
@@ -198,6 +203,20 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
       const updated = await updateSettings({
         ...fresh,
         closeProgressOnComplete: checked,
+      });
+      setSettings(updated);
+    } catch {
+      // Non-fatal
+    }
+  };
+
+  const handleToggleOpenOnComplete = async (checked: boolean) => {
+    setOpenOnComplete(checked);
+    try {
+      const fresh = await getSettings();
+      const updated = await updateSettings({
+        ...fresh,
+        openFileOnComplete: checked,
       });
       setSettings(updated);
     } catch {
@@ -486,6 +505,39 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
               />
             </div>
 
+            {/* Live Speed Sparkline */}
+            {isDownloading && speedHistory.length >= 2 && (() => {
+              const peak = Math.max(1, ...speedHistory);
+              const w = 520;
+              const h = 34;
+              const step = w / Math.max(1, speedHistory.length - 1);
+              const pts = speedHistory
+                .map((v, i) => `${(i * step).toFixed(1)},${(h - 3 - (v / peak) * (h - 6)).toFixed(1)}`)
+                .join(" ");
+              const area = `0,${h} ${pts} ${w},${h}`;
+              return (
+                <div className="idm-speed-sparkline" aria-label={t("speedGraphLabel")}>
+                  <div className="idm-spark-head tnum">
+                    <span>{t("speedGraphLabel")}</span>
+                    <span>
+                      {t("speedPeakLabel")}: {formatSpeed(peak)}
+                    </span>
+                  </div>
+                  <svg viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none" width="100%" height={h}>
+                    <polygon points={area} fill="rgba(37, 99, 235, 0.14)" />
+                    <polyline
+                      points={pts}
+                      fill="none"
+                      stroke="#2563eb"
+                      strokeWidth="1.8"
+                      strokeLinejoin="round"
+                      strokeLinecap="round"
+                    />
+                  </svg>
+                </div>
+              );
+            })()}
+
             {/* Multi-Connection Segment Bar */}
             <div className="idm-prog-segments">
               <div className="idm-prog-seg-head tnum">
@@ -636,7 +688,7 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
               <input
                 type="checkbox"
                 checked={openOnComplete}
-                onChange={(e) => setOpenOnComplete(e.target.checked)}
+                onChange={(e) => void handleToggleOpenOnComplete(e.target.checked)}
               />
               <span>{t("openOnComplete")}</span>
             </label>

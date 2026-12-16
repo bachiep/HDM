@@ -356,6 +356,46 @@ async fn stop_queue(state: State<'_, AppState>, queue_name: String) -> Result<us
 }
 
 #[tauri::command]
+async fn set_download_queue(
+    state: State<'_, AppState>,
+    id: String,
+    queue_name: String,
+) -> Result<(), String> {
+    state.engine.set_download_queue(&id, &queue_name).await
+}
+
+#[tauri::command]
+fn cancel_media_tool_job() -> bool {
+    media_tools::cancel_active_media_job()
+}
+
+#[tauri::command]
+async fn clear_finished_turbo_jobs(state: State<'_, AppState>) -> Result<usize, String> {
+    Ok(state.turbocopy.clear_finished_jobs().await)
+}
+
+#[tauri::command]
+async fn open_local_folder(app: AppHandle, path: String) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("Path cannot be empty".to_string());
+    }
+    let p = Path::new(trimmed);
+    if !p.exists() {
+        return Err(format!("Path does not exist: {}", trimmed));
+    }
+    if p.is_file() {
+        app.opener()
+            .reveal_item_in_dir(p)
+            .map_err(|e| format!("Failed to reveal file: {}", e))
+    } else {
+        app.opener()
+            .open_path(trimmed, None::<&str>)
+            .map_err(|e| format!("Failed to open folder: {}", e))
+    }
+}
+
+#[tauri::command]
 async fn move_download_priority(
     state: State<'_, AppState>,
     id: String,
@@ -1087,6 +1127,7 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 engine_setup.attach_app_handle(handle.clone()).await;
                 tc_setup.attach_app_handle(handle.clone()).await;
+                media_tools::attach_app_handle(handle.clone());
                 bridge_setup.start(handle.clone()).await;
                 engine_setup.emit_downloads().await;
                 prewarm_confirm_standby(&handle);
@@ -1235,6 +1276,10 @@ pub fn run() {
             find_duplicate_download,
             start_queue,
             stop_queue,
+            set_download_queue,
+            cancel_media_tool_job,
+            clear_finished_turbo_jobs,
+            open_local_folder,
             move_download_priority,
             export_downloads_list,
             parse_import_file,

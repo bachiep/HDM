@@ -42,9 +42,54 @@
           </span>
           <input type="checkbox" id="showVideoButtonToggle" class="native-check" />
         </label>
+
+        <div id="siteDivider" class="divider" hidden></div>
+
+        <label id="siteToggleRow" class="toggle-row" for="enableSiteToggle" hidden>
+          <span class="toggle-text">
+            <span class="toggle-title" data-i18n="enableOnSiteTitle">Enable on this site</span>
+            <span id="siteDomainHint" class="toggle-hint site-domain-hint"></span>
+          </span>
+          <input type="checkbox" id="enableSiteToggle" class="native-check" checked />
+        </label>
       </section>
 
+      <section id="mediaSection" class="media-box" hidden>
+        <div class="media-box-head">
+          <span class="media-box-title">
+            <span data-i18n="detectedMediaTitle">Detected Media</span>
+            <span id="mediaCountBadge" class="media-count-badge">0</span>
+          </span>
+          <button type="button" id="sendAllMediaBtn" class="mini-action-btn" data-i18n="sendAllMedia">
+            Send All
+          </button>
+        </div>
+        <div id="mediaList" class="media-list"></div>
+      </section>
+
+      <details class="ext-types-details">
+        <summary data-i18n="fileTypesSummary">Intercepted File Types</summary>
+        <div class="ext-types-body">
+          <textarea
+            id="fileTypesInput"
+            class="ext-types-input"
+            rows="2"
+            spellcheck="false"
+            placeholder="zip rar 7z exe msi iso mp4 mkv pdf..."
+          ></textarea>
+          <div class="ext-types-actions">
+            <span id="fileTypesSavedHint" class="saved-hint" hidden data-i18n="savedLabel">Saved</span>
+            <button type="button" id="saveFileTypesBtn" class="mini-action-btn primary" data-i18n="saveBtn">
+              Save
+            </button>
+          </div>
+        </div>
+      </details>
+
       <footer class="popup-footer">
+        <button type="button" id="downloadAllLinksBtn" class="secondary-btn" data-i18n="downloadAllLinks">
+          Download All Links
+        </button>
         <button type="button" id="openHdmBtn" class="open-hdm-btn" data-i18n="openHdm">
           Open HDM
         </button>

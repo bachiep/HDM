@@ -246,12 +246,16 @@ pub struct AppSettings {
     pub sponsorblock: bool,
     #[serde(default = "default_false")]
     pub close_progress_on_complete: bool,
+    #[serde(default = "default_false")]
+    pub open_file_on_complete: bool,
     #[serde(default = "default_true")]
     pub launch_on_startup: bool,
     #[serde(default = "default_true")]
     pub preserve_server_timestamp: bool,
     #[serde(default = "default_false")]
     pub scan_with_defender: bool,
+    #[serde(default)]
+    pub category_dirs: HashMap<String, String>,
 }
 
 impl Default for AppSettings {
@@ -286,9 +290,11 @@ impl Default for AppSettings {
             embed_thumbnail: true,
             sponsorblock: false,
             close_progress_on_complete: false,
+            open_file_on_complete: false,
             launch_on_startup: true,
             preserve_server_timestamp: true,
             scan_with_defender: false,
+            category_dirs: HashMap::new(),
         }
     }
 }
@@ -419,6 +425,16 @@ pub struct MediaToolsStatus {
     pub ytdlp_version: Option<String>,
     pub ffmpeg_available: bool,
     pub ffmpeg_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaToolProgress {
+    pub percent: Option<f64>,
+    pub out_time_secs: f64,
+    pub speed: Option<String>,
+    pub label: String,
+    pub done: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

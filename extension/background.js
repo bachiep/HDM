@@ -2033,6 +2033,32 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
+  if (msg.type === "popup_download_all_links") {
+    if (!isExtensionUiSender(sender)) {
+      sendResponse({ ok: false, error: "Unauthorized sender" });
+      return false;
+    }
+    const tabId = typeof msg.tabId === "number" ? msg.tabId : -1;
+    if (tabId < 0) {
+      sendResponse({ ok: false, error: "No active tab" });
+      return false;
+    }
+    Promise.resolve(chrome.tabs.sendMessage(tabId, { type: "extract_all_page_links" }))
+      .then((resp) => {
+        if (resp && resp.ok && Array.isArray(resp.links) && resp.links.length > 0) {
+          return dispatchBatchLinksToHdm({
+            pageUrl: resp.pageUrl || msg.pageUrl || "",
+            pageTitle: resp.pageTitle || msg.pageTitle || "",
+            links: resp.links,
+          }).then(() => ({ ok: true, count: resp.links.length }));
+        }
+        return { ok: false, count: 0, error: "No downloadable links found on page" };
+      })
+      .then((out) => sendResponse(out))
+      .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
+    return true;
+  }
+
   if (msg.type === "get_video_button_pref") {
     sendResponse({ showVideoButton: config.showVideoButton !== false });
     return false;

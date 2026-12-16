@@ -31,8 +31,10 @@ import {
 interface DownloadTableProps {
   items: DownloadItem[];
   selectedId: string | null;
+  selectedIds: Set<string>;
   verifyingId: string | null;
   onSelect: (id: string | null) => void;
+  onSelectRow: (id: string, opts: { multi: boolean; range: boolean; orderedIds: string[] }) => void;
   onOpenProgress: (id: string) => void;
   onPause: (id: string) => void;
   onResume: (id: string) => void;
@@ -41,6 +43,7 @@ interface DownloadTableProps {
   onVerifyHash: (id: string) => void;
   onCopyUrl: (url: string) => void;
   onMovePriority: (id: string, direction: "up" | "down") => void;
+  onAssignQueue: (ids: string[], queueName: string) => void;
   onOpenProperties: (item: DownloadItem) => void;
   onPreviewZip: (item: DownloadItem) => void;
   onRequestRename: (item: DownloadItem) => void;
@@ -71,8 +74,10 @@ function formatShortDate(iso: string): string {
 export const DownloadTable: React.FC<DownloadTableProps> = ({
   items,
   selectedId,
+  selectedIds,
   verifyingId,
   onSelect,
+  onSelectRow,
   onOpenProgress,
   onPause,
   onResume,
@@ -81,6 +86,7 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
   onVerifyHash,
   onCopyUrl,
   onMovePriority,
+  onAssignQueue,
   onOpenProperties,
   onPreviewZip,
   onRequestRename,
@@ -221,7 +227,7 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
               </tr>
             ) : (
               sortedItems.map((item) => {
-                const isSelected = item.id === selectedId;
+                const isSelected = selectedIds.has(item.id) || item.id === selectedId;
                 const pct = getItemProgressPercent(item);
                 const cat = normalizeCategory(item.category);
                 const showBar =
@@ -241,7 +247,11 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
                     onClick={(e) => {
                       e.stopPropagation();
                       setCtxMenu(null);
-                      onSelect(item.id);
+                      onSelectRow(item.id, {
+                        multi: e.ctrlKey || e.metaKey,
+                        range: e.shiftKey,
+                        orderedIds: sortedItems.map((it) => it.id),
+                      });
                     }}
                     onDoubleClick={() => {
                       if (item.status === "completed") {
@@ -255,7 +265,9 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
                     }}
                     onContextMenu={(e) => {
                       e.preventDefault();
-                      onSelect(item.id);
+                      if (!selectedIds.has(item.id)) {
+                        onSelect(item.id);
+                      }
                       setCtxMenu({ x: e.clientX, y: e.clientY, item });
                     }}
                   >
@@ -269,6 +281,11 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
                           size={20}
                         />
                         <span className="idm-filename">{item.filename}</span>
+                        {item.queueName === "secondary" && (
+                          <span className="mini-pill" title={t("secondaryQueue")}>
+                            Q2
+                          </span>
+                        )}
                         {item.hashMatched === true && (
                           <CheckCircle2 size={13} className="idm-hash-ok" />
                         )}
@@ -475,6 +492,24 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
             }}
           >
             <Copy size={14} /> {t("copyUrl")}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              const targetIds =
+                selectedIds.size > 1 && selectedIds.has(ctxMenu.item.id)
+                  ? Array.from(selectedIds)
+                  : [ctxMenu.item.id];
+              const nextQ = ctxMenu.item.queueName === "secondary" ? "main" : "secondary";
+              onAssignQueue(targetIds, nextQ);
+              setCtxMenu(null);
+            }}
+          >
+            <ArrowDown size={14} />{" "}
+            {ctxMenu.item.queueName === "secondary"
+              ? t("moveToMainQueue")
+              : t("moveToSecondaryQueue")}
           </button>
 
           <div className="idm-ctx-sep" />

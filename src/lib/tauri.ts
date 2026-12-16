@@ -1432,3 +1432,55 @@ export async function getFileIcon(
     return null;
   }
 }
+
+export async function setDownloadQueue(id: string, queueName: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke("set_download_queue", { id, queueName });
+    return;
+  }
+  const idx = mockDownloads.findIndex((d) => d.id === id);
+  if (idx >= 0) {
+    mockDownloads[idx] = { ...mockDownloads[idx], queueName };
+    emitMockDownloads();
+  }
+}
+
+export async function cancelMediaToolJob(): Promise<boolean> {
+  if (isTauriRuntime()) {
+    return invoke<boolean>("cancel_media_tool_job");
+  }
+  return false;
+}
+
+export async function listenMediaToolProgress(
+  handler: (progress: import("../types").MediaToolProgress) => void
+): Promise<UnlistenFn> {
+  if (isTauriRuntime()) {
+    return listen<import("../types").MediaToolProgress>("media-tool-progress", (event) => {
+      handler(event.payload);
+    });
+  }
+  return () => {};
+}
+
+export async function clearFinishedTurboJobs(): Promise<number> {
+  if (isTauriRuntime()) {
+    return invoke<number>("clear_finished_turbo_jobs");
+  }
+  const before = mockTurboJobs.length;
+  mockTurboJobs = mockTurboJobs.filter(
+    (j) =>
+      j.status === "scanning" ||
+      j.status === "copying" ||
+      j.status === "verifying" ||
+      j.status === "running"
+  );
+  emitMockTurboJobs();
+  return before - mockTurboJobs.length;
+}
+
+export async function openLocalFolder(path: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke("open_local_folder", { path });
+  }
+}

@@ -449,6 +449,63 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <span>{t("autoCategorize")}</span>
                 </label>
 
+                <details className="idm-catdirs-details">
+                  <summary className="form-label" style={{ cursor: "pointer", userSelect: "none" }}>
+                    {t("categoryDirsTitle")}
+                  </summary>
+                  <div className="settings-group" style={{ marginTop: 8, gap: 6 }}>
+                    {(["Archives", "Documents", "Audio", "Programs", "Videos", "Other"] as const).map(
+                      (catKey) => {
+                        const val = draft.categoryDirs?.[catKey] ?? "";
+                        return (
+                          <div key={catKey} className="input-with-btn" style={{ alignItems: "center" }}>
+                            <span
+                              className="form-label"
+                              style={{ minWidth: 86, marginBottom: 0, fontSize: 12 }}
+                            >
+                              {catKey}
+                            </span>
+                            <input
+                              type="text"
+                              className="form-input"
+                              placeholder={`${draft.defaultSaveDir}\\${catKey}`}
+                              value={val}
+                              onChange={(e) =>
+                                setDraft((p) => ({
+                                  ...p,
+                                  categoryDirs: {
+                                    ...(p.categoryDirs ?? {}),
+                                    [catKey]: e.target.value,
+                                  },
+                                }))
+                              }
+                            />
+                            <button
+                              type="button"
+                              className="btn"
+                              onClick={async () => {
+                                const picked = await pickDirectory(val || draft.defaultSaveDir || undefined);
+                                if (picked) {
+                                  setDraft((p) => ({
+                                    ...p,
+                                    categoryDirs: {
+                                      ...(p.categoryDirs ?? {}),
+                                      [catKey]: picked,
+                                    },
+                                  }));
+                                }
+                              }}
+                              title={t("browse")}
+                            >
+                              <FolderOpen size={13} />
+                            </button>
+                          </div>
+                        );
+                      }
+                    )}
+                  </div>
+                </details>
+
                 <label className="idm-check-row">
                   <input
                     type="checkbox"

@@ -1914,18 +1914,28 @@ impl DownloadEngine {
                 }
             });
 
-        let base_dir = req
+        let custom_req_dir = req
             .save_dir
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(&settings.default_save_dir));
+            .filter(|s| !s.is_empty());
 
-        let target_dir = if settings.auto_categorize && req.save_dir.is_none() {
-            base_dir.join(&category)
+        let target_dir = if let Some(explicit) = custom_req_dir {
+            PathBuf::from(explicit)
+        } else if let Some(cat_dir) = settings
+            .category_dirs
+            .get(&category)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            PathBuf::from(cat_dir)
         } else {
-            base_dir
+            let base_dir = PathBuf::from(&settings.default_save_dir);
+            if settings.auto_categorize {
+                base_dir.join(&category)
+            } else {
+                base_dir
+            }
         };
 
         tokio::fs::create_dir_all(&target_dir)
@@ -2372,6 +2382,35 @@ impl DownloadEngine {
         }
         self.schedule_queue().await;
         Ok(resumed_count)
+    }
+
+    pub async fn set_download_queue(
+        &self,
+        id: &str,
+        queue_name: &str,
+    ) -> Result<(), String> {
+        let clean: String = queue_name
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .take(32)
+            .collect();
+        let target_q = if clean.is_empty() {
+            "main".to_string()
+        } else {
+            clean.to_ascii_lowercase()
+        };
+        {
+            let mut list = self.downloads.write().await;
+            let item = list
+                .iter_mut()
+                .find(|d| d.id == id)
+                .ok_or_else(|| format!("Download '{}' not found", id))?;
+            item.queue_name = target_q;
+        }
+        self.persist_downloads().await;
+        self.emit_downloads().await;
+        Ok(())
     }
 
     pub async fn stop_queue(self: &Arc<Self>, queue_name: &str) -> Result<usize, String> {
@@ -7064,6 +7103,53 @@ https://example.com/file2.iso
         let r2 = fetch_segment(&client, &url, &HeaderMap::new(), None, MAX_HLS_KEY_BYTES).await;
         assert!(r2.is_err() && r2.unwrap_err().contains("exceeded"));
         let _ = srv.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_v4_category_dirs_and_set_download_queue() {
+        let dir = std::env::temp_dir().join(format!("hdm_v4_catq_{}", Uuid::new_v4()));
+        let archives_dir = dir.join("MyArchives");
+        std::fs::create_dir_all(&archives_dir).unwrap();
+
+        let engine = DownloadEngine::new_for_test();
+        {
+            let mut s = engine.settings.write().await;
+            s.default_save_dir = dir.to_string_lossy().to_string();
+            s.category_dirs.insert(
+                "Archives".to_string(),
+                archives_dir.to_string_lossy().to_string(),
+            );
+        }
+
+        let item = engine
+            .add_download(AddDownloadRequest {
+                url: "https://example.com/release.zip".to_string(),
+                filename: Some("release.zip".to_string()),
+                save_dir: None,
+                connections: Some(4),
+                category: Some("Archives".to_string()),
+                start_paused: Some(true),
+                ..Default::default()
+            })
+            .await
+            .expect("add_download must succeed");
+
+        assert!(
+            item.save_path.starts_with(&archives_dir.to_string_lossy().to_string()),
+            "expected save_path under MyArchives, got {}",
+            item.save_path
+        );
+        assert_eq!(item.queue_name, "main");
+
+        engine
+            .set_download_queue(&item.id, "secondary")
+            .await
+            .expect("set_download_queue must succeed");
+        let list = engine.get_downloads().await;
+        let updated = list.iter().find(|d| d.id == item.id).unwrap();
+        assert_eq!(updated.queue_name, "secondary");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

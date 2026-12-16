@@ -5,6 +5,7 @@
 //! - Merge / Concat, Video+Audio Muxer, Smart Compressor, Audio Processor, Hardsub Burner, Frame Extractor, Media Inspector, Offline Windows SAPI TTS
 
 use crate::engine::validate_url;
+use crate::models::MediaToolProgress;
 use crate::ytdlp::{
     apply_common_ytdlp_flags, apply_cookie_arg, resolve_ffmpeg_path, resolve_ffprobe_path,
     resolve_ytdlp_path, validate_media_target, validate_subtitle_lang, validate_trim_timestamp,
@@ -12,8 +13,78 @@ use crate::ytdlp::{
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Duration, SystemTime};
+use std::sync::{Mutex as StdMutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
+use tauri::{AppHandle, Emitter};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
+use tokio::sync::watch;
+
+static MEDIA_APP_HANDLE: OnceLock<StdMutex<Option<AppHandle>>> = OnceLock::new();
+static MEDIA_ACTIVE_CANCEL: OnceLock<StdMutex<Option<watch::Sender<bool>>>> = OnceLock::new();
+
+pub fn attach_app_handle(handle: AppHandle) {
+    let lock = MEDIA_APP_HANDLE.get_or_init(|| StdMutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some(handle);
+    }
+}
+
+pub fn cancel_active_media_job() -> bool {
+    let lock = MEDIA_ACTIVE_CANCEL.get_or_init(|| StdMutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some(ref tx) = *guard {
+            let _ = tx.send(true);
+            return true;
+        }
+    }
+    false
+}
+
+fn emit_media_progress(progress: MediaToolProgress) {
+    if let Some(lock) = MEDIA_APP_HANDLE.get() {
+        if let Ok(guard) = lock.lock() {
+            if let Some(ref app) = *guard {
+                let _ = app.emit("media-tool-progress", progress);
+            }
+        }
+    }
+}
+
+fn begin_media_job_cancel_guard() -> watch::Receiver<bool> {
+    let (tx, rx) = watch::channel(false);
+    let lock = MEDIA_ACTIVE_CANCEL.get_or_init(|| StdMutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some(tx);
+    }
+    rx
+}
+
+fn clear_media_job_cancel_guard() {
+    if let Some(lock) = MEDIA_ACTIVE_CANCEL.get() {
+        if let Ok(mut guard) = lock.lock() {
+            *guard = None;
+        }
+    }
+}
+
+async fn kill_ffmpeg_tree(child: &mut tokio::process::Child) {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(pid) = child.id() {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let mut tk = Command::new("taskkill");
+            tk.args(["/F", "/T", "/PID", &pid.to_string()])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let _ = tk.status().await;
+        }
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
 
 const MAX_SUBTITLE_BYTES: u64 = 20 * 1024 * 1024;
 
@@ -742,15 +813,18 @@ fn require_ffmpeg(configured_ffmpeg: &str) -> Result<PathBuf, String> {
     })
 }
 
-async fn run_ffmpeg_to_output(
-    ffmpeg_exe: &Path,
-    args: &[String],
-    out_path: &Path,
-    timeout_secs: u64,
-    err_prefix: &str,
-) -> Result<String, String> {
+async fn probe_input_duration_secs(ffmpeg_exe: &Path, args: &[String]) -> Option<f64> {
+    let input_arg = args
+        .windows(2)
+        .find(|w| w[0] == "-i")
+        .map(|w| w[1].as_str())?;
+    if input_arg.ends_with(".txt") || !Path::new(input_arg).is_file() {
+        return None;
+    }
     let mut cmd = Command::new(ffmpeg_exe);
-    cmd.args(args)
+    cmd.arg("-hide_banner")
+        .arg("-i")
+        .arg(input_arg)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -759,16 +833,178 @@ async fn run_ffmpeg_to_output(
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-
-    let output = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
+    let out = tokio::time::timeout(Duration::from_secs(5), cmd.output())
         .await
-        .map_err(|_| format!("{} timed out", err_prefix))?
-        .map_err(|e| format!("Failed spawning ffmpeg: {}", e))?;
+        .ok()?
+        .ok()?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    parse_ffmpeg_inspect_output("probe", 1, &stderr)
+        .ok()
+        .and_then(|info| info.duration_secs)
+        .filter(|&d| d > 0.1)
+}
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+async fn run_ffmpeg_to_output(
+    ffmpeg_exe: &Path,
+    args: &[String],
+    out_path: &Path,
+    timeout_secs: u64,
+    err_prefix: &str,
+) -> Result<String, String> {
+    let total_dur = probe_input_duration_secs(ffmpeg_exe, args).await;
+    let mut cancel_rx = begin_media_job_cancel_guard();
+
+    let mut full_args = Vec::with_capacity(args.len() + 3);
+    full_args.push("-nostats".to_string());
+    full_args.push("-progress".to_string());
+    full_args.push("pipe:1".to_string());
+    full_args.extend_from_slice(args);
+
+    let mut cmd = Command::new(ffmpeg_exe);
+    cmd.args(&full_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            clear_media_job_cancel_guard();
+            return Err(format!("Failed spawning ffmpeg: {}", e));
+        }
+    };
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let stderr_task = tokio::spawn(async move {
+        let mut lines = Vec::new();
+        if let Some(err_pipe) = stderr {
+            let mut reader = BufReader::new(err_pipe).lines();
+            while let Ok(Some(l)) = reader.next_line().await {
+                if lines.len() >= 15 {
+                    lines.remove(0);
+                }
+                lines.push(l);
+            }
+        }
+        lines.join("\n")
+    });
+
+    emit_media_progress(MediaToolProgress {
+        percent: Some(0.0),
+        out_time_secs: 0.0,
+        speed: None,
+        label: err_prefix.to_string(),
+        done: false,
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+    let mut out_time_secs = 0.0f64;
+    let mut cur_speed: Option<String> = None;
+    let mut last_emit = Instant::now();
+    let mut cancelled = false;
+    let mut timed_out = false;
+
+    if let Some(out_pipe) = stdout {
+        let mut reader = BufReader::new(out_pipe).lines();
+        loop {
+            if *cancel_rx.borrow() {
+                cancelled = true;
+                break;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => {
+                    timed_out = true;
+                    break;
+                }
+                changed = cancel_rx.changed() => {
+                    if changed.is_ok() && *cancel_rx.borrow() {
+                        cancelled = true;
+                        break;
+                    }
+                }
+                line_res = reader.next_line() => {
+                    match line_res {
+                        Ok(Some(line)) => {
+                            let trimmed = line.trim();
+                            if let Some(us_str) = trimmed.strip_prefix("out_time_us=") {
+                                if let Ok(us) = us_str.parse::<i64>() {
+                                    if us >= 0 {
+                                        out_time_secs = us as f64 / 1_000_000.0;
+                                    }
+                                }
+                            } else if let Some(spd) = trimmed.strip_prefix("speed=") {
+                                let clean = spd.trim();
+                                if !clean.is_empty() && clean != "N/A" {
+                                    cur_speed = Some(clean.to_string());
+                                }
+                            } else if trimmed == "progress=continue" || trimmed == "progress=end" {
+                                if trimmed == "progress=end" || last_emit.elapsed() >= Duration::from_millis(200) {
+                                    last_emit = Instant::now();
+                                    let pct = total_dur.map(|d| ((out_time_secs / d) * 100.0).clamp(0.0, 99.9));
+                                    emit_media_progress(MediaToolProgress {
+                                        percent: if trimmed == "progress=end" { Some(100.0) } else { pct },
+                                        out_time_secs,
+                                        speed: cur_speed.clone(),
+                                        label: err_prefix.to_string(),
+                                        done: false,
+                                    });
+                                }
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+    }
+
+    if cancelled || timed_out {
+        kill_ffmpeg_tree(&mut child).await;
+        clear_media_job_cancel_guard();
         let _ = tokio::fs::remove_file(out_path).await;
-        return Err(format!("{} failed: {}", err_prefix, stderr.trim()));
+        emit_media_progress(MediaToolProgress {
+            percent: None,
+            out_time_secs,
+            speed: None,
+            label: err_prefix.to_string(),
+            done: true,
+        });
+        return Err(if cancelled {
+            format!("{} cancelled", err_prefix)
+        } else {
+            format!("{} timed out", err_prefix)
+        });
+    }
+
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| {
+            clear_media_job_cancel_guard();
+            format!("Failed waiting for ffmpeg: {}", e)
+        })?;
+    let stderr_tail = stderr_task.await.unwrap_or_default();
+    clear_media_job_cancel_guard();
+
+    emit_media_progress(MediaToolProgress {
+        percent: if status.success() { Some(100.0) } else { None },
+        out_time_secs,
+        speed: cur_speed,
+        label: err_prefix.to_string(),
+        done: true,
+    });
+
+    if !status.success() {
+        let _ = tokio::fs::remove_file(out_path).await;
+        return Err(format!("{} failed: {}", err_prefix, stderr_tail.trim()));
     }
 
     let out_meta = tokio::fs::metadata(out_path)

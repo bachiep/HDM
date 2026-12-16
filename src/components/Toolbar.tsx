@@ -33,6 +33,8 @@ interface ToolbarProps {
   onResumeAll: () => void;
   onStartQueue: () => void;
   onStopQueue: () => void;
+  onStartSecondaryQueue: () => void;
+  onStopSecondaryQueue: () => void;
   onClearCompleted: () => void;
   onCleanupMissing: () => void;
   onDeleteSelected: () => void;
@@ -67,6 +69,8 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   onResumeAll,
   onStartQueue,
   onStopQueue,
+  onStartSecondaryQueue,
+  onStopSecondaryQueue,
   onClearCompleted,
   onCleanupMissing,
   onDeleteSelected,
@@ -183,6 +187,12 @@ export const Toolbar: React.FC<ToolbarProps> = ({
               </button>
               <button type="button" onClick={() => runAndClose(onStopQueue)}>
                 {t("stopQueue")}
+              </button>
+              <button type="button" onClick={() => runAndClose(onStartSecondaryQueue)}>
+                {t("startSecondaryQueue")}
+              </button>
+              <button type="button" onClick={() => runAndClose(onStopSecondaryQueue)}>
+                {t("stopSecondaryQueue")}
               </button>
               <button
                 type="button"
