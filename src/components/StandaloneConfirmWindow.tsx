@@ -107,7 +107,26 @@ function getFileExtension(name: string): string {
 
 function isPlaceholderFilename(name: string | null | undefined): boolean {
   const n = (name || "").trim().toLowerCase();
-  return !n || n === "download" || n === "download.bin" || n === "uc" || n === "file";
+  return (
+    !n ||
+    n === "download" ||
+    n === "download.bin" ||
+    n === "uc" ||
+    n === "file" ||
+    n === "export"
+  );
+}
+
+function computeCategorizedDir(
+  baseDir: string,
+  cat: DownloadCategory,
+  autoCat: boolean
+): string {
+  const trimmed = baseDir.trim().replace(/[\\/]+$/, "");
+  if (!trimmed) return "";
+  if (!autoCat) return trimmed;
+  const sep = trimmed.includes("\\") ? "\\" : "/";
+  return `${trimmed}${sep}${cat}`;
 }
 
 function renderPreviewIcon(cat: DownloadCategory): React.ReactNode {
@@ -167,6 +186,7 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
   );
 
   const userEditedNameRef = useRef(false);
+  const userEditedDirRef = useRef(false);
   const hydrationGenRef = useRef(0);
 
   const language: Language = normalizeLanguage(settings?.language);
@@ -204,6 +224,7 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
 
       // Reset all transient state & refs cleanly for pool reuse
       userEditedNameRef.current = false;
+      userEditedDirRef.current = false;
       setActivePromptId(nextPromptId);
       setError(null);
       setSubmitting(false);
@@ -224,14 +245,6 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
       setProbing(false);
       setMediaProbing(false);
 
-      if (loadedSettings) {
-        setSettings(loadedSettings);
-        setSaveDir(loadedSettings.defaultSaveDir || "");
-        setConnections(loadedSettings.defaultConnections || 8);
-      }
-
-      setPrompt(loadedPrompt);
-
       const fallbackName =
         (loadedPrompt.filename || "").trim() ||
         extractFilenameFromUrl(loadedPrompt.url);
@@ -239,7 +252,24 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
 
       const mediaTarget =
         loadedPrompt.isMedia || isMediaPlatformUrl(loadedPrompt.url);
-      setCategory(mediaTarget ? "Videos" : categorizeFilename(fallbackName));
+      const initialCategory: DownloadCategory = mediaTarget
+        ? "Videos"
+        : categorizeFilename(fallbackName);
+      setCategory(initialCategory);
+
+      if (loadedSettings) {
+        setSettings(loadedSettings);
+        setSaveDir(
+          computeCategorizedDir(
+            loadedSettings.defaultSaveDir || "",
+            initialCategory,
+            Boolean(loadedSettings.autoCategorize)
+          )
+        );
+        setConnections(loadedSettings.defaultConnections || 8);
+      }
+
+      setPrompt(loadedPrompt);
 
       void findDuplicateDownload(loadedPrompt.url)
         .then((dup) => {
@@ -290,15 +320,23 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
           .then((res) => {
             if (!isMounted() || hydrationGenRef.current !== gen) return;
             setProbe(res);
-            if (
-              res.filename &&
-              !userEditedNameRef.current &&
-              (isPlaceholderFilename(loadedPrompt.filename) ||
-                res.filename !== fallbackName)
-            ) {
+            const hasRealName = Boolean(res.filename && !isPlaceholderFilename(res.filename));
+            if (hasRealName && !userEditedNameRef.current) {
               setFilename(res.filename);
             }
-            setCategory(normalizeCategory(res.category));
+            const nextCat = normalizeCategory(res.category);
+            if (hasRealName || nextCat !== "Other") {
+              setCategory(nextCat);
+              if (!userEditedDirRef.current && loadedSettings?.autoCategorize) {
+                setSaveDir(
+                  computeCategorizedDir(
+                    loadedSettings.defaultSaveDir || "",
+                    nextCat,
+                    true
+                  )
+                );
+              }
+            }
           })
           .catch(() => {
             // Probe failure is non-fatal
@@ -416,9 +454,13 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
       setError(null);
       try {
         const isAudio = Boolean(selectedFormat?.audioOnly);
+        const effectiveFilename =
+          !isMediaUrl && isPlaceholderFilename(filename) && !userEditedNameRef.current
+            ? undefined
+            : filename.trim() || undefined;
         const created = await addDownload({
           url: prompt.url,
-          filename: filename.trim() || undefined,
+          filename: effectiveFilename,
           saveDir: saveDir.trim() || undefined,
           connections,
           category: isAudio ? "Audio" : category,
@@ -498,7 +540,10 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
 
   const handleBrowse = async () => {
     const picked = await pickDirectory(saveDir || undefined);
-    if (picked) setSaveDir(picked);
+    if (picked) {
+      userEditedDirRef.current = true;
+      setSaveDir(picked);
+    }
   };
 
   const handleInstallFfmpeg = async () => {
@@ -685,7 +730,19 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
                   id="sc-category"
                   className="idm-standalone-input"
                   value={category}
-                  onChange={(e) => setCategory(e.target.value as DownloadCategory)}
+                  onChange={(e) => {
+                    const nextCat = e.target.value as DownloadCategory;
+                    setCategory(nextCat);
+                    if (!userEditedDirRef.current && settings?.autoCategorize) {
+                      setSaveDir(
+                        computeCategorizedDir(
+                          settings.defaultSaveDir || "",
+                          nextCat,
+                          true
+                        )
+                      );
+                    }
+                  }}
                 >
                   {IDM_CATEGORY_KEYS.map((opt) => (
                     <option key={opt.value} value={opt.value}>
@@ -721,7 +778,10 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
                     type="text"
                     className="idm-standalone-input"
                     value={saveDir}
-                    onChange={(e) => setSaveDir(e.target.value)}
+                    onChange={(e) => {
+                      userEditedDirRef.current = true;
+                      setSaveDir(e.target.value);
+                    }}
                   />
                   <button
                     type="button"
@@ -772,7 +832,17 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
                             (f) => f.formatId === nextId
                           );
                           if (fmt) {
-                            setCategory(fmt.audioOnly ? "Audio" : "Videos");
+                            const nextCat: DownloadCategory = fmt.audioOnly ? "Audio" : "Videos";
+                            setCategory(nextCat);
+                            if (!userEditedDirRef.current && settings?.autoCategorize) {
+                              setSaveDir(
+                                computeCategorizedDir(
+                                  settings.defaultSaveDir || "",
+                                  nextCat,
+                                  true
+                                )
+                              );
+                            }
                             if (mediaProbe?.title && !userEditedNameRef.current) {
                               const clean = mediaProbe.title
                                 .replace(/[<>:"/\\|?*]/g, "_")

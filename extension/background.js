@@ -59,6 +59,10 @@ const HEADER_TTL_MS = 5 * 60 * 1000;
 const responseMetadataCache = new Map();
 const MAX_METADATA_CACHE = 200;
 
+// Bounded map for 302/303 redirect chains: Map<redirectUrl, originalUrl>
+const redirectOriginMap = new Map();
+const MAX_REDIRECT_MAP = 200;
+
 // Pre-existing download ID filtering (cold-wake race-safe)
 const swInitTimeMs = Date.now();
 const preExistingDownloadIds = new Set();
@@ -129,6 +133,35 @@ function extractFilenameFromQueryParams(rawUrl) {
   return "";
 }
 
+function isPlaceholderFilename(name) {
+  const n = String(name || "").trim().toLowerCase();
+  return (
+    !n ||
+    n === "download" ||
+    n === "download.bin" ||
+    n === "uc" ||
+    n === "file" ||
+    n === "export"
+  );
+}
+
+function sharesSameRootDomain(urlA, urlB) {
+  try {
+    const hostA = new URL(urlA).hostname.toLowerCase();
+    const hostB = new URL(urlB).hostname.toLowerCase();
+    if (!hostA || !hostB) return false;
+    if (hostA === hostB) return true;
+    const partsA = hostA.split(".");
+    const partsB = hostB.split(".");
+    if (partsA.length < 2 || partsB.length < 2) return false;
+    const rootA = partsA.slice(-2).join(".");
+    const rootB = partsB.slice(-2).join(".");
+    return rootA === rootB;
+  } catch {
+    return false;
+  }
+}
+
 function extractFilenameFromUrl(rawUrl) {
   const fromQuery = extractFilenameFromQueryParams(rawUrl);
   if (fromQuery) return fromQuery;
@@ -136,11 +169,15 @@ function extractFilenameFromUrl(rawUrl) {
     const u = new URL(rawUrl);
     const parts = u.pathname.split("/").filter(Boolean);
     if (parts.length > 0) {
-      return decodeURIComponent(parts[parts.length - 1]).slice(0, 180);
+      const base = decodeURIComponent(parts[parts.length - 1]).slice(0, 180).trim();
+      if (!/\.[a-z0-9]{1,8}$/i.test(base) && isPlaceholderFilename(base)) {
+        return "";
+      }
+      return base;
     }
-    return u.hostname;
+    return "";
   } catch {
-    return "download";
+    return "";
   }
 }
 
@@ -414,11 +451,13 @@ function flushPendingQueue() {
 }
 
 let isConnectingWs = false;
+let configLoadedPromise = Promise.resolve();
 
 async function connectWebSocket({ skipPing = false } = {}) {
   if (isConnectingWs) return;
   isConnectingWs = true;
   try {
+    await configLoadedPromise;
     clearTimers();
 
     if (ws) {
@@ -475,15 +514,16 @@ async function connectWebSocket({ skipPing = false } = {}) {
       return;
     }
 
-    // Fallback transition if server authenticates silently without an ACK frame
+    // Timeout if server does not acknowledge auth/pair within 3s (never fake "connected")
     authFallbackTimer = setTimeout(() => {
       if (ws && ws.readyState === WebSocket.OPEN && connectionState === "authenticating") {
-        setConnectionState("connected", "");
-        startHeartbeat();
-        sendPing();
-        flushPendingQueue();
+        try {
+          ws.close(4000, "Auth timeout");
+        } catch {
+          // ignore
+        }
       }
-    }, 350);
+    }, 3000);
   };
 
   ws.onmessage = (event) => {
@@ -621,7 +661,12 @@ function getCachedHeadersForUrl(url, fallbackReferrer) {
   return out;
 }
 
-async function buildHeadersWithCookies(url, fallbackReferrer, extraHeaders = null) {
+async function buildHeadersWithCookies(
+  url,
+  fallbackReferrer,
+  extraHeaders = null,
+  originalUrl = ""
+) {
   const headers = getCachedHeadersForUrl(url, fallbackReferrer);
   if (extraHeaders && typeof extraHeaders === "object") {
     for (const [k, v] of Object.entries(extraHeaders)) {
@@ -631,20 +676,41 @@ async function buildHeadersWithCookies(url, fallbackReferrer, extraHeaders = nul
     }
   }
   if (chrome.cookies && typeof chrome.cookies.getAll === "function") {
-    try {
-      const cookies = await new Promise((resolve) => {
-        chrome.cookies.getAll({ url }, (list) => {
-          if (chrome.runtime?.lastError || !Array.isArray(list)) {
-            resolve([]);
-          } else {
-            resolve(list);
-          }
-        });
+    const getCookiesFor = (target) =>
+      new Promise((resolve) => {
+        try {
+          chrome.cookies.getAll({ url: target }, (list) => {
+            if (chrome.runtime?.lastError || !Array.isArray(list)) {
+              resolve([]);
+            } else {
+              resolve(list);
+            }
+          });
+        } catch {
+          resolve([]);
+        }
       });
-      if (cookies.length > 0) {
-        const cookieStr = cookies
-          .filter((c) => c && c.name)
-          .map((c) => `${c.name}=${c.value ?? ""}`)
+
+    try {
+      const primary = await getCookiesFor(url);
+      const merged = new Map();
+      if (
+        originalUrl &&
+        originalUrl !== url &&
+        isValidHttpUrl(originalUrl) &&
+        sharesSameRootDomain(url, originalUrl)
+      ) {
+        const originCookies = await getCookiesFor(originalUrl);
+        for (const c of originCookies) {
+          if (c && c.name) merged.set(c.name, c.value ?? "");
+        }
+      }
+      for (const c of primary) {
+        if (c && c.name) merged.set(c.name, c.value ?? "");
+      }
+      if (merged.size > 0) {
+        const cookieStr = Array.from(merged.entries())
+          .map(([name, val]) => `${name}=${val}`)
           .join("; ");
         if (cookieStr) {
           headers["Cookie"] = cookieStr;
@@ -1112,6 +1178,24 @@ chrome.webRequest.onHeadersReceived.addListener(
   ["responseHeaders"]
 );
 
+// Track 302/303 redirect chains so metadata & same-site cookies survive redirects
+if (chrome.webRequest && chrome.webRequest.onBeforeRedirect) {
+  chrome.webRequest.onBeforeRedirect.addListener(
+    (details) => {
+      if (!details || !isValidHttpUrl(details.url) || !isValidHttpUrl(details.redirectUrl)) {
+        return;
+      }
+      const rootOrigin = redirectOriginMap.get(details.url) || details.url;
+      if (redirectOriginMap.size >= MAX_REDIRECT_MAP) {
+        const oldest = redirectOriginMap.keys().next().value;
+        if (oldest !== undefined) redirectOriginMap.delete(oldest);
+      }
+      redirectOriginMap.set(details.redirectUrl, rootOrigin);
+    },
+    { urls: ["<all_urls>"] }
+  );
+}
+
 // Clean up per-tab media list on tab close or main navigation
 chrome.tabs.onRemoved.addListener((tabId) => {
   tabMediaMap.delete(tabId);
@@ -1252,12 +1336,13 @@ function suppressDownloadUiTemporarily() {
 
 async function dispatchInterceptedDownload({
   targetUrl,
+  originalUrl = "",
   filename,
   referrer,
   fileSize,
   contentType,
 }) {
-  const headers = await buildHeadersWithCookies(targetUrl, referrer);
+  const headers = await buildHeadersWithCookies(targetUrl, referrer, null, originalUrl);
   const payload = {
     type: "add_download",
     url: targetUrl,
@@ -1268,7 +1353,24 @@ async function dispatchInterceptedDownload({
     contentType: contentType || null,
     referer: referrer || headers["Referer"] || null,
   };
-  await dispatchDownloadPayload(payload, { silent: true });
+  const res = await dispatchDownloadPayload(payload, { silent: true });
+  if (
+    (!res || !res.ok) &&
+    chrome.downloads &&
+    typeof chrome.downloads.download === "function"
+  ) {
+    // Zero-loss fallback: if both WS and Native Host failed, let the browser download it cleanly
+    try {
+      chrome.downloads.download({ url: targetUrl }, (newId) => {
+        void chrome.runtime?.lastError;
+        if (typeof newId === "number") {
+          preExistingDownloadIds.add(newId);
+        }
+      });
+    } catch {
+      // ignore
+    }
+  }
 }
 
 function tryInterceptBrowserDownload(downloadItem, resolvedFilename, options = {}) {
@@ -1299,18 +1401,24 @@ function tryInterceptBrowserDownload(downloadItem, resolvedFilename, options = {
   if (!isValidHttpUrl(targetUrl)) return false;
   if (isExcludedDomain(targetUrl, config.excludedDomains)) return false;
 
+  const redirectOrigin = redirectOriginMap.get(targetUrl) || "";
   const meta =
     getCachedResponseMetadata(targetUrl) ||
     (downloadItem.url && downloadItem.url !== targetUrl
       ? getCachedResponseMetadata(downloadItem.url)
-      : null);
+      : null) ||
+    (redirectOrigin ? getCachedResponseMetadata(redirectOrigin) : null);
 
-  const filename = (
+  const rawFilename = (
     resolvedFilename ||
     meta?.filename ||
     (downloadItem.filename ? downloadItem.filename.split(/[\\/]/).pop() : "") ||
     extractFilenameFromUrl(targetUrl)
   ).trim();
+  const filename =
+    !/\.[a-z0-9]{1,8}$/i.test(rawFilename) && isPlaceholderFilename(rawFilename)
+      ? ""
+      : rawFilename;
 
   const itemSize =
     typeof downloadItem.totalBytes === "number" && downloadItem.totalBytes > 0
@@ -1423,6 +1531,7 @@ function tryInterceptBrowserDownload(downloadItem, resolvedFilename, options = {
   // 4. Asynchronously gather cookies & forward payload with pre-captured metadata
   void dispatchInterceptedDownload({
     targetUrl,
+    originalUrl: downloadItem.url || redirectOrigin,
     filename,
     referrer: downloadItem.referrer || "",
     fileSize: effectiveSize > 0 ? effectiveSize : null,
@@ -1777,14 +1886,16 @@ async function reinjectContentScriptIntoOpenTabs() {
 }
 
 chrome.runtime.onInstalled.addListener(async () => {
-  await loadConfig();
+  configLoadedPromise = loadConfig();
+  await configLoadedPromise;
   setupContextMenus();
   connectWebSocket();
   reinjectContentScriptIntoOpenTabs();
 });
 
 chrome.runtime.onStartup.addListener(async () => {
-  await loadConfig();
+  configLoadedPromise = loadConfig();
+  await configLoadedPromise;
   setupContextMenus();
   connectWebSocket();
 });
@@ -1804,8 +1915,9 @@ if (chrome.action && chrome.action.onClicked) {
 }
 
 // Immediate initialization on service worker wake
+configLoadedPromise = loadConfig();
 (async () => {
-  await loadConfig();
+  await configLoadedPromise;
   connectWebSocket();
 })();
 
@@ -1821,6 +1933,7 @@ if (typeof globalThis !== "undefined") {
     interceptedDownloadIds,
     recentInterceptedUrls,
     parseContentDisposition,
+    isPlaceholderFilename,
     extractFilenameFromQueryParams,
     extractFilenameFromUrl,
     matchesInterceptExtension,

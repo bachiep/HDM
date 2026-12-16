@@ -895,20 +895,19 @@ pub fn run() {
         .on_window_event(|window, event| match event {
             WindowEvent::CloseRequested { api, .. } => {
                 if window.label() == "main" {
-                    let minimize = window
-                        .app_handle()
-                        .state::<AppState>()
+                    let app = window.app_handle().clone();
+                    let state = app.state::<AppState>();
+                    let minimize = state
                         .engine
                         .settings
                         .try_read()
                         .map(|s| s.minimize_to_tray)
                         .unwrap_or(true);
-                    if minimize {
+                    let has_active = state.engine.has_active_downloads_sync();
+                    if minimize || has_active {
                         api.prevent_close();
                         let _ = window.hide();
                     } else {
-                        let app = window.app_handle().clone();
-                        let state = app.state::<AppState>();
                         let _ = state.pending_prompts.take_standby_label();
                         for (lbl, w) in app.webview_windows() {
                             if lbl.starts_with("confirm-pool-") {
@@ -916,7 +915,7 @@ pub fn run() {
                             }
                         }
                         let eng = Arc::clone(&state.engine);
-                        tauri::async_runtime::block_on(eng.persist_downloads());
+                        tauri::async_runtime::block_on(eng.graceful_shutdown());
                         app.exit(0);
                     }
                 }
@@ -986,7 +985,7 @@ pub fn run() {
                             }
                         }
                         let eng = Arc::clone(&state.engine);
-                        tauri::async_runtime::block_on(eng.persist_downloads());
+                        tauri::async_runtime::block_on(eng.graceful_shutdown());
                         app.exit(0);
                     }
                     _ => {}

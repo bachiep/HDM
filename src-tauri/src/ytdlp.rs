@@ -46,6 +46,7 @@ pub struct YtdlpOptions {
     pub embed_metadata: bool,
     pub embed_thumbnail: bool,
     pub sponsorblock: bool,
+    pub connections: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +83,47 @@ const VIDEO_SITE_HOSTS: &[&str] = &[
     "threads.net",
     "xiaohongshu.com",
 ];
+
+/// Returns true when the URL points to YouTube (`youtube.com`, `youtu.be`, `youtube-nocookie.com`).
+pub fn is_youtube_host(raw_url: &str) -> bool {
+    if let Ok(u) = url::Url::parse(raw_url.trim()) {
+        if let Some(host) = u.host_str() {
+            let h = host.to_ascii_lowercase();
+            return h == "youtube.com"
+                || h.ends_with(".youtube.com")
+                || h == "youtu.be"
+                || h == "youtube-nocookie.com"
+                || h.ends_with(".youtube-nocookie.com");
+        }
+    }
+    false
+}
+
+/// Returns true only when forwarding browser headers (`Referer`, `User-Agent`, `Cookie`) to `yt-dlp`
+/// is safe: direct `.m3u8`/`.mpd` manifests or generic non-extractor sites. Known video extractor
+/// hosts (`VIDEO_SITE_HOSTS`) use `yt-dlp`'s internal client headers (`visionos`/`tv`/`ios`) and
+/// break with HTTP 403 if browser `Edg/`/`Sec-Fetch-*` headers are injected via `--add-header`.
+pub fn should_forward_browser_headers_to_ytdlp(url: &url::Url) -> bool {
+    let lower = url.as_str().to_ascii_lowercase();
+    if lower.contains(".m3u8") || lower.contains(".mpd") {
+        return true;
+    }
+    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    !VIDEO_SITE_HOSTS
+        .iter()
+        .any(|p| host == *p || host.ends_with(&format!(".{}", p)))
+}
+
+fn is_disallowed_ytdlp_header(key: &str) -> bool {
+    let k = key.trim().to_ascii_lowercase();
+    k.is_empty()
+        || k.starts_with("sec-fetch-")
+        || k.starts_with("sec-ch-ua")
+        || matches!(
+            k.as_str(),
+            "accept" | "upgrade-insecure-requests" | "host" | "connection" | "accept-encoding"
+        )
+}
 
 /// Returns true for XGetter-supported video/media platforms and HLS/DASH manifests.
 pub fn is_ytdlp_url(raw_url: &str) -> bool {
@@ -1075,7 +1117,26 @@ pub fn apply_cookie_arg(cmd: &mut Command, cookie_source: Option<&str>) {
     }
 }
 
-/// Detects `node` on `PATH` so `yt-dlp` can use `--js-runtimes node` for YouTube EJS 4K/8K & anti-throttle.
+/// Resolves a directory containing `node.exe` if `node` is not already on `PATH`
+/// (e.g. when `hdm.exe` is cold-spawned by Edge Native Messaging with a minimal `PATH`).
+pub fn resolve_node_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        let mut candidates = vec![PathBuf::from(r"C:\Program Files\nodejs\node.exe")];
+        if let Some(local) = dirs::data_local_dir() {
+            candidates.push(local.join("Programs").join("nodejs").join("node.exe"));
+        }
+        for exe in candidates {
+            if exe.is_file() {
+                return exe.parent().map(Path::to_path_buf);
+            }
+        }
+    }
+    None
+}
+
+/// Detects `node` on `PATH` (or standard Windows install dirs) so `yt-dlp` can use
+/// `--js-runtimes node --remote-components ejs:github` for YouTube EJS 4K/8K & anti-throttle.
 pub fn is_node_available() -> bool {
     let mut cmd = std::process::Command::new("node");
     cmd.arg("--version")
@@ -1087,7 +1148,29 @@ pub fn is_node_available() -> bool {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    cmd.status().map(|s| s.success()).unwrap_or(false)
+    if cmd.status().map(|s| s.success()).unwrap_or(false) {
+        return true;
+    }
+    if let Some(dir) = resolve_node_dir() {
+        let exe = if cfg!(target_os = "windows") {
+            dir.join("node.exe")
+        } else {
+            dir.join("node")
+        };
+        let mut fallback = std::process::Command::new(exe);
+        fallback
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            fallback.creation_flags(0x0800_0000);
+        }
+        return fallback.status().map(|s| s.success()).unwrap_or(false);
+    }
+    false
 }
 
 pub fn build_common_ytdlp_args(node_available: bool) -> Vec<&'static str> {
@@ -1095,6 +1178,8 @@ pub fn build_common_ytdlp_args(node_available: bool) -> Vec<&'static str> {
     if node_available {
         args.push("--js-runtimes");
         args.push("node");
+        args.push("--remote-components");
+        args.push("ejs:github");
     }
     args
 }
@@ -1103,6 +1188,20 @@ pub fn apply_common_ytdlp_flags(cmd: &mut Command) {
     let has_node = is_node_available();
     for a in build_common_ytdlp_args(has_node) {
         cmd.arg(a);
+    }
+    if has_node {
+        if let Some(node_dir) = resolve_node_dir() {
+            let current_path = std::env::var_os("PATH").unwrap_or_default();
+            let already_present = std::env::split_paths(&current_path)
+                .any(|p| p.as_os_str().eq_ignore_ascii_case(node_dir.as_os_str()));
+            if !already_present {
+                let mut paths = vec![node_dir];
+                paths.extend(std::env::split_paths(&current_path));
+                if let Ok(joined) = std::env::join_paths(paths) {
+                    cmd.env("PATH", joined);
+                }
+            }
+        }
     }
 }
 
@@ -1135,13 +1234,15 @@ pub async fn resolve_direct_stream(
 
     apply_cookie_arg(&mut cmd, cookie_source);
 
-    if let Some(hdrs) = headers {
-        for (k, v) in hdrs {
-            let clean_k = sanitize_header_value(k);
-            let clean_v = sanitize_header_value(v);
-            if !clean_k.trim().is_empty() {
-                cmd.arg("--add-header")
-                    .arg(format!("{}: {}", clean_k.trim(), clean_v.trim()));
+    if should_forward_browser_headers_to_ytdlp(&validated_url) {
+        if let Some(hdrs) = headers {
+            for (k, v) in hdrs {
+                let clean_k = sanitize_header_value(k);
+                let clean_v = sanitize_header_value(v);
+                if !is_disallowed_ytdlp_header(&clean_k) {
+                    cmd.arg("--add-header")
+                        .arg(format!("{}: {}", clean_k.trim(), clean_v.trim()));
+                }
             }
         }
     }
@@ -1568,6 +1669,24 @@ pub fn build_ytdlp_embed_args(options: &YtdlpOptions, has_ffmpeg: bool) -> Vec<S
     args
 }
 
+async fn kill_child_tree(child: &mut tokio::process::Child) {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(pid) = child.id() {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let mut tk = Command::new("taskkill");
+            tk.args(["/F", "/T", "/PID", &pid.to_string()])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let _ = tk.status().await;
+        }
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
 /// Safely runs `yt-dlp` directly (no shell) with `--` separating options from the URL.
 pub async fn run_ytdlp_download<F>(
     url: &str,
@@ -1592,13 +1711,18 @@ where
         .map_err(|e| format!("Failed to create save directory {:?}: {}", save_dir, e))?;
 
     let output_template = format_ytdlp_output_template(save_dir, desired_filename);
+    let concurrent_frags = if options.connections == 0 {
+        8
+    } else {
+        options.connections.clamp(1, 16)
+    };
 
     let mut cmd = Command::new(resolve_ytdlp_path());
     cmd.arg("--newline")
         .arg("--no-colors")
         .arg("--no-playlist")
         .arg("--concurrent-fragments")
-        .arg("8")
+        .arg(concurrent_frags.to_string())
         .arg("--continue")
         .arg("--progress")
         .arg("--progress-template")
@@ -1682,13 +1806,15 @@ where
         cmd.arg("--limit-rate").arg(format!("{}K", speed_limit_kbps));
     }
 
-    if let Some(hdrs) = headers {
-        for (k, v) in hdrs {
-            let clean_k = sanitize_header_value(k);
-            let clean_v = sanitize_header_value(v);
-            if !clean_k.trim().is_empty() {
-                cmd.arg("--add-header")
-                    .arg(format!("{}: {}", clean_k.trim(), clean_v.trim()));
+    if should_forward_browser_headers_to_ytdlp(&validated_url) {
+        if let Some(hdrs) = headers {
+            for (k, v) in hdrs {
+                let clean_k = sanitize_header_value(k);
+                let clean_v = sanitize_header_value(v);
+                if !is_disallowed_ytdlp_header(&clean_k) {
+                    cmd.arg("--add-header")
+                        .arg(format!("{}: {}", clean_k.trim(), clean_v.trim()));
+                }
             }
         }
     }
@@ -1752,8 +1878,7 @@ where
     loop {
         if *control_rx.borrow() != ControlSignal::Run {
             let sig = *control_rx.borrow();
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            kill_child_tree(&mut child).await;
             return Ok(if sig == ControlSignal::Pause {
                 YtdlpOutcome::Paused
             } else {
@@ -1766,8 +1891,7 @@ where
                 if changed.is_ok() {
                     let sig = *control_rx.borrow();
                     if sig != ControlSignal::Run {
-                        let _ = child.kill().await;
-                        let _ = child.wait().await;
+                        kill_child_tree(&mut child).await;
                         return Ok(if sig == ControlSignal::Pause {
                             YtdlpOutcome::Paused
                         } else {
@@ -1788,7 +1912,7 @@ where
                     }
                     Ok(None) => break,
                     Err(e) => {
-                        let _ = child.kill().await;
+                        kill_child_tree(&mut child).await;
                         return Err(format!("Error reading yt-dlp output: {}", e));
                     }
                 }
@@ -1881,11 +2005,15 @@ mod tests {
     fn test_common_ytdlp_args_and_playlist_range() {
         let with_node = build_common_ytdlp_args(true);
         assert!(with_node.windows(2).any(|w| w == ["--js-runtimes", "node"]));
+        assert!(with_node
+            .windows(2)
+            .any(|w| w == ["--remote-components", "ejs:github"]));
         assert!(with_node.windows(2).any(|w| w == ["--trim-filenames", "150"]));
         assert!(with_node.windows(2).any(|w| w == ["--socket-timeout", "15"]));
 
         let without_node = build_common_ytdlp_args(false);
         assert!(!without_node.contains(&"--js-runtimes"));
+        assert!(!without_node.contains(&"--remote-components"));
         assert!(without_node.windows(2).any(|w| w == ["--trim-filenames", "150"]));
 
         assert_eq!(build_playlist_range_args(None, None), (1, 50));
@@ -1893,6 +2021,28 @@ mod tests {
         assert_eq!(build_playlist_range_args(Some(0), Some(10)), (1, 10));
         // Capped at 200 items per page
         assert_eq!(build_playlist_range_args(Some(10), Some(999)), (10, 209));
+    }
+
+    #[test]
+    fn test_youtube_host_and_header_forwarding_guards() {
+        assert!(is_youtube_host("https://www.youtube.com/watch?v=5GYQDQ5Dbko"));
+        assert!(is_youtube_host("https://youtu.be/Fd43MmTyiGw"));
+        assert!(is_youtube_host("https://music.youtube.com/watch?v=abc"));
+        assert!(!is_youtube_host("https://vimeo.com/123456"));
+        assert!(!is_youtube_host("https://cdn.example.com/stream.m3u8"));
+
+        assert!(!should_forward_browser_headers_to_ytdlp(&u(
+            "https://www.youtube.com/watch?v=5GYQDQ5Dbko"
+        )));
+        assert!(!should_forward_browser_headers_to_ytdlp(&u(
+            "https://www.tiktok.com/@user/video/12345"
+        )));
+        assert!(should_forward_browser_headers_to_ytdlp(&u(
+            "https://cdn.example.com/live/master.m3u8"
+        )));
+        assert!(should_forward_browser_headers_to_ytdlp(&u(
+            "https://private.example.edu/video/lesson1"
+        )));
     }
 
     #[test]

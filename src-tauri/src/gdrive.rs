@@ -8,7 +8,7 @@
 use crate::engine::{parse_content_disposition_filename, sanitize_filename};
 use crate::media_parser::tokenize_tags;
 use futures_util::StreamExt;
-use reqwest::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
+use reqwest::header::{HeaderMap, HeaderValue, CONTENT_DISPOSITION, CONTENT_TYPE, RANGE};
 use reqwest::Client;
 use url::Url;
 
@@ -56,6 +56,33 @@ pub fn build_gdrive_direct_url(file_id: &str) -> String {
     )
 }
 
+/// Preserves signed query parameters (`at`, `uuid`, `authuser`, `resourcekey`) when `raw_url`
+/// is already on `drive.usercontent.google.com/download`, only adding `export=download` or
+/// `confirm=t` if absent. Otherwise builds the canonical direct URL.
+pub fn build_or_preserve_gdrive_url(raw_url: &str, file_id: &str) -> String {
+    if let Ok(mut parsed) = Url::parse(raw_url.trim()) {
+        if parsed
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("drive.usercontent.google.com"))
+            && parsed.path().starts_with("/download")
+        {
+            let has_export = parsed.query_pairs().any(|(k, _)| k == "export");
+            let has_confirm = parsed.query_pairs().any(|(k, _)| k == "confirm");
+            if !has_export || !has_confirm {
+                let mut qp = parsed.query_pairs_mut();
+                if !has_export {
+                    qp.append_pair("export", "download");
+                }
+                if !has_confirm {
+                    qp.append_pair("confirm", "t");
+                }
+            }
+            return parsed.to_string();
+        }
+    }
+    build_gdrive_direct_url(file_id)
+}
+
 /// Parses Google Drive's HTML virus-scan warning page (`<form id="download-form" ...>`)
 /// to extract the confirm URL, `uuid`, and optional filename.
 pub fn parse_gdrive_interstitial(html: &str, file_id: &str) -> Option<(String, Option<String>)> {
@@ -84,7 +111,11 @@ pub fn parse_gdrive_interstitial(html: &str, file_id: &str) -> Option<(String, O
             }
         } else if t.is("a") && !t.closing {
             if let Some(href) = t.attr_ci("href") {
-                if href.contains("/file/d/") && !t.text.trim().is_empty() {
+                if (href.contains("/file/d/")
+                    || href.contains("/open?id=")
+                    || href.contains("id="))
+                    && !t.text.trim().is_empty()
+                {
                     filename = Some(sanitize_filename(t.text.trim()));
                 }
             }
@@ -151,23 +182,24 @@ fn extract_query_token(html: &str, key: &str) -> Option<String> {
 }
 
 /// Resolves a Google Drive link to `(direct_url, optional_filename)`.
+/// Forwards optional browser headers (`Cookie`, `User-Agent`, `Referer`) so private/Workspace
+/// files authenticate properly, and preserves signed `drive.usercontent.google.com` query params.
 /// Returns `Ok(None)` if `raw_url` is not a Google Drive link.
 pub async fn resolve_gdrive_download(
     client: &Client,
     raw_url: &str,
+    headers: Option<&HeaderMap>,
 ) -> Result<Option<(String, Option<String>)>, String> {
     let Some(file_id) = extract_gdrive_file_id(raw_url) else {
         return Ok(None);
     };
-    let direct_url = build_gdrive_direct_url(&file_id);
+    let direct_url = build_or_preserve_gdrive_url(raw_url, &file_id);
 
-    // Probe with Range: bytes=0-0 (or normal GET if Drive returns HTML warning)
-    let resp = match client
-        .get(&direct_url)
-        .header("Range", "bytes=0-0")
-        .send()
-        .await
-    {
+    // Probe with Range: bytes=0-0 + caller headers (or normal GET if Drive returns HTML warning)
+    let mut req_headers = headers.cloned().unwrap_or_default();
+    req_headers.insert(RANGE, HeaderValue::from_static("bytes=0-0"));
+
+    let resp = match client.get(&direct_url).headers(req_headers).send().await {
         Ok(r) => r,
         Err(_) => return Ok(Some((direct_url, None))),
     };
@@ -273,5 +305,34 @@ mod tests {
         let evil_html = r#"<form id="download-form" action="https://evil.example.com/steal" method="get"><input type="hidden" name="id" value="1AbCdEfGhIjKlMnOpQrStUvWxYz012345"></form>"#;
         let (safe_url, _) = parse_gdrive_interstitial(evil_html, id).unwrap();
         assert!(safe_url.starts_with("https://drive.usercontent.google.com/download"));
+    }
+
+    #[test]
+    fn test_build_or_preserve_gdrive_url_keeps_signed_tokens() {
+        let id = "19M1gTIbcwPpuNMfxwdanAriFsYtFfshP";
+        let signed = format!(
+            "https://drive.usercontent.google.com/download?id={}&export=download&authuser=0&confirm=t&uuid=abc-123&at=SIGNED_TOKEN_XYZ",
+            id
+        );
+        let preserved = build_or_preserve_gdrive_url(&signed, id);
+        assert!(preserved.contains("authuser=0"));
+        assert!(preserved.contains("uuid=abc-123"));
+        assert!(preserved.contains("at=SIGNED_TOKEN_XYZ"));
+        assert!(preserved.contains("confirm=t"));
+
+        let missing_confirm = format!(
+            "https://drive.usercontent.google.com/download?id={}&authuser=0&at=TOKEN2",
+            id
+        );
+        let fixed = build_or_preserve_gdrive_url(&missing_confirm, id);
+        assert!(fixed.contains("at=TOKEN2"));
+        assert!(fixed.contains("export=download"));
+        assert!(fixed.contains("confirm=t"));
+
+        let share_link = format!("https://drive.google.com/file/d/{}/view?usp=sharing", id);
+        assert_eq!(
+            build_or_preserve_gdrive_url(&share_link, id),
+            build_gdrive_direct_url(id)
+        );
     }
 }
