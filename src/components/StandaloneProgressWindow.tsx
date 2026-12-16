@@ -509,10 +509,14 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
                                     style={{ width: `${segPct}%` }}
                                   />
                                 </div>
-                                <span>
-                                  {item.segmented
-                                    ? `${c.downloaded} / ${segLen}`
-                                    : formatBytes(c.downloaded)}
+                                <span
+                                  title={
+                                    item.segmented
+                                      ? `${formatBytes(c.downloaded)} / ${formatBytes(segLen)}`
+                                      : undefined
+                                  }
+                                >
+                                  {formatBytes(c.downloaded)}
                                 </span>
                               </div>
                             </td>

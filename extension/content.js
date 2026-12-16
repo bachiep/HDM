@@ -5,7 +5,8 @@
   document.querySelectorAll(".hdm-video-float-host").forEach((el) => el.remove());
 
   const reportedUrls = new Set();
-  const dismissedVideos = new WeakSet();
+  let dismissedVideos = new WeakSet();
+  let lastPageHref = window.location.href;
   const videoBars = new Map(); // video -> { host, btn, badge, hovered, btnHovered, visible, hideTimer, fadeTimer }
   const HIDE_DELAY_MS = 1500;
   let scanTimer = null;
@@ -682,8 +683,19 @@
     }
   }
 
+  function checkSpaNavigation() {
+    if (window.location.href !== lastPageHref) {
+      lastPageHref = window.location.href;
+      dismissedVideos = new WeakSet();
+      reportedUrls.clear();
+      hideAllFloatingIcons();
+      scheduleScan();
+    }
+  }
+
   function updateFloatingPositions() {
     rafId = null;
+    checkSpaNavigation();
     if (!showVideoButton || document.fullscreenElement) {
       hideAllFloatingIcons();
       return;
@@ -828,6 +840,8 @@
       handleAltBypassEvent,
       handlePointerMove,
       updateFloatingPositions,
+      checkSpaNavigation,
+      dismissVideo: (v) => dismissedVideos.add(v),
       collectMediaElements,
       getVideoBars: () => videoBars,
       setShowVideoButton: (val) => {
@@ -862,6 +876,8 @@
   });
   window.addEventListener("scroll", schedulePositionUpdate, { passive: true });
   window.addEventListener("resize", schedulePositionUpdate, { passive: true });
+  window.addEventListener("popstate", checkSpaNavigation);
+  window.addEventListener("yt-navigate-finish", checkSpaNavigation);
   document.addEventListener("fullscreenchange", () => {
     if (document.fullscreenElement) {
       hideAllFloatingIcons();

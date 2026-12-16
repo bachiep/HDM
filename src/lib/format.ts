@@ -172,9 +172,45 @@ export function isValidHttpUrl(input: string): boolean {
   }
 }
 
+function extractFilenameFromQuery(u: URL): string | null {
+  for (const key of ["response-content-disposition", "rscd"]) {
+    const val = u.searchParams.get(key);
+    if (!val) continue;
+    const extMatch = val.match(/filename\*\s*=\s*["']?[^;'"\r\n]*'[^']*'([^;"'\r\n]+)["']?/i);
+    if (extMatch && extMatch[1]) {
+      const raw = extMatch[1].trim().replace(/^["']|["']$/g, "");
+      try {
+        const decoded = decodeURIComponent(raw).split(/[\\/]/).pop()?.trim();
+        if (decoded) return decoded;
+      } catch {
+        const clean = raw.split(/[\\/]/).pop()?.trim();
+        if (clean) return clean;
+      }
+    }
+    const stdMatch =
+      val.match(/filename\s*=\s*"([^"]+)"/i) || val.match(/filename\s*=\s*([^;\r\n]+)/i);
+    if (stdMatch && stdMatch[1]) {
+      const clean = stdMatch[1].trim().replace(/^["']|["']$/g, "").split(/[\\/]/).pop()?.trim();
+      if (clean) return clean;
+    }
+  }
+  for (const key of ["filename", "file", "name"]) {
+    const val = u.searchParams.get(key);
+    if (val) {
+      const clean = val.trim().split(/[\\/]/).pop()?.trim();
+      if (clean && /\.[a-z0-9]{1,8}$/i.test(clean)) {
+        return clean;
+      }
+    }
+  }
+  return null;
+}
+
 export function extractFilenameFromUrl(url: string): string {
   try {
     const u = new URL(url);
+    const fromQuery = extractFilenameFromQuery(u);
+    if (fromQuery) return fromQuery;
     const parts = u.pathname.split("/").filter(Boolean);
     const last = parts[parts.length - 1];
     if (last) return decodeURIComponent(last);

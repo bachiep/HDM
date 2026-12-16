@@ -628,6 +628,32 @@ fn hex_nibble(b: u8) -> Option<u8> {
 }
 
 pub fn extract_filename_from_url(url: &Url) -> Option<String> {
+    for (k, v) in url.query_pairs() {
+        if k.eq_ignore_ascii_case("response-content-disposition")
+            || k.eq_ignore_ascii_case("rscd")
+        {
+            if let Some(name) = parse_content_disposition_filename(&v) {
+                if !name.is_empty() && name != "download.bin" {
+                    return Some(name);
+                }
+            }
+        } else if k.eq_ignore_ascii_case("filename")
+            || k.eq_ignore_ascii_case("file")
+            || k.eq_ignore_ascii_case("name")
+        {
+            let base = v.rsplit(['/', '\\']).next().unwrap_or("").trim();
+            if !base.is_empty() {
+                let sanitized = sanitize_filename(base);
+                if !sanitized.is_empty()
+                    && sanitized != "download.bin"
+                    && Path::new(&sanitized).extension().is_some()
+                {
+                    return Some(sanitized);
+                }
+            }
+        }
+    }
+
     let seg = url
         .path_segments()
         .and_then(|mut s| s.rfind(|part| !part.is_empty()))?;
@@ -827,7 +853,7 @@ fn build_http_client(proxy_url: &str, custom_user_agent: &str) -> Result<Client,
     let ua = {
         let trimmed = custom_user_agent.trim();
         if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
-            "HDM/2.4 (Hyper Download Manager)".to_string()
+            "HDM/2.8 (Hyper Download Manager)".to_string()
         } else {
             trimmed.to_string()
         }
@@ -836,6 +862,9 @@ fn build_http_client(proxy_url: &str, custom_user_agent: &str) -> Result<Client,
         .user_agent(ua)
         .connect_timeout(Duration::from_secs(20))
         .pool_max_idle_per_host(32)
+        .tcp_nodelay(true)
+        .tcp_keepalive(Duration::from_secs(30))
+        .http2_adaptive_window(true)
         .redirect(safe_redirect_policy());
 
     if let Some(proxy) = validate_proxy_url(proxy_url)? {
@@ -1190,9 +1219,7 @@ impl DownloadEngine {
         let handle = self.app_handle.read().await.clone();
         if let Some(app) = handle {
             let snapshot = self.downloads.read().await.clone();
-            let _ = app.emit("downloads-updated", snapshot.clone());
-            // Same payload under the name used by the standalone progress windows.
-            let _ = app.emit("download-progress", snapshot);
+            let _ = app.emit("downloads-updated", snapshot);
         }
     }
 
@@ -5707,5 +5734,38 @@ https://example.com/file2.iso
 
         let _ = std::fs::remove_dir_all(&dir);
         srv.abort();
+    }
+
+    #[test]
+    fn test_extract_filename_from_signed_cdn_query_params() {
+        let r2 = Url::parse(
+            "https://r2.zerofs.io/objects/699230be?response-content-disposition=attachment%3B%20filename%3D%22win11_26h2.iso%22&X-Amz-Signature=deadbeef",
+        )
+        .unwrap();
+        assert_eq!(
+            extract_filename_from_url(&r2).as_deref(),
+            Some("win11_26h2.iso")
+        );
+
+        let rscd = Url::parse(
+            "https://cdn.example.com/blob/abc123?rscd=attachment%3B%20filename*%3DUTF-8''release%20v2.zip",
+        )
+        .unwrap();
+        assert_eq!(
+            extract_filename_from_url(&rscd).as_deref(),
+            Some("release v2.zip")
+        );
+
+        let qf = Url::parse("https://cdn.example.com/dl?id=42&filename=archive.tar.xz").unwrap();
+        assert_eq!(
+            extract_filename_from_url(&qf).as_deref(),
+            Some("archive.tar.xz")
+        );
+
+        let normal = Url::parse("https://releases.ubuntu.com/24.04/ubuntu.iso").unwrap();
+        assert_eq!(
+            extract_filename_from_url(&normal).as_deref(),
+            Some("ubuntu.iso")
+        );
     }
 }
