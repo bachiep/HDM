@@ -4,6 +4,8 @@ import {
   ArrowDown,
   ArrowUp,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Copy,
   File,
   FileText,
@@ -54,20 +56,23 @@ interface ContextMenuState {
 }
 
 function CategoryIcon({ category }: { category: DownloadCategory }) {
-  switch (category) {
-    case "Videos":
-      return <Film size={15} className="idm-file-ico ico-video" />;
-    case "Audio":
-      return <Music size={15} className="idm-file-ico ico-audio" />;
-    case "Documents":
-      return <FileText size={15} className="idm-file-ico ico-doc" />;
-    case "Archives":
-      return <Archive size={15} className="idm-file-ico ico-arc" />;
-    case "Programs":
-      return <Package size={15} className="idm-file-ico ico-prog" />;
-    default:
-      return <File size={15} className="idm-file-ico ico-other" />;
-  }
+  const icon = (() => {
+    switch (category) {
+      case "Videos":
+        return <Film size={13} className="idm-file-ico" />;
+      case "Audio":
+        return <Music size={13} className="idm-file-ico" />;
+      case "Documents":
+        return <FileText size={13} className="idm-file-ico" />;
+      case "Archives":
+        return <Archive size={13} className="idm-file-ico" />;
+      case "Programs":
+        return <Package size={13} className="idm-file-ico" />;
+      default:
+        return <File size={13} className="idm-file-ico" />;
+    }
+  })();
+  return <span className={`idm-file-badge badge-${category}`}>{icon}</span>;
 }
 
 function formatShortDate(iso: string): string {
@@ -79,6 +84,7 @@ function formatShortDate(iso: string): string {
     day: "2-digit",
     hour: "2-digit",
     minute: "2-digit",
+    hour12: false,
   });
 }
 
@@ -138,8 +144,14 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
     });
   }, [items, sortCol, sortDir]);
 
-  const sortArrow = (col: typeof sortCol) =>
-    sortCol === col ? (sortDir === "asc" ? " ▲" : " ▼") : "";
+  const sortIcon = (col: typeof sortCol) => {
+    if (sortCol !== col) return null;
+    return sortDir === "asc" ? (
+      <ChevronUp size={12} className="idm-sort-ico" />
+    ) : (
+      <ChevronDown size={12} className="idm-sort-ico" />
+    );
+  };
 
   const statusText = (item: DownloadItem): string => {
     const pct = getItemProgressPercent(item);
@@ -154,13 +166,13 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
       case "completed":
         return t("statusCompleted");
       case "paused":
-        return `${t("statusPaused")} (${pct.toFixed(1)}%)`;
+        return pct > 0 ? `${t("statusPaused")} · ${pct.toFixed(1)}%` : t("statusPaused");
       case "queued":
         return t("statusQueued");
       case "verifying":
         return t("statusVerifying");
       case "error":
-        return item.error ? `${t("statusError")}: ${item.error.slice(0, 40)}` : t("statusError");
+        return t("statusError");
       default:
         return item.status;
     }
@@ -178,22 +190,40 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
           <thead>
             <tr>
               <th className="col-name idm-sortable-th" onClick={() => toggleSort("filename")}>
-                {t("colFile")}{sortArrow("filename")}
+                <span className="idm-th-inner">
+                  {t("colFile")}
+                  {sortIcon("filename")}
+                </span>
               </th>
               <th className="col-size idm-sortable-th" onClick={() => toggleSort("totalSize")}>
-                {t("chunkColDownloaded")}{sortArrow("totalSize")}
+                <span className="idm-th-inner right">
+                  {sortIcon("totalSize")}
+                  {t("fieldFileSize")}
+                </span>
               </th>
               <th className="col-status idm-sortable-th" onClick={() => toggleSort("status")}>
-                {t("chunkColStatus")}{sortArrow("status")}
+                <span className="idm-th-inner">
+                  {t("chunkColStatus")}
+                  {sortIcon("status")}
+                </span>
               </th>
               <th className="col-eta idm-sortable-th" onClick={() => toggleSort("eta")}>
-                {t("etaLabel")}{sortArrow("eta")}
+                <span className="idm-th-inner right">
+                  {sortIcon("eta")}
+                  {t("fieldTimeLeft")}
+                </span>
               </th>
               <th className="col-speed idm-sortable-th" onClick={() => toggleSort("speed")}>
-                {t("currentSpeed")}{sortArrow("speed")}
+                <span className="idm-th-inner right">
+                  {sortIcon("speed")}
+                  {t("fieldTransferRate")}
+                </span>
               </th>
               <th className="col-date idm-sortable-th" onClick={() => toggleSort("createdAt")}>
-                {t("fieldCreatedAt")}{sortArrow("createdAt")}
+                <span className="idm-th-inner right">
+                  {sortIcon("createdAt")}
+                  {t("fieldCreatedAt")}
+                </span>
               </th>
             </tr>
           </thead>
@@ -212,10 +242,20 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
                 const isSelected = item.id === selectedId;
                 const pct = getItemProgressPercent(item);
                 const cat = normalizeCategory(item.category);
+                const showBar =
+                  item.status === "downloading" ||
+                  item.status === "verifying" ||
+                  (item.status === "paused" && pct > 0);
+                const displaySize =
+                  item.totalSize && item.totalSize > 0
+                    ? formatBytes(item.totalSize)
+                    : item.downloadedSize > 0
+                      ? formatBytes(item.downloadedSize)
+                      : null;
                 return (
                   <tr
                     key={item.id}
-                    className={`idm-row ${isSelected ? "selected" : ""} status-${item.status}`}
+                    className={`idm-row ${isSelected ? "selected" : ""} row-${item.status}`}
                     onClick={(e) => {
                       e.stopPropagation();
                       setCtxMenu(null);
@@ -247,30 +287,40 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
                       </div>
                     </td>
                     <td className="col-size tnum">
-                      {item.totalSize
-                        ? formatBytes(item.totalSize)
-                        : formatBytes(item.downloadedSize)}
+                      {displaySize ?? <span className="idm-empty-dash">—</span>}
                     </td>
-                    <td className="col-status">
+                    <td className="col-status" title={item.error || ""}>
                       <div className="idm-status-cell">
-                        <div className="idm-mini-progress">
-                          <div
-                            className={`idm-mini-fill fill-${item.status}`}
-                            style={{ width: `${Math.min(100, Math.max(0, pct))}%` }}
-                          />
-                        </div>
-                        <span className="idm-status-label tnum" title={item.error || ""}>
+                        {showBar ? (
+                          <div className="idm-mini-progress">
+                            <div
+                              className={`idm-mini-fill fill-${item.status}`}
+                              style={{ width: `${Math.min(100, Math.max(0, pct))}%` }}
+                            />
+                          </div>
+                        ) : (
+                          <span className={`idm-status-dot dot-${item.status}`} />
+                        )}
+                        <span className={`idm-status-label st-${item.status} tnum`}>
                           {statusText(item)}
                         </span>
                       </div>
                     </td>
                     <td className="col-eta tnum">
-                      {item.status === "downloading" ? formatEta(item.etaSeconds) : "—"}
+                      {item.status === "downloading" ? (
+                        formatEta(item.etaSeconds)
+                      ) : (
+                        <span className="idm-empty-dash">—</span>
+                      )}
                     </td>
                     <td className="col-speed tnum">
-                      {item.status === "downloading"
-                        ? formatSpeed(item.speedBytesPerSec)
-                        : "—"}
+                      {item.status === "downloading" && item.speedBytesPerSec > 0 ? (
+                        <span className="idm-speed-active">
+                          {formatSpeed(item.speedBytesPerSec)}
+                        </span>
+                      ) : (
+                        <span className="idm-empty-dash">—</span>
+                      )}
                     </td>
                     <td className="col-date tnum">{formatShortDate(item.createdAt)}</td>
                   </tr>

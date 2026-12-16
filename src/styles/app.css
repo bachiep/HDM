@@ -669,27 +669,27 @@ button {
   flex-shrink: 0;
 }
 
-.status-downloading {
+.status-badge.status-downloading {
   background: var(--accent-soft);
   color: var(--accent);
 }
-.status-completed {
+.status-badge.status-completed {
   background: var(--green-soft);
   color: var(--green);
 }
-.status-paused {
+.status-badge.status-paused {
   background: var(--amber-soft);
   color: var(--amber);
 }
-.status-queued {
+.status-badge.status-queued {
   background: var(--control-bg);
   color: var(--text-secondary);
 }
-.status-verifying {
+.status-badge.status-verifying {
   background: var(--purple-soft);
   color: var(--purple);
 }
-.status-error {
+.status-badge.status-error {
   background: var(--red-soft);
   color: var(--red);
 }
