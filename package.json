@@ -1,7 +1,7 @@
 {
   "name": "hdm",
   "private": true,
-  "version": "3.1.0",
+  "version": "3.1.1",
   "type": "module",
   "description": "HDM - Hyper Download Manager: High-speed multi-connection async download manager built with Rust & Tauri v2",
   "scripts": {

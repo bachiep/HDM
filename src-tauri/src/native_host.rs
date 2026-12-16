@@ -4,16 +4,42 @@
 use crate::storage;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
 
 const HOST_NAME: &str = "com.bachiep.hdm";
 pub const MAX_NATIVE_MSG_BYTES: usize = 512 * 1024;
+pub const MAX_ALLOWED_ORIGINS: usize = 8;
+
+static REGISTERED_ORIGINS_THIS_RUN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+/// Merges a normalized extension origin into `allowed_origins`, deduplicating and capping
+/// the list to `MAX_ALLOWED_ORIGINS` (8) newest entries so `hdm_native_host.json` never bloats.
+pub fn merge_allowed_origins(existing: Vec<String>, norm_origin: &str) -> (Vec<String>, bool) {
+    let mut cleaned: Vec<String> = Vec::new();
+    for raw in existing {
+        if let Some(norm) = normalize_extension_origin(&raw) {
+            if !cleaned.contains(&norm) {
+                cleaned.push(norm);
+            }
+        }
+    }
+    let already_present = cleaned.iter().any(|o| o == norm_origin);
+    if !already_present {
+        cleaned.push(norm_origin.to_string());
+    }
+    while cleaned.len() > MAX_ALLOWED_ORIGINS {
+        cleaned.remove(0);
+    }
+    (cleaned, !already_present)
+}
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -98,17 +124,29 @@ pub fn register_for_origin(origin: &str) -> Result<(), String> {
         return Ok(());
     };
 
+    // Fast-path: each authenticated extension origin is verified/registered at most once per process.
+    let cache = REGISTERED_ORIGINS_THIS_RUN.get_or_init(|| Mutex::new(HashSet::new()));
+    if cache.lock().map(|g| g.contains(&norm_origin)).unwrap_or(false) {
+        return Ok(());
+    }
+
     let exe = std::env::current_exe()
         .map_err(|e| format!("Cannot resolve current exe: {}", e))?;
+    let exe_str = exe.to_string_lossy().to_string();
     let mpath = manifest_path();
     if let Some(parent) = mpath.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Cannot create host dir: {}", e))?;
     }
 
-    // Merge with any previously registered extension origins (e.g. Chrome + Edge simultaneously)
-    let mut origins: Vec<String> = fs::read_to_string(&mpath)
+    let existing_json: Option<Value> = fs::read_to_string(&mpath)
         .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    let existing_path_matches = existing_json
+        .as_ref()
+        .and_then(|v| v.get("path")?.as_str())
+        .is_some_and(|p| p == exe_str);
+    let existing_origins: Vec<String> = existing_json
+        .as_ref()
         .and_then(|v| v.get("allowed_origins")?.as_array().cloned())
         .map(|arr| {
             arr.into_iter()
@@ -117,19 +155,18 @@ pub fn register_for_origin(origin: &str) -> Result<(), String> {
         })
         .unwrap_or_default();
 
-    if !origins.contains(&norm_origin) {
-        origins.push(norm_origin);
+    let (origins, origin_added) = merge_allowed_origins(existing_origins, &norm_origin);
+    if existing_path_matches && !origin_added {
+        if let Ok(mut g) = cache.lock() {
+            g.insert(norm_origin);
+        }
+        return Ok(());
     }
 
-    // Chrome/Edge native messaging cannot pass CLI args in `path`, so write a tiny `.cmd` shim
-    //? Wait: Windows Chromium supports `.bat`/`.cmd` or direct `.exe`. Direct `.exe` needs no args
-    // if we detect `stdin` is a pipe, OR a 1-line `.cmd` wrapper `@"%~dp0hdm.exe" --native-host`!
-    // Actually Chromium on Windows passes `chrome-extension://<id>/` as argv[1] to direct `.exe`!
-    // So `hdm.exe` directly detects `argv` starting with `chrome-extension://` — ZERO `.cmd` window!
     let manifest = json!({
         "name": HOST_NAME,
         "description": "HDM — Hyper Download Manager Native Messaging Host",
-        "path": exe.to_string_lossy(),
+        "path": exe_str,
         "type": "stdio",
         "allowed_origins": origins
     });
@@ -155,6 +192,10 @@ pub fn register_for_origin(origin: &str) -> Result<(), String> {
                 .stderr(Stdio::null())
                 .status();
         }
+    }
+
+    if let Ok(mut g) = cache.lock() {
+        g.insert(norm_origin);
     }
 
     Ok(())
@@ -681,5 +722,29 @@ mod tests {
         assert_eq!(accept_count.load(Ordering::SeqCst), 2);
 
         srv.abort();
+    }
+
+    #[test]
+    fn test_bh03_merge_allowed_origins_dedup_and_cap() {
+        let existing: Vec<String> = (0..MAX_ALLOWED_ORIGINS)
+            .map(|i| {
+                let ch = (b'a' + i as u8) as char;
+                format!("chrome-extension://{}/", ch.to_string().repeat(32))
+            })
+            .collect();
+        let first = existing[0].clone();
+
+        // Idempotent when already present
+        let (same, changed) = merge_allowed_origins(existing.clone(), &first);
+        assert!(!changed);
+        assert_eq!(same.len(), MAX_ALLOWED_ORIGINS);
+
+        // Adding a new origin caps at MAX_ALLOWED_ORIGINS (evicts oldest)
+        let extra = format!("chrome-extension://{}/", "z".repeat(32));
+        let (capped, changed2) = merge_allowed_origins(existing, &extra);
+        assert!(changed2);
+        assert_eq!(capped.len(), MAX_ALLOWED_ORIGINS);
+        assert!(!capped.contains(&first));
+        assert_eq!(capped.last().map(String::as_str), Some(extra.as_str()));
     }
 }

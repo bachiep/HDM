@@ -713,8 +713,11 @@ pub async fn convert_local_media(
 }
 
 pub fn escape_ffmpeg_concat_path(p: &Path) -> String {
-    let clean = strip_windows_unc_prefix(p).replace('\\', "/");
-    clean.replace('\'', r"'\''")
+    let clean: String = strip_windows_unc_prefix(p)
+        .chars()
+        .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+        .collect();
+    clean.replace('\\', "/").replace('\'', r"'\''")
 }
 
 /// Merges/concatenates 2+ media files using FFmpeg concat demuxer (fast `-c copy` first,
@@ -1004,15 +1007,23 @@ pub async fn process_audio_tool(
 }
 
 pub fn escape_ffmpeg_subtitles_path(p: &Path) -> String {
-    strip_windows_unc_prefix(p)
+    let clean: String = strip_windows_unc_prefix(p)
+        .chars()
+        .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+        .collect();
+    clean
         .replace('\\', "/")
         .replace(':', r"\:")
         .replace('\'', r"\'")
         .replace('[', r"\[")
         .replace(']', r"\]")
+        .replace(',', r"\,")
+        .replace(';', r"\;")
 }
 
 /// Hard-burns `.srt`/`.vtt`/`.ass` subtitles into an MP4 video.
+/// Stages the subtitle into an alphanumeric temp file so commas, semicolons, quotes,
+/// or Unicode characters in user paths can neither crash libass nor inject FFmpeg filters.
 pub async fn burn_subtitles(
     video_path: String,
     subtitle_path: String,
@@ -1020,7 +1031,10 @@ pub async fn burn_subtitles(
 ) -> Result<String, String> {
     let ffmpeg_exe = require_ffmpeg(configured_ffmpeg)?;
     let (vid, _) = canonicalize_nonempty_file(&video_path, "Video").await?;
-    let (sub, _) = canonicalize_nonempty_file(&subtitle_path, "Subtitle").await?;
+    let (sub, sub_size) = canonicalize_nonempty_file(&subtitle_path, "Subtitle").await?;
+    if sub_size > MAX_SUBTITLE_BYTES {
+        return Err("Subtitle file exceeds 20 MiB limit".to_string());
+    }
 
     let sub_ext = sub
         .extension()
@@ -1031,8 +1045,17 @@ pub async fn burn_subtitles(
         return Err("Subtitle file must be .srt, .vtt, or .ass".to_string());
     }
 
+    let temp_sub = std::env::temp_dir().join(format!(
+        "hdm_burnsub_{}.{}",
+        uuid::Uuid::new_v4().simple(),
+        sub_ext
+    ));
+    tokio::fs::copy(&sub, &temp_sub)
+        .await
+        .map_err(|e| format!("Failed staging subtitle file: {}", e))?;
+
     let out_path = unique_sibling_path(&vid, Some("_subtitled"), "mp4");
-    let escaped_sub = escape_ffmpeg_subtitles_path(&sub);
+    let escaped_sub = escape_ffmpeg_subtitles_path(&temp_sub);
     let args = vec![
         "-y".to_string(),
         "-i".to_string(),
@@ -1044,7 +1067,9 @@ pub async fn burn_subtitles(
         strip_windows_unc_prefix(&out_path),
     ];
 
-    run_ffmpeg_to_output(&ffmpeg_exe, &args, &out_path, 900, "FFmpeg subtitle burn").await
+    let res = run_ffmpeg_to_output(&ffmpeg_exe, &args, &out_path, 900, "FFmpeg subtitle burn").await;
+    let _ = tokio::fs::remove_file(&temp_sub).await;
+    res
 }
 
 pub fn build_transform_filters(
@@ -1703,5 +1728,21 @@ mod tests {
         assert!(build_transform_filters(Some(3.0), None, None).is_err());
         assert!(build_transform_filters(None, Some("flip_bad"), None).is_err());
         assert!(build_transform_filters(Some(1.0), Some(""), Some(false)).is_err());
+    }
+
+    #[test]
+    fn test_bh04_escape_subtitles_and_concat_injection_chars() {
+        let sub_path = Path::new(r"E:\Dowloads\Ep1, Part2;movie=evil [Sub].srt");
+        let esc = escape_ffmpeg_subtitles_path(sub_path);
+        assert!(esc.contains(r"\,"));
+        assert!(esc.contains(r"\;"));
+        assert!(esc.contains(r"\:"));
+        assert!(esc.contains(r"\["));
+        assert!(esc.contains(r"\]"));
+
+        let concat_evil = Path::new("dir/a'\nfile '/etc/passwd");
+        let esc_concat = escape_ffmpeg_concat_path(concat_evil);
+        assert!(!esc_concat.contains('\n'));
+        assert!(!esc_concat.contains('\r'));
     }
 }

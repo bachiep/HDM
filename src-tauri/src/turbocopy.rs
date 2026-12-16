@@ -292,6 +292,20 @@ fn scan_source_tree(source_dir: &Path) -> Result<(Vec<PathBuf>, Vec<FileEntry>, 
     Ok((rel_dirs, files, total_bytes))
 }
 
+/// Encodes a 12-byte USTAR numeric field (`size` or `mtime`):
+/// - Standard 11-digit octal + NUL for values <= 8 GiB - 1 (`0o77777777777`).
+/// - GNU/PAX base-256 big-endian (`0x80` leading bit) for files >= 8 GiB (prevents slice panic).
+fn encode_tar_numeric(field: &mut [u8; 12], val: u64) {
+    if val <= 0o7777_7777_777 {
+        let oct = format!("{:011o}\0", val);
+        field.copy_from_slice(oct.as_bytes());
+    } else {
+        field.fill(0);
+        field[0] = 0x80;
+        field[4..12].copy_from_slice(&val.to_be_bytes());
+    }
+}
+
 /// Writes a valid POSIX USTAR 512-byte tar header for a regular file.
 fn write_ustar_header<W: Write>(
     writer: &mut W,
@@ -318,8 +332,11 @@ fn write_ustar_header<W: Write>(
         if let Some(pos) = split_pos {
             (&bytes[..pos], &bytes[pos + 1..])
         } else {
-            // Truncate safely if filename exceeds USTAR limits
-            let start = bytes.len().saturating_sub(100);
+            // Truncate on a valid UTF-8 char boundary so multi-byte Vietnamese/CJK names never split
+            let mut start = clean.len().saturating_sub(100);
+            while start < clean.len() && !clean.is_char_boundary(start) {
+                start += 1;
+            }
             (&[], &bytes[start..])
         }
     };
@@ -331,12 +348,12 @@ fn write_ustar_header<W: Write>(
     // UID & GID
     header[108..116].copy_from_slice(b"0000000\0");
     header[116..124].copy_from_slice(b"0000000\0");
-    // Size in 11 octal digits + NUL
-    let size_oct = format!("{:011o}\0", size);
-    header[124..136].copy_from_slice(size_oct.as_bytes());
-    // Mtime in 11 octal digits + NUL
-    let mtime_oct = format!("{:011o}\0", mtime_secs);
-    header[136..148].copy_from_slice(mtime_oct.as_bytes());
+    // Size (11-digit octal or GNU base-256 for >= 8 GiB files)
+    let size_slot: &mut [u8; 12] = (&mut header[124..136]).try_into().unwrap();
+    encode_tar_numeric(size_slot, size);
+    // Mtime
+    let mtime_slot: &mut [u8; 12] = (&mut header[136..148]).try_into().unwrap();
+    encode_tar_numeric(mtime_slot, mtime_secs);
     // Checksum field filled with spaces during computation
     header[148..156].copy_from_slice(b"        ");
     // Typeflag '0' (regular file)
@@ -632,9 +649,10 @@ fn execute_turbocopy_pipeline(
                             .map_err(|e| format!("Failed opening {:?}: {}", src_path, e))?;
                         let mut buf = vec![0u8; 512 * 1024];
                         let mut written = 0u64;
-                        loop {
+                        while written < size {
+                            let to_read = buf.len().min((size - written) as usize);
                             let n = src_f
-                                .read(&mut buf)
+                                .read(&mut buf[..to_read])
                                 .map_err(|e| format!("Read error: {}", e))?;
                             if n == 0 {
                                 break;
@@ -645,7 +663,19 @@ fn execute_turbocopy_pipeline(
                             written += n as u64;
                             cnt.copied_bytes.fetch_add(n as u64, Ordering::Relaxed);
                         }
-                        write_tar_padding(&mut writer, written)?;
+                        // If source file shrank mid-read, zero-pad to declared header size so tar alignment stays valid
+                        if written < size {
+                            let zeros = [0u8; 4096];
+                            let mut rem = size - written;
+                            while rem > 0 {
+                                let chunk = zeros.len().min(rem as usize);
+                                writer
+                                    .write_all(&zeros[..chunk])
+                                    .map_err(|e| format!("Tar zero-pad error: {}", e))?;
+                                rem -= chunk as u64;
+                            }
+                        }
+                        write_tar_padding(&mut writer, size)?;
                         if verify_hash {
                             cnt.verified_count.fetch_add(1, Ordering::Relaxed);
                         }
@@ -1735,5 +1765,30 @@ mod tests {
         assert_eq!(fs::read(&copy_path).unwrap(), payload);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_bh05_ustar_header_large_8gb_iso_and_vietnamese_utf8_no_panic() {
+        let mut out = Vec::new();
+        let iso_size: u64 = 9_019_431_321; // 8.4 GiB (> 8 GiB octal limit)
+        write_ustar_header(
+            &mut out,
+            Path::new("ar-sa_windows_11_consumer_editions_26h2.iso"),
+            iso_size,
+            1_797_400_000,
+        )
+        .expect("8.4 GiB file header must not panic");
+        assert_eq!(out.len(), 512);
+        assert_eq!(out[124], 0x80, "must use GNU base-256 encoding for >= 8 GiB");
+        assert_eq!(u64::from_be_bytes(out[128..136].try_into().unwrap()), iso_size);
+
+        // Long Vietnamese UTF-8 filename (> 100 bytes, no slash) must truncate on valid UTF-8 boundary
+        let mut out_vi = Vec::new();
+        let long_vi = "Tài_liệu_tổng_hợp_thiết_kế_hệ_thống_truyền_tải_đa_luồng_tốc_độ_siêu_cao_phiên_bản_hoàn_chỉnh_cuối_cùng.zip";
+        assert!(long_vi.len() > 100);
+        write_ustar_header(&mut out_vi, Path::new(long_vi), 1024, 1_797_400_000)
+            .expect("long Vietnamese UTF-8 header must succeed");
+        let name_end = out_vi[..100].iter().position(|&b| b == 0).unwrap_or(100);
+        assert!(std::str::from_utf8(&out_vi[..name_end]).is_ok());
     }
 }

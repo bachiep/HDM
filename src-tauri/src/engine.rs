@@ -177,8 +177,99 @@ pub(crate) fn select_ytdlp_fallback_name(save_path: &Path, item_filename: &str) 
     }
 }
 
+fn normalize_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                std::net::IpAddr::V4(v4)
+            } else {
+                std::net::IpAddr::V6(v6)
+            }
+        }
+        v4 => v4,
+    }
+}
+
+fn parse_url_ip(url: &Url) -> Option<std::net::IpAddr> {
+    let host = url.host_str()?;
+    let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+    trimmed.parse::<std::net::IpAddr>().ok().map(normalize_ip)
+}
+
+/// Returns true for cloud metadata / link-local / unspecified / broadcast addresses
+/// (`169.254.0.0/16`, `0.0.0.0/8`, `fe80::/10`, `::`, `metadata.google.internal`) which must
+/// NEVER be fetched by HDM from any context.
+pub fn is_link_local_or_unspecified_url(url: &Url) -> bool {
+    if let Some(host) = url.host_str() {
+        let h = host.trim_end_matches('.').to_ascii_lowercase();
+        if h == "metadata.google.internal" || h == "metadata" {
+            return true;
+        }
+    }
+    if let Some(ip) = parse_url_ip(url) {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_unspecified()
+                    || v4.is_link_local()
+                    || v4.is_broadcast()
+                    || v4.octets()[0] == 0
+            }
+            std::net::IpAddr::V6(v6) => {
+                v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80
+            }
+        };
+    }
+    false
+}
+
+/// Returns true for loopback, RFC1918 private LAN, CGNAT, ULA, or link-local/metadata hosts.
+/// Used to enforce cross-boundary SSRF protection (public URLs may never redirect to or reference
+/// internal/private network addresses).
+pub fn is_internal_or_private_url(url: &Url) -> bool {
+    if is_link_local_or_unspecified_url(url) {
+        return true;
+    }
+    if let Some(host) = url.host_str() {
+        let h = host.trim_end_matches('.').to_ascii_lowercase();
+        if h == "localhost" || h.ends_with(".localhost") {
+            return true;
+        }
+    }
+    if let Some(ip) = parse_url_ip(url) {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                let [a, b, _, _] = v4.octets();
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || (a == 100 && (64..=127).contains(&b))
+            }
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+            }
+        };
+    }
+    false
+}
+
+/// Strips sensitive authentication & session headers (`Cookie`, `Cookie2`, `Authorization`,
+/// `Proxy-Authorization`) so credentials are never written in cleartext to `state.json`.
+pub fn scrub_sensitive_headers(hdrs: &mut HashMap<String, String>) {
+    hdrs.retain(|k, _| {
+        !matches!(
+            k.trim().to_ascii_lowercase().as_str(),
+            "authorization" | "proxy-authorization" | "cookie" | "cookie2"
+        )
+    });
+}
+
 /// Redirect policy shared by every HDM HTTP client: max 10 hops, http(s) only,
-/// and never downgrades from https to http.
+/// never downgrades from https to http, blocks cloud metadata / link-local targets,
+/// and blocks cross-boundary redirects from public hosts to loopback/private LAN hosts.
 pub fn safe_redirect_policy() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= 10 {
@@ -187,6 +278,16 @@ pub fn safe_redirect_policy() -> reqwest::redirect::Policy {
         let next_scheme = attempt.url().scheme();
         if next_scheme != "http" && next_scheme != "https" {
             return attempt.error("Blocked redirect to non-HTTP(S) scheme");
+        }
+        if is_link_local_or_unspecified_url(attempt.url()) {
+            return attempt.error("Blocked redirect to cloud metadata or link-local address");
+        }
+        if let Some(first) = attempt.previous().first() {
+            if !is_internal_or_private_url(first) && is_internal_or_private_url(attempt.url()) {
+                return attempt.error(
+                    "Blocked cross-boundary SSRF redirect from public URL to internal/private address",
+                );
+            }
         }
         let downgraded = attempt
             .previous()
@@ -390,6 +491,9 @@ pub fn validate_url(raw: &str) -> Result<Url, String> {
     }
     if parsed.host_str().is_none() {
         return Err("URL must include a valid host".to_string());
+    }
+    if is_link_local_or_unspecified_url(&parsed) {
+        return Err("Blocked cloud metadata / link-local / unspecified address".to_string());
     }
     Ok(parsed)
 }
@@ -1399,10 +1503,10 @@ impl DownloadEngine {
             return;
         }
         let mut snapshot = self.downloads.read().await.clone();
-        // Security invariant: never persist Authorization credentials to state.json
+        // Security invariant: never persist Authorization or session Cookie credentials to state.json
         for item in &mut snapshot {
             if let Some(ref mut hdrs) = item.headers {
-                hdrs.retain(|k, _| !k.eq_ignore_ascii_case("authorization"));
+                scrub_sensitive_headers(hdrs);
             }
         }
         let _ = tokio::task::spawn_blocking(move || storage::save_downloads(&snapshot)).await;
@@ -2211,6 +2315,9 @@ impl DownloadEngine {
                                     Some((item.save_path.clone(), item.expected_hash.clone()))
                                 } else {
                                     item.status = "completed".to_string();
+                                    if let Some(ref mut hdrs) = item.headers {
+                                        scrub_sensitive_headers(hdrs);
+                                    }
                                     None
                                 }
                             }
@@ -3046,8 +3153,15 @@ impl DownloadEngine {
             media_parser::resolve_segment_plan(&client, &snap.url, &header_map, hint).await?;
         let urls = plan.all_urls();
         let total = urls.len();
-        if urls.iter().any(|u| u.scheme() != "http" && u.scheme() != "https") {
-            return Err("Manifest references a non-HTTP(S) segment URL".to_string());
+        let origin_is_internal = Url::parse(&snap.url)
+            .map(|u| is_internal_or_private_url(&u))
+            .unwrap_or(false);
+        if urls.iter().any(|u| {
+            (u.scheme() != "http" && u.scheme() != "https")
+                || is_link_local_or_unspecified_url(u)
+                || (!origin_is_internal && is_internal_or_private_url(u))
+        }) {
+            return Err("Manifest references a disallowed or internal segment URL".to_string());
         }
 
         let resume_ok = snap.segmented
@@ -6153,5 +6267,40 @@ https://example.com/file2.iso
         let zero = &items[1];
         assert_eq!(zero.status, "error");
         assert!(zero.error.as_deref().unwrap_or("").contains("0 bytes"));
+    }
+
+    #[test]
+    fn test_bh01_scrub_sensitive_headers_prevents_cookie_leak_to_disk() {
+        let mut hdrs = HashMap::new();
+        hdrs.insert("Cookie".to_string(), "SID=secret; __Secure-1PSID=topsecret".to_string());
+        hdrs.insert("cookie2".to_string(), "legacy=1".to_string());
+        hdrs.insert("Authorization".to_string(), "Bearer tok".to_string());
+        hdrs.insert("Proxy-Authorization".to_string(), "Basic abc".to_string());
+        hdrs.insert("Referer".to_string(), "https://drive.google.com/".to_string());
+        hdrs.insert("User-Agent".to_string(), "Mozilla/5.0".to_string());
+
+        scrub_sensitive_headers(&mut hdrs);
+        assert!(!hdrs.contains_key("Cookie"));
+        assert!(!hdrs.contains_key("cookie2"));
+        assert!(!hdrs.contains_key("Authorization"));
+        assert!(!hdrs.contains_key("Proxy-Authorization"));
+        assert_eq!(hdrs.get("Referer").map(String::as_str), Some("https://drive.google.com/"));
+        assert_eq!(hdrs.get("User-Agent").map(String::as_str), Some("Mozilla/5.0"));
+    }
+
+    #[test]
+    fn test_bh02_ssrf_link_local_and_internal_host_classification() {
+        assert!(validate_url("http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(validate_url("http://[::ffff:169.254.169.254]/latest/meta-data/").is_err());
+        assert!(validate_url("http://metadata.google.internal/computeMetadata/v1/").is_err());
+        assert!(validate_url("http://0.0.0.0:8080/secret").is_err());
+        assert!(validate_url("http://127.0.0.1:8080/local-test.bin").is_ok());
+
+        assert!(is_internal_or_private_url(&Url::parse("http://127.0.0.1:45890/").unwrap()));
+        assert!(is_internal_or_private_url(&Url::parse("http://[::ffff:127.0.0.1]/").unwrap()));
+        assert!(is_internal_or_private_url(&Url::parse("http://localhost:3000/").unwrap()));
+        assert!(is_internal_or_private_url(&Url::parse("http://192.168.1.1/admin").unwrap()));
+        assert!(is_internal_or_private_url(&Url::parse("http://10.0.0.5/internal").unwrap()));
+        assert!(!is_internal_or_private_url(&Url::parse("https://releases.ubuntu.com/24.04/ubuntu.iso").unwrap()));
     }
 }

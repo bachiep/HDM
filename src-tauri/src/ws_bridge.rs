@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter};
 use tokio::net::{TcpListener, TcpStream};
@@ -180,8 +180,9 @@ impl WsBridge {
         let mut ws_config = WebSocketConfig::default();
         ws_config.max_message_size = Some(MAX_WS_FRAME_BYTES);
         ws_config.max_frame_size = Some(MAX_WS_FRAME_BYTES);
-        let client_is_extension = Arc::new(AtomicBool::new(false));
-        let ext_flag = Arc::clone(&client_is_extension);
+        let verified_ext_origin: Arc<std::sync::Mutex<Option<String>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let ext_origin_slot = Arc::clone(&verified_ext_origin);
 
         let ws_stream = match tokio_tungstenite::accept_hdr_async_with_config(
             stream,
@@ -196,11 +197,9 @@ impl WsBridge {
                         return Err(reject);
                     }
                     if is_extension_origin(origin_str) {
-                        ext_flag.store(true, Ordering::Relaxed);
-                        let orig_owned = origin_str.to_string();
-                        std::thread::spawn(move || {
-                            let _ = crate::native_host::register_for_origin(&orig_owned);
-                        });
+                        if let Ok(mut slot) = ext_origin_slot.lock() {
+                            *slot = Some(origin_str.to_string());
+                        }
                     }
                 }
                 Ok(response)
@@ -237,7 +236,11 @@ impl WsBridge {
         };
 
         let expected_token = self.engine.get_settings().await.ws_token;
-        let is_ext = client_is_extension.load(Ordering::Relaxed);
+        let ext_origin = verified_ext_origin
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let is_ext = ext_origin.is_some();
         let (auth_ok, paired) = match serde_json::from_str::<IncomingWsMessage>(&first_text) {
             Ok(IncomingWsMessage::Auth { token }) => {
                 (constant_time_eq(&token, &expected_token), false)
@@ -265,7 +268,12 @@ impl WsBridge {
             return;
         }
 
-        // Authenticated! Track client and emit live status.
+        // Authenticated! Register verified extension origin post-auth (idempotent) and track client.
+        if let Some(orig) = ext_origin {
+            tokio::task::spawn_blocking(move || {
+                let _ = crate::native_host::register_for_origin(&orig);
+            });
+        }
         self.connected_clients.fetch_add(1, Ordering::Relaxed);
         self.emit_status().await;
 

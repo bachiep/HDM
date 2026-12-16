@@ -104,21 +104,7 @@ pub fn save_settings(settings: &AppSettings) -> Result<(), String> {
 pub fn load_downloads() -> Vec<DownloadItem> {
     let path = state_path();
     if let Ok(raw) = fs::read_to_string(&path) {
-        if let Ok(mut items) = serde_json::from_str::<Vec<DownloadItem>>(&raw) {
-            // Any download that was mid-flight when the app exited becomes paused so it can resume cleanly.
-            for item in &mut items {
-                if item.status == "downloading" || item.status == "verifying" {
-                    item.status = "paused".to_string();
-                    item.speed_bytes_per_sec = 0;
-                    item.eta_seconds = None;
-                    item.status_detail = None;
-                    for chunk in &mut item.chunks {
-                        if chunk.status == "active" {
-                            chunk.status = "pending".to_string();
-                        }
-                    }
-                }
-            }
+        if let Ok(items) = serde_json::from_str::<Vec<DownloadItem>>(&raw) {
             return items;
         }
     }

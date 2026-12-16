@@ -463,7 +463,10 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
             <div className="idm-prog-segments">
               <div className="idm-prog-seg-head tnum">
                 <span>
-                  {t("fieldConnections")}: {item.chunks.length || item.connections}
+                  {t("fieldConnections")}:{" "}
+                  {item.resumable
+                    ? item.connections
+                    : Math.min(item.connections, item.chunks.length || 1)}
                 </span>
                 <span>{pct.toFixed(1)}%</span>
               </div>
@@ -489,7 +492,9 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
                   </thead>
                   <tbody>
                     {item.chunks.length > 0 ? (
-                      item.chunks.map((c) => {
+                      [...item.chunks]
+                        .sort((a, b) => a.start - b.start)
+                        .map((c, idx) => {
                         const segLen = Math.max(1, c.end - c.start + 1);
                         const segPct = Math.min(100, Math.max(0, (c.downloaded / segLen) * 100));
                         const fillCls =
@@ -500,7 +505,7 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
                               : "";
                         return (
                           <tr key={c.id}>
-                            <td>{c.id + 1}</td>
+                            <td>{idx + 1}</td>
                             <td>
                               <div className="idm-conn-cell">
                                 <div className="idm-conn-mini-track">

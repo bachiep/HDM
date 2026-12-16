@@ -39,6 +39,10 @@ export const ChunkBar: React.FC<ChunkBarProps> = ({
     );
   }
 
+  const orderedChunks = segmented
+    ? chunks
+    : [...chunks].sort((a, b) => a.start - b.start);
+
   return (
     <div
       className="chunk-bar-grid"
@@ -47,7 +51,7 @@ export const ChunkBar: React.FC<ChunkBarProps> = ({
       aria-valuemin={0}
       aria-valuemax={100}
     >
-      {chunks.map((chunk) => {
+      {orderedChunks.map((chunk) => {
         const chunkLen = Math.max(1, chunk.end - chunk.start + 1);
         const pct = Math.min(100, Math.max(0, (chunk.downloaded / chunkLen) * 100));
 
@@ -69,7 +73,12 @@ export const ChunkBar: React.FC<ChunkBarProps> = ({
             )} / ${formatBytes(chunkLen)})`;
 
         return (
-          <div key={chunk.id} className="chunk-seg-track" title={tooltip}>
+          <div
+            key={chunk.id}
+            className="chunk-seg-track"
+            style={segmented ? undefined : { flexGrow: chunkLen, flexBasis: 0 }}
+            title={tooltip}
+          >
             <div
               className={`chunk-seg-fill ${fillClass}`}
               style={{ width: `${pct}%` }}
