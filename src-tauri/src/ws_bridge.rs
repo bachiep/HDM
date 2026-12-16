@@ -58,12 +58,23 @@ enum IncomingWsMessage {
 }
 
 pub fn sanitize_batch_links(
+    page_url: Option<&str>,
     links: Vec<crate::models::BatchLinkEntry>,
 ) -> Vec<crate::models::BatchLinkEntry> {
+    let origin_page = page_url
+        .and_then(|u| crate::engine::validate_url(u).ok());
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for entry in links {
         if let Ok(parsed) = crate::engine::validate_url(&entry.url) {
+            if crate::engine::is_link_local_or_unspecified_url(&parsed) {
+                continue;
+            }
+            if let Some(ref origin) = origin_page {
+                if crate::engine::validate_subresource_url(origin, &parsed).is_err() {
+                    continue;
+                }
+            }
             let norm = parsed.to_string();
             if seen.insert(norm.clone()) {
                 out.push(crate::models::BatchLinkEntry {
@@ -431,13 +442,22 @@ impl WsBridge {
                             page_url,
                             page_title,
                             links,
-                            headers,
+                            mut headers,
                         }) => {
-                            let valid_links = sanitize_batch_links(links);
+                            let valid_page = page_url
+                                .as_deref()
+                                .and_then(|u| crate::engine::validate_url(u).ok())
+                                .map(|u| u.to_string());
+                            if valid_page.is_none() {
+                                if let Some(ref mut hdrs) = headers {
+                                    crate::engine::scrub_sensitive_headers(hdrs);
+                                }
+                            }
+                            let valid_links = sanitize_batch_links(valid_page.as_deref(), links);
                             let count = valid_links.len();
                             let reply = if let Some(app) = self.app_handle.read().await.clone() {
                                 let batch = crate::models::IncomingBatchLinks {
-                                    page_url,
+                                    page_url: valid_page,
                                     page_title,
                                     links: valid_links,
                                     headers,
@@ -743,10 +763,32 @@ mod tests {
                 assert_eq!(page_url.as_deref(), Some("https://example.com/gallery"));
                 assert_eq!(page_title.as_deref(), Some("Gallery"));
                 assert!(headers.is_some());
-                let clean = sanitize_batch_links(links);
+                let clean = sanitize_batch_links(page_url.as_deref(), links);
                 assert_eq!(clean.len(), 1);
                 assert_eq!(clean[0].url, "https://example.com/a.zip");
                 assert_eq!(clean[0].filename.as_deref(), Some("a.zip"));
+
+                // BH-18: public pageUrl must drop internal/loopback/metadata links
+                let ssrf_links = vec![
+                    crate::models::BatchLinkEntry {
+                        url: "http://127.0.0.1:9200/snapshot.zip".to_string(),
+                        filename: None,
+                        label: None,
+                    },
+                    crate::models::BatchLinkEntry {
+                        url: "http://169.254.169.254/latest/meta-data/".to_string(),
+                        filename: None,
+                        label: None,
+                    },
+                    crate::models::BatchLinkEntry {
+                        url: "https://cdn.example.com/ok.pdf".to_string(),
+                        filename: Some("ok.pdf".to_string()),
+                        label: None,
+                    },
+                ];
+                let safe = sanitize_batch_links(Some("https://example.com/gallery"), ssrf_links);
+                assert_eq!(safe.len(), 1);
+                assert_eq!(safe[0].url, "https://cdn.example.com/ok.pdf");
             }
             other => panic!("unexpected variant: {:?}", other),
         }

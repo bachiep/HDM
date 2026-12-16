@@ -995,6 +995,35 @@ function sendDownloadToHdm({
   };
 }
 
+function filterBatchHeadersForTarget(headers, pageUrl, targetUrl) {
+  if (!headers || typeof headers !== "object") return {};
+  const sameRoot = sharesSameRootDomain(targetUrl, pageUrl);
+  const out = {};
+  for (const [k, v] of Object.entries(headers)) {
+    if (typeof v !== "string" || !v) continue;
+    const lc = k.toLowerCase();
+    if (
+      !sameRoot &&
+      (lc === "cookie" ||
+        lc === "cookie2" ||
+        lc === "authorization" ||
+        lc === "proxy-authorization")
+    ) {
+      continue;
+    }
+    if (!sameRoot && lc === "referer") {
+      try {
+        out[k] = new URL(v).origin + "/";
+      } catch {
+        // omit malformed referer
+      }
+      continue;
+    }
+    out[k] = v;
+  }
+  return out;
+}
+
 async function dispatchBatchLinksToHdm({ pageUrl, pageTitle, links }) {
   const cleanLinks = (Array.isArray(links) ? links : [])
     .filter((l) => l && isValidHttpUrl(l.url))
@@ -1010,7 +1039,15 @@ async function dispatchBatchLinksToHdm({ pageUrl, pageTitle, links }) {
   }
 
   const safePageUrl = isValidHttpUrl(pageUrl) ? pageUrl : cleanLinks[0].url;
-  const headers = await buildHeadersWithCookies(safePageUrl, safePageUrl);
+  let headers = await buildHeadersWithCookies(safePageUrl, safePageUrl);
+  // BH-15: if zero batch links share safePageUrl's registrable domain, never
+  // even transmit the page's session Cookie/Authorization over the WS bridge.
+  const anySameDomain = cleanLinks.some((l) =>
+    sharesSameRootDomain(l.url, safePageUrl)
+  );
+  if (!anySameDomain) {
+    headers = filterBatchHeadersForTarget(headers, safePageUrl, cleanLinks[0].url);
+  }
   const cleanTitle = String(pageTitle || "").slice(0, 180);
 
   if (ws && ws.readyState === WebSocket.OPEN && connectionState === "connected") {
@@ -2270,6 +2307,7 @@ if (typeof globalThis !== "undefined") {
     tryInterceptBrowserDownload,
     isBuiltInExcludedUrl,
     pingNativeHostRunning,
+    filterBatchHeadersForTarget,
     dispatchBatchLinksToHdm,
     setAltBypassUntil: (ts) => {
       altBypassUntil = ts;

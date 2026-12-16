@@ -3,12 +3,21 @@
 </p>
 
 <p align="center">
-  <strong>Hyper Download Manager (HDM) v3.2.0</strong> — A clean, instant, open-source multi-connection download manager, Pro Media Studio, and adaptive small-file transfer accelerator built with <strong>Rust</strong>, <strong>Tauri v2</strong>, and <strong>React + TypeScript</strong>.
+  <strong>Hyper Download Manager (HDM) v3.2.1</strong> — A clean, instant, open-source multi-connection download manager, Pro Media Studio, and adaptive small-file transfer accelerator built with <strong>Rust</strong>, <strong>Tauri v2</strong>, and <strong>React + TypeScript</strong>.
 </p>
 
 ---
 
-## Highlights (v3.2.0)
+## Highlights (v3.2.1)
+
+- **Security & Reliability Hardening (`v3.2.1` `/bughunter` Audit `BH-15`–`BH-21`)**:
+  - **Cross-Domain Batch Cookie Isolation (`BH-15`)**: `BatchImportModal.tsx` and `extension/background.js` strip `Cookie`/`Authorization` and trim `Referer` to origin for cross-domain links in `add_batch_links`, with PSL-aware shared-hosting isolation (`github.io`, `pages.dev`, `s3.amazonaws.com`, etc.).
+  - **Pre-Completion Windows Defender Gate (`BH-16`)**: `engine.rs` runs `auto_hash` and `scan_file_with_defender` under `"verifying"` status *before* transitioning to `"completed"` and scrubs sensitive headers on all completion branches; `StandaloneProgressWindow.tsx` ignores initial-mount `"completed"` snapshots for `openOnComplete`.
+  - **Bounded Streaming & Strict `206` Range Enforcement (`BH-17`)**: `zip_preview::fetch_range`, `engine::fetch_segment` (`64 B` key cap, `128 MiB` segment cap, mandatory HTTP `206` on `#EXT-X-BYTERANGE`), and `ytdlp::resolve_tikwm_fallback` (`512 KiB` cap) stream responses with strict byte caps to prevent OOM DoS.
+  - **SSRF Hardening Across Crawler, Batch WS & TikWM (`BH-18`)**: Rejects link-local/cloud-metadata/private-IP URLs in `grabber.rs` (`<base href>` + links), `ws_bridge.rs` (`sanitize_batch_links`), and `ytdlp.rs` (`resolve_tikwm_fallback`).
+  - **TikTok/Douyin Download Fallback Parity (`BH-19`)**: Wired `resolve_tikwm_fallback` into `resolve_adaptive_streams` and audio-only `run_media_download`.
+  - **Windows Shell Execution Guard & NTFS Rename Safety (`BH-20`)**: Expanded `is_dangerous_script_or_shortcut` with `.url`, `.settingcontent-ms`, `.library-ms`, `.searchconnector-ms`, `.inf`, `.scf`, `.chm`, `.xsl`; fixed NTFS case-only renames and protected paused adaptive `.hdm_` temp files in `rename_download_file`.
+  - **BiDi RLO Sanitization & RFC 8216 HLS Edge Cases (`BH-21`)**: Strips `U+202E` BiDi override characters in `zip_preview.rs` and `sanitize_filename`, tracks `#EXT-X-BYTERANGE` offsets per-URI, and preserves `init_crypto` for encrypted `#EXT-X-MAP` segments.
 
 - **1:1 IDM 6.43 + XGetter 1.8.11 Parity Upgrades**:
   - **Pure-Rust HLS `AES-128` (`#EXT-X-KEY`) & `#EXT-X-BYTERANGE` (`media_parser.rs`, `engine.rs`)**: FIPS-197 AES-128-CBC + PKCS#7 segment decryption with key rotation & IV parsing, byte-range `Range` fetches, and SSRF validation of key URIs.

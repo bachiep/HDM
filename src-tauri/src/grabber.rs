@@ -1,6 +1,9 @@
 //! HDM Site Grabber: crawls http(s) HTML pages and extracts downloadable resources.
 
-use crate::engine::{extract_filename_from_url, safe_redirect_policy, validate_url};
+use crate::engine::{
+    extract_filename_from_url, is_link_local_or_unspecified_url, safe_redirect_policy,
+    validate_subresource_url, validate_url,
+};
 use crate::media_parser::tokenize_tags;
 use crate::models::{GrabbedResource, GrabberRequest};
 use futures_util::StreamExt;
@@ -56,14 +59,16 @@ pub fn extract_from_html(base: &Url, html: &str) -> (Vec<GrabbedResource>, Vec<U
     let mut resources: Vec<GrabbedResource> = Vec::new();
     let mut pages: Vec<Url> = Vec::new();
 
-    // Honour <base href>
+    // Honour <base href> only when it satisfies cross-boundary SSRF rules
     let mut effective_base = base.clone();
     let tags = tokenize_tags(html);
     for t in &tags {
         if t.is("base") && !t.closing {
             if let Some(h) = t.attr_ci("href") {
                 if let Ok(b) = base.join(h) {
-                    effective_base = b;
+                    if validate_subresource_url(base, &b).is_ok() {
+                        effective_base = b;
+                    }
                 }
             }
             break;
@@ -95,6 +100,9 @@ pub fn extract_from_html(base: &Url, html: &str) -> (Vec<GrabbedResource>, Vec<U
             continue;
         };
         if resolved.scheme() != "http" && resolved.scheme() != "https" {
+            continue;
+        }
+        if validate_subresource_url(base, &resolved).is_err() {
             continue;
         }
         resolved.set_fragment(None);
@@ -173,6 +181,9 @@ async fn fetch_html(client: &Client, url: &Url) -> Result<Option<String>, String
 
 pub async fn scan_site(req: GrabberRequest) -> Result<Vec<GrabbedResource>, String> {
     let root = validate_url(&req.url)?;
+    if is_link_local_or_unspecified_url(&root) {
+        return Err("Blocked link-local or cloud metadata URL".to_string());
+    }
     let depth = req.depth.clamp(1, 2);
     let max_items = req.max_items.clamp(1, MAX_ITEMS_CAP);
     let ext_filter = normalize_extension_filter(&req.extensions);
@@ -378,6 +389,19 @@ mod tests {
         })
         .await
         .is_err());
+
+        // BH-18: public page <base href> & links targeting private/metadata IPs must be blocked
+        let pub_base = Url::parse("https://public.example/index.html").unwrap();
+        let hostile_html = r#"<html><head><base href="http://192.168.1.1/admin/"></head><body>
+            <a href="backup.zip">Admin</a>
+            <a href="http://169.254.169.254/latest/meta-data/">IMDS</a>
+            <a href="http://127.0.0.1:8080/dump.tar">Local</a>
+            <a href="https://cdn.public.example/good.pdf">Good</a>
+        </body></html>"#;
+        let (res, pages) = extract_from_html(&pub_base, hostile_html);
+        assert_eq!(res.len(), 2); // backup.zip resolves against original pub_base (hostile <base> ignored) + good.pdf
+        assert!(res.iter().all(|r| !r.url.contains("192.168.1.1") && !r.url.contains("169.254.169.254") && !r.url.contains("127.0.0.1")));
+        assert!(pages.is_empty());
 
         server.abort();
     }

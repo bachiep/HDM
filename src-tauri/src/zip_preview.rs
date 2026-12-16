@@ -1,7 +1,8 @@
 //! IDM-style Local & Remote (HTTP Range) `.zip` Archive Preview.
 
-use crate::engine::{build_header_map, validate_url, DownloadEngine};
+use crate::engine::{build_header_map, strip_bidi_and_controls, validate_url, DownloadEngine};
 use crate::models::{ZipPreviewEntry, ZipPreviewResult};
+use futures_util::StreamExt;
 use reqwest::header::{HeaderValue, RANGE};
 use std::collections::HashMap;
 use std::path::Path;
@@ -58,7 +59,7 @@ pub fn preview_local_zip(path: &Path) -> Result<ZipPreviewResult, String> {
                 )
             });
             entries.push(ZipPreviewEntry {
-                name: entry.name().to_string(),
+                name: strip_bidi_and_controls(entry.name()),
                 packed_size: entry.compressed_size(),
                 uncompressed_size: unpacked,
                 modified,
@@ -143,7 +144,7 @@ pub fn parse_central_directory(cd: &[u8]) -> Result<ZipPreviewResult, String> {
             }
         }
 
-        let name = String::from_utf8_lossy(&cd[name_start..name_end]).to_string();
+        let name = strip_bidi_and_controls(&String::from_utf8_lossy(&cd[name_start..name_end]));
         let is_dir = name.ends_with('/') || name.ends_with('\\');
 
         total_entries += 1;
@@ -216,14 +217,17 @@ async fn fetch_range(
         ));
     }
     let expected_cap = (end.saturating_sub(start) + 1) as usize;
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed reading ZIP range body: {}", e))?;
-    if bytes.len() > expected_cap + 64 {
-        return Err("Server returned oversized range payload".to_string());
+    let hard_cap = expected_cap.saturating_add(64);
+    let mut stream = resp.bytes_stream();
+    let mut out = Vec::with_capacity(expected_cap.min(65_536));
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|e| format!("Failed reading ZIP range body: {}", e))?;
+        if out.len().saturating_add(chunk.len()) > hard_cap {
+            return Err("Server returned oversized range payload".to_string());
+        }
+        out.extend_from_slice(&chunk);
     }
-    Ok(bytes.to_vec())
+    Ok(out)
 }
 
 /// Previews a remote `.zip` archive via HTTP Range requests (fetching only EoCD + Central Directory).
@@ -397,5 +401,53 @@ mod tests {
         assert_eq!(res.total_entries, 3);
         assert_eq!(res.total_unpacked_size, 18 + 256);
         assert!(res.entries.iter().any(|e| e.name == "data/test.bin"));
+    }
+
+    #[test]
+    fn test_bh21_zip_preview_strips_bidi_rlo() {
+        let buf = std::io::Cursor::new(Vec::new());
+        let mut zw = zip::ZipWriter::new(buf);
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("invoice_\u{202E}fdp.exe", opts).unwrap();
+        zw.write_all(b"MZ").unwrap();
+        let bytes = zw.finish().unwrap().into_inner();
+        let eocd_off = find_eocd(&bytes).unwrap();
+        let cd_size = read_u32_le(&bytes, eocd_off + 12).unwrap() as usize;
+        let cd_off = read_u32_le(&bytes, eocd_off + 16).unwrap() as usize;
+        let res = parse_central_directory(&bytes[cd_off..cd_off + cd_size]).unwrap();
+        assert_eq!(res.entries.len(), 1);
+        assert!(!res.entries[0].name.contains('\u{202E}'));
+        assert_eq!(res.entries[0].name, "invoice_fdp.exe");
+    }
+
+    #[tokio::test]
+    async fn test_bh17_fetch_range_rejects_oversized_stream() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let big = vec![b'A'; 4096];
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/4096\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    big.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&big).await;
+            }
+        });
+        let client = reqwest::Client::new();
+        let err = fetch_range(
+            &client,
+            &format!("http://{}/bomb.zip", addr),
+            &reqwest::header::HeaderMap::new(),
+            0,
+            9,
+        )
+        .await
+        .unwrap_err();
+        let _ = srv.await;
+        assert!(err.contains("oversized range payload"));
     }
 }

@@ -150,7 +150,7 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
     const prev = prevStatusRef.current;
     prevStatusRef.current = item.status;
 
-    if (prev !== "completed" && item.status === "completed") {
+    if (prev !== null && prev !== "completed" && item.status === "completed") {
       if (openOnComplete) {
         void openDownloadedFile(item.id);
       }

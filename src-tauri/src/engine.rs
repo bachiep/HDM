@@ -682,8 +682,27 @@ pub fn validate_url(raw: &str) -> Result<Url, String> {
     Ok(parsed)
 }
 
+/// Strips ASCII/Unicode control characters and Unicode BiDi override/isolate
+/// characters (CVE-style RLO `U+202E` spoofing) from untrusted display/file names.
+pub fn strip_bidi_and_controls(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{061C}'
+                        | '\u{FEFF}'
+                )
+        })
+        .collect()
+}
+
 /// Sanitizes a filename against path traversal (`..`, `/`, `\`), control chars,
-/// Windows forbidden characters, and Windows reserved device names.
+/// BiDi override characters, Windows forbidden characters, and reserved device names.
 pub fn sanitize_filename(raw: &str) -> String {
     // Take only the last path component across both `/` and `\` separators.
     let candidate = raw
@@ -692,9 +711,8 @@ pub fn sanitize_filename(raw: &str) -> String {
         .next()
         .unwrap_or("");
 
-    let mut cleaned: String = candidate
+    let mut cleaned: String = strip_bidi_and_controls(candidate)
         .chars()
-        .filter(|&c| !c.is_control())
         .map(|c| match c {
             '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
             _ => c,
@@ -1397,13 +1415,23 @@ fn resolve_unique_save_path(dir: &Path, filename: &str, existing_paths: &[String
     (fallback, fallback_path)
 }
 
+const MAX_HLS_KEY_BYTES: usize = 64;
+const MAX_SEGMENT_BYTES: usize = 128 * 1024 * 1024;
+
 async fn fetch_segment(
     client: &Client,
     url: &str,
     headers: &HeaderMap,
     byte_range: Option<(u64, u64)>,
+    max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
     let mut last_err = String::new();
+    let expected_cap = match byte_range {
+        Some((start, end)) if end >= start => {
+            ((end - start).saturating_add(1) as usize).min(max_bytes)
+        }
+        _ => max_bytes,
+    };
     for attempt in 0..=CHUNK_RETRY_LIMIT {
         let mut req_headers = headers.clone();
         if let Some((start, end)) = byte_range {
@@ -1412,10 +1440,45 @@ async fn fetch_segment(
             }
         }
         match client.get(url).headers(req_headers).send().await {
-            Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-                Ok(b) => return Ok(b.to_vec()),
-                Err(e) => last_err = format!("Segment body error: {}", e),
-            },
+            Ok(resp) if resp.status().is_success() => {
+                if byte_range.is_some() && resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+                    return Err(format!(
+                        "Expected HTTP 206 Partial Content for byte-range segment {}, got {}",
+                        url,
+                        resp.status()
+                    ));
+                }
+                let mut stream = resp.bytes_stream();
+                let mut out = Vec::with_capacity(expected_cap.min(64 * 1024));
+                let mut overflow = false;
+                let mut stream_err: Option<String> = None;
+                while let Some(chunk_res) = stream.next().await {
+                    match chunk_res {
+                        Ok(chunk) => {
+                            if out.len().saturating_add(chunk.len()) > expected_cap {
+                                overflow = true;
+                                break;
+                            }
+                            out.extend_from_slice(&chunk);
+                        }
+                        Err(e) => {
+                            stream_err = Some(format!("Segment body error: {}", e));
+                            break;
+                        }
+                    }
+                }
+                if overflow {
+                    return Err(format!(
+                        "Segment response exceeded {} byte cap for {}",
+                        expected_cap, url
+                    ));
+                }
+                if let Some(err) = stream_err {
+                    last_err = err;
+                } else {
+                    return Ok(out);
+                }
+            }
             Ok(resp) => last_err = format!("Segment HTTP {} for {}", resp.status(), url),
             Err(e) => last_err = format!("Segment request error: {}", e),
         }
@@ -2494,8 +2557,17 @@ impl DownloadEngine {
             (old_p, new_p)
         };
 
-        if new_path != old_path {
-            if new_path.exists() {
+        let old_is_adaptive_tmp = old_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.starts_with(".hdm_"))
+            .unwrap_or(false);
+        let same_ci = old_path
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&new_path.to_string_lossy());
+
+        if new_path != old_path && !old_is_adaptive_tmp {
+            if !same_ci && new_path.exists() {
                 return Err(format!("A file named '{}' already exists", safe_name));
             }
             if old_path.exists() {
@@ -2512,7 +2584,9 @@ impl DownloadEngine {
                 .find(|d| d.id == id)
                 .ok_or_else(|| "Download not found".to_string())?;
             item.filename = safe_name;
-            item.save_path = new_path.to_string_lossy().to_string();
+            if !old_is_adaptive_tmp {
+                item.save_path = new_path.to_string_lossy().to_string();
+            }
             item.category = categorize_filename(&item.filename);
             item.clone()
         };
@@ -2580,14 +2654,30 @@ impl DownloadEngine {
                         None => None,
                     };
 
+                    let (preserve_ts, scan_defender) = {
+                        let s = engine.settings.read().await;
+                        (s.preserve_server_timestamp, s.scan_with_defender)
+                    };
+                    let mtime = engine.server_mtimes.write().await.remove(&id);
+
                     if guard_err.is_none() {
                         if let Some((p, u)) = target_info.as_ref() {
                             apply_mark_of_the_web(Path::new(p), u);
+                            if preserve_ts {
+                                if let Some(ts) = mtime {
+                                    let pb = PathBuf::from(p);
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        apply_server_timestamp(&pb, ts);
+                                    })
+                                    .await;
+                                }
+                            }
                         }
                     }
 
-                    // Finished downloading! Run auto-hash if expected_hash is present.
-                    let auto_hash = {
+                    // Run auto-hash and optional Windows Defender scan BEFORE transitioning to
+                    // "completed" so auto-open (openOnComplete) never launches an unscanned file.
+                    let (auto_hash, needs_verifying) = {
                         let mut list = engine.downloads.write().await;
                         if let Some(item) = list.iter_mut().find(|d| d.id == id) {
                             item.speed_bytes_per_sec = 0;
@@ -2595,74 +2685,77 @@ impl DownloadEngine {
                                 item.status = "error".to_string();
                                 item.error = Some(msg.clone());
                                 item.eta_seconds = None;
-                                None
+                                (None, false)
                             } else {
                                 item.eta_seconds = Some(0);
-                                if item.expected_hash.is_some() {
-                                    item.status = "verifying".to_string();
+                                let ah = if item.expected_hash.is_some() {
                                     Some((item.save_path.clone(), item.expected_hash.clone()))
+                                } else {
+                                    None
+                                };
+                                let verifying = ah.is_some() || scan_defender;
+                                if verifying {
+                                    item.status = "verifying".to_string();
                                 } else {
                                     item.status = "completed".to_string();
                                     if let Some(ref mut hdrs) = item.headers {
                                         scrub_sensitive_headers(hdrs);
                                     }
-                                    None
                                 }
+                                (ah, verifying)
                             }
                         } else {
-                            None
+                            (None, false)
                         }
                     };
 
-                    if let Some((save_path, expected)) = auto_hash {
+                    if guard_err.is_none() && needs_verifying {
                         engine.emit_downloads().await;
-                        let hash_res =
-                            hasher::compute_file_hashes(Path::new(&save_path), expected.as_deref())
-                                .await;
+
+                        let mut hash_result: Option<Result<crate::models::HashResult, String>> = None;
+                        if let Some((save_path, expected)) = auto_hash {
+                            hash_result = Some(
+                                hasher::compute_file_hashes(
+                                    Path::new(&save_path),
+                                    expected.as_deref(),
+                                )
+                                .await,
+                            );
+                        }
+
+                        let defender_err: Option<String> = if scan_defender {
+                            if let Some((save_path, _)) = target_info.as_ref() {
+                                scan_file_with_defender(Path::new(save_path)).await.err()
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+
                         let mut list = engine.downloads.write().await;
                         if let Some(item) = list.iter_mut().find(|d| d.id == id) {
-                            match hash_res {
-                                Ok(hr) => {
-                                    item.sha256 = Some(hr.sha256);
-                                    item.md5 = Some(hr.md5);
-                                    item.hash_matched = hr.matched;
-                                    item.status = "completed".to_string();
-                                }
-                                Err(e) => {
-                                    item.status = "completed".to_string();
-                                    item.error = Some(format!("Hash verification failed: {}", e));
-                                }
-                            }
-                        }
-                    }
-
-                    // Server Last-Modified timestamp & optional Windows Defender scan
-                    if guard_err.is_none() {
-                        let (preserve_ts, scan_defender) = {
-                            let s = engine.settings.read().await;
-                            (s.preserve_server_timestamp, s.scan_with_defender)
-                        };
-                        let mtime = engine.server_mtimes.write().await.remove(&id);
-                        if let Some((save_path, _)) = target_info.as_ref() {
-                            if preserve_ts {
-                                if let Some(ts) = mtime {
-                                    let p = PathBuf::from(save_path);
-                                    let _ = tokio::task::spawn_blocking(move || {
-                                        apply_server_timestamp(&p, ts);
-                                    })
-                                    .await;
-                                }
-                            }
-                            if scan_defender {
-                                if let Err(threat_msg) =
-                                    scan_file_with_defender(Path::new(save_path)).await
-                                {
-                                    let mut list = engine.downloads.write().await;
-                                    if let Some(item) = list.iter_mut().find(|d| d.id == id) {
-                                        item.status = "error".to_string();
-                                        item.error = Some(threat_msg);
+                            if let Some(hr_res) = hash_result {
+                                match hr_res {
+                                    Ok(hr) => {
+                                        item.sha256 = Some(hr.sha256);
+                                        item.md5 = Some(hr.md5);
+                                        item.hash_matched = hr.matched;
+                                    }
+                                    Err(e) => {
+                                        item.error =
+                                            Some(format!("Hash verification failed: {}", e));
                                     }
                                 }
+                            }
+                            if let Some(threat_msg) = defender_err {
+                                item.status = "error".to_string();
+                                item.error = Some(threat_msg);
+                            } else {
+                                item.status = "completed".to_string();
+                            }
+                            if let Some(ref mut hdrs) = item.headers {
+                                scrub_sensitive_headers(hdrs);
                             }
                         }
                     }
@@ -3173,14 +3266,14 @@ impl DownloadEngine {
         let downloads_ref = Arc::clone(&self.downloads);
         let id_owned = id.to_string();
 
-        let outcome = ytdlp::run_ytdlp_download(
+        let outcome = match ytdlp::run_ytdlp_download(
             &url,
             &save_dir,
             desired_name.as_deref(),
             headers.as_ref(),
             speed_limit_kbps,
             &ytdlp_opts,
-            control_rx,
+            control_rx.clone(),
             move |upd| {
                 if let Ok(mut list) = downloads_ref.try_write() {
                     if let Some(item) = list.iter_mut().find(|d| d.id == id_owned) {
@@ -3217,7 +3310,30 @@ impl DownloadEngine {
                 }
             },
         )
-        .await?;
+        .await
+        {
+            Ok(out) => out,
+            Err(yt_err) => {
+                if ytdlp_opts.audio_only && ytdlp::is_tiktok_or_douyin_str(&url) {
+                    if let Some((audio_url, _title)) = ytdlp::resolve_tikwm_audio_url(&url).await {
+                        {
+                            let mut list = self.downloads.write().await;
+                            if let Some(item) = list.iter_mut().find(|d| d.id == id) {
+                                item.direct_url = Some(audio_url);
+                                item.chunks.clear();
+                                item.downloaded_size = 0;
+                                item.error = None;
+                                item.headers = None;
+                                item.status_detail =
+                                    Some("TikTok/Douyin audio fallback".to_string());
+                            }
+                        }
+                        return self.run_http_download(id, control_rx).await;
+                    }
+                }
+                return Err(yt_err);
+            }
+        };
 
         match outcome {
             YtdlpOutcome::Completed(verified) => {
@@ -3500,7 +3616,7 @@ impl DownloadEngine {
             tasks.push(media_parser::SegmentSpec {
                 url: init_url.clone(),
                 byte_range: plan.init_byte_range,
-                crypto: None,
+                crypto: plan.init_crypto.clone(),
             });
         }
         tasks.extend(plan.segment_specs.iter().cloned());
@@ -3632,7 +3748,8 @@ impl DownloadEngine {
                     } else {
                         &cross_site_hdrs
                     };
-                    let key_bytes = fetch_segment(&client, &k_str, hdrs, None).await?;
+                    let key_bytes =
+                        fetch_segment(&client, &k_str, hdrs, None, MAX_HLS_KEY_BYTES).await?;
                     if key_bytes.len() != 16 {
                         return Err(format!(
                             "Invalid AES-128 key length ({} bytes) from {}",
@@ -3663,8 +3780,14 @@ impl DownloadEngine {
                     };
                     async move {
                         let spec = &tasks[i];
-                        let raw = fetch_segment(&client, spec.url.as_str(), &hdrs, spec.byte_range)
-                            .await?;
+                        let raw = fetch_segment(
+                            &client,
+                            spec.url.as_str(),
+                            &hdrs,
+                            spec.byte_range,
+                            MAX_SEGMENT_BYTES,
+                        )
+                        .await?;
                         if let Some(c) = &spec.crypto {
                             let key = key_cache
                                 .get(c.key_url.as_str())
@@ -6824,6 +6947,91 @@ https://example.com/file2.iso
         assert_eq!(cleaned, 1);
         assert!(engine.get_downloads().await.is_empty());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_bh17_bh20_bh21_bidi_rename_and_bounded_segment_fetch() {
+        // BH-21: strip Unicode BiDi RLO (U+202E) spoofing
+        let spoofed = sanitize_filename("invoice_\u{202E}gpj.exe");
+        assert!(!spoofed.contains('\u{202E}'));
+        assert_eq!(spoofed, "invoice_gpj.exe");
+
+        // BH-20: Windows NTFS case-only rename & adaptive .hdm_ temp protection
+        let dir = std::env::temp_dir().join(format!("hdm_bh20_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_lower = dir.join("sample.txt");
+        std::fs::write(&file_lower, b"abc").unwrap();
+
+        let engine = DownloadEngine::new_for_test();
+        let item = engine
+            .add_download(AddDownloadRequest {
+                url: "http://127.0.0.1:9/sample.txt".to_string(),
+                filename: Some("sample.txt".to_string()),
+                save_dir: Some(dir.to_string_lossy().to_string()),
+                start_paused: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        {
+            let mut list = engine.downloads.write().await;
+            if let Some(it) = list.iter_mut().find(|d| d.id == item.id) {
+                it.status = "completed".to_string();
+                it.save_path = file_lower.to_string_lossy().to_string();
+            }
+        }
+        let case_renamed = engine
+            .rename_download_file(&item.id, "Sample.txt")
+            .await
+            .unwrap();
+        assert_eq!(case_renamed.filename, "Sample.txt");
+
+        // Paused adaptive download with .hdm_ temp save_path keeps save_path intact
+        let tmp_file = dir.join(".hdm_abc_video.tmp");
+        std::fs::write(&tmp_file, b"part").unwrap();
+        {
+            let mut list = engine.downloads.write().await;
+            if let Some(it) = list.iter_mut().find(|d| d.id == item.id) {
+                it.status = "paused".to_string();
+                it.save_path = tmp_file.to_string_lossy().to_string();
+            }
+        }
+        let adapt_renamed = engine
+            .rename_download_file(&item.id, "MyVideo.mp4")
+            .await
+            .unwrap();
+        assert_eq!(adapt_renamed.filename, "MyVideo.mp4");
+        assert!(adapt_renamed.save_path.ends_with(".hdm_abc_video.tmp"));
+        assert!(tmp_file.exists());
+
+        // BH-17: fetch_segment rejects HTTP 200 on byte-range & rejects oversized key
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            for _ in 0..2 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut req_buf = [0u8; 1024];
+                    let _ = sock.read(&mut req_buf).await;
+                    let body = vec![b'X'; 512];
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                    let _ = sock.shutdown().await;
+                }
+            }
+        });
+        let client = Client::new();
+        let url = format!("http://{}/seg.bin", addr);
+        let r1 = fetch_segment(&client, &url, &HeaderMap::new(), Some((0, 15)), 1024).await;
+        assert!(r1.is_err() && r1.unwrap_err().contains("206"));
+        let r2 = fetch_segment(&client, &url, &HeaderMap::new(), None, MAX_HLS_KEY_BYTES).await;
+        assert!(r2.is_err() && r2.unwrap_err().contains("exceeded"));
+        let _ = srv.await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

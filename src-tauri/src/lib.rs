@@ -769,6 +769,14 @@ pub fn is_dangerous_script_or_shortcut(path: &Path) -> bool {
                     | "reg"
                     | "cpl"
                     | "msc"
+                    | "url"
+                    | "settingcontent-ms"
+                    | "library-ms"
+                    | "searchconnector-ms"
+                    | "inf"
+                    | "scf"
+                    | "chm"
+                    | "xsl"
             )
         })
 }
@@ -1235,6 +1243,14 @@ mod tests {
             "fake.lnk",
             "screen.scr",
             "evil.js",
+            "phish.url",
+            "rce.settingcontent-ms",
+            "share.library-ms",
+            "search.searchconnector-ms",
+            "setup.inf",
+            "icon.scf",
+            "help.chm",
+            "style.xsl",
         ] {
             assert!(
                 is_dangerous_script_or_shortcut(Path::new(risky)),

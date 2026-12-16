@@ -258,6 +258,78 @@ export const BatchImportModal: React.FC<BatchImportModalProps> = ({
     }
   };
 
+const CCTLD_SECOND_LEVELS = new Set([
+  "co.uk", "org.uk", "ac.uk", "gov.uk", "com.vn", "net.vn", "org.vn", "edu.vn", "gov.vn",
+  "com.au", "net.au", "org.au", "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp",
+  "com.cn", "net.cn", "org.cn", "com.tw", "com.hk", "com.sg", "com.br", "com.mx",
+  "co.kr", "or.kr", "co.in", "net.in", "org.in", "co.nz", "co.za", "com.tr", "com.my",
+]);
+
+const SHARED_HOSTING_SUFFIXES = new Set([
+  "github.io", "githubusercontent.com", "pages.dev", "workers.dev", "vercel.app",
+  "netlify.app", "herokuapp.com", "firebaseapp.com", "web.app", "appspot.com",
+  "cloudfront.net", "amazonaws.com", "s3.amazonaws.com", "azurewebsites.net",
+  "blob.core.windows.net", "storage.googleapis.com", "googleusercontent.com",
+  "r2.dev", "fly.dev", "render.com", "onrender.com", "railway.app", "glitch.me",
+  "replit.dev", "blogspot.com", "wordpress.com", "tumblr.com", "neocities.org",
+]);
+
+function getRegistrableDomain(hostname: string): string {
+  const host = hostname.toLowerCase().replace(/\.$/, "");
+  if (!host || host === "localhost" || /^[\d.:[\]]+$/.test(host)) return host;
+  const parts = host.split(".").filter(Boolean);
+  if (parts.length <= 2) return host;
+  const last2 = `${parts[parts.length - 2]}.${parts[parts.length - 1]}`;
+  if (SHARED_HOSTING_SUFFIXES.has(last2) || CCTLD_SECOND_LEVELS.has(last2)) {
+    return parts.slice(-3).join(".");
+  }
+  return last2;
+}
+
+function buildSafeBatchHeaders(
+  incomingBatch: IncomingBatchLinks | null | undefined,
+  targetUrl: string
+): Record<string, string> | undefined {
+  const raw = incomingBatch?.headers;
+  if (!raw || Object.keys(raw).length === 0) return undefined;
+  let sameRoot = false;
+  if (incomingBatch?.pageUrl) {
+    try {
+      const pageHost = new URL(incomingBatch.pageUrl).hostname;
+      const targetHost = new URL(targetUrl).hostname;
+      sameRoot =
+        Boolean(pageHost) &&
+        getRegistrableDomain(pageHost) === getRegistrableDomain(targetHost);
+    } catch {
+      sameRoot = false;
+    }
+  }
+  const safe: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (!v) continue;
+    const lc = k.toLowerCase();
+    if (
+      !sameRoot &&
+      (lc === "cookie" ||
+        lc === "cookie2" ||
+        lc === "authorization" ||
+        lc === "proxy-authorization")
+    ) {
+      continue;
+    }
+    if (!sameRoot && lc === "referer") {
+      try {
+        safe[k] = new URL(v).origin + "/";
+      } catch {
+        // omit invalid referer
+      }
+      continue;
+    }
+    safe[k] = v;
+  }
+  return Object.keys(safe).length > 0 ? safe : undefined;
+}
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isChecklistMode) {
@@ -270,7 +342,7 @@ export const BatchImportModal: React.FC<BatchImportModalProps> = ({
           filename: item.filename?.trim() || undefined,
           saveDir: saveDir.trim() || undefined,
           connections,
-          headers: incomingBatch?.headers ?? undefined,
+          headers: buildSafeBatchHeaders(incomingBatch, item.url),
           useYtdlp: isMediaPlatformUrl(item.url) ? true : undefined,
         }));
         await onSubmitBatch(requests);

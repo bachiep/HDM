@@ -1172,11 +1172,56 @@ pub async fn resolve_adaptive_streams(
         .map_err(|e| format!("Failed to spawn yt-dlp: {}", e))?;
 
     if !output.status.success() {
+        if is_tiktok_or_douyin_url(&validated_url) {
+            if let Some(tk) = resolve_tikwm_fallback(&validated_url).await {
+                let use_sd = requested_fmt
+                    .map(str::trim)
+                    .is_some_and(|f| f.eq_ignore_ascii_case("best"));
+                let picked = if use_sd {
+                    tk.sd_url.or(tk.hd_url)
+                } else {
+                    tk.hd_url.or(tk.sd_url)
+                };
+                if let Some(direct_url) = picked {
+                    let clean_title = sanitize_filename(&tk.title);
+                    return Ok(Some(ResolvedAdaptiveStreams {
+                        title: clean_title.clone(),
+                        video: ResolvedStream {
+                            title: clean_title,
+                            ext: "mp4".to_string(),
+                            url: direct_url,
+                            filesize: None,
+                            headers: HashMap::new(),
+                        },
+                        audio: None,
+                    }));
+                }
+            }
+        }
         return Ok(None);
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_adaptive_streams_json(&stdout)
+    let parsed = parse_adaptive_streams_json(&stdout)?;
+    if parsed.is_none() && is_tiktok_or_douyin_url(&validated_url) {
+        if let Some(tk) = resolve_tikwm_fallback(&validated_url).await {
+            if let Some(direct_url) = tk.hd_url.or(tk.sd_url) {
+                let clean_title = sanitize_filename(&tk.title);
+                return Ok(Some(ResolvedAdaptiveStreams {
+                    title: clean_title.clone(),
+                    video: ResolvedStream {
+                        title: clean_title,
+                        ext: "mp4".to_string(),
+                        url: direct_url,
+                        filesize: None,
+                        headers: HashMap::new(),
+                    },
+                    audio: None,
+                }));
+            }
+        }
+    }
+    Ok(parsed)
 }
 
 pub fn apply_cookie_arg(cmd: &mut Command, cookie_source: Option<&str>) {
@@ -1293,6 +1338,22 @@ pub fn build_playlist_range_args(start: Option<u32>, end: Option<u32>) -> (u32, 
 }
 
 /// Resolves a video site URL (e.g., YouTube) to a direct HTTP(S) media stream via `yt-dlp --dump-single-json`.
+pub fn is_tiktok_or_douyin_str(raw: &str) -> bool {
+    url::Url::parse(raw.trim())
+        .map(|u| is_tiktok_or_douyin_url(&u))
+        .unwrap_or(false)
+}
+
+pub async fn resolve_tikwm_audio_url(raw: &str) -> Option<(String, String)> {
+    let parsed = validate_url(raw).ok()?;
+    if !is_tiktok_or_douyin_url(&parsed) {
+        return None;
+    }
+    let tk = resolve_tikwm_fallback(&parsed).await?;
+    let music = tk.music_url?;
+    Some((sanitize_filename(&tk.title), music))
+}
+
 fn is_tiktok_or_douyin_url(url: &url::Url) -> bool {
     let Some(host) = url.host_str() else {
         return false;
@@ -1330,12 +1391,25 @@ async fn resolve_tikwm_fallback(url: &url::Url) -> Option<TikwmFallback> {
     if !resp.status().is_success() {
         return None;
     }
-    let body = resp.text().await.ok()?;
-    let val: serde_json::Value = serde_json::from_str(&body).ok()?;
+    const MAX_TIKWM_JSON_BYTES: usize = 512 * 1024;
+    let mut stream = resp.bytes_stream();
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.ok()?;
+        if buf.len().saturating_add(chunk.len()) > MAX_TIKWM_JSON_BYTES {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let val: serde_json::Value = serde_json::from_slice(&buf).ok()?;
     let data = val.get("data")?;
     let pick_valid_url = |key: &str| -> Option<String> {
         let raw = data.get(key)?.as_str()?.trim();
         let parsed = validate_url(raw).ok()?;
+        crate::engine::validate_subresource_url(url, &parsed).ok()?;
+        if crate::engine::is_internal_or_private_url(&parsed) {
+            return None;
+        }
         Some(parsed.to_string())
     };
     let hd_url = pick_valid_url("hdplay");

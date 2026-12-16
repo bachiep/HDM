@@ -39,6 +39,7 @@ pub struct SegmentPlan {
     /// Suggested output extension without dot ("ts" | "mp4").
     pub ext: &'static str,
     pub init_byte_range: Option<(u64, u64)>,
+    pub init_crypto: Option<SegmentCrypto>,
     pub segment_specs: Vec<SegmentSpec>,
 }
 
@@ -51,6 +52,11 @@ impl SegmentPlan {
         }
         v.extend(self.segments.iter().cloned());
         let mut seen_keys = std::collections::HashSet::new();
+        if let Some(c) = &self.init_crypto {
+            if seen_keys.insert(c.key_url.as_str().to_string()) {
+                v.push(c.key_url.clone());
+            }
+        }
         for spec in &self.segment_specs {
             if let Some(c) = &spec.crypto {
                 if seen_keys.insert(c.key_url.as_str().to_string()) {
@@ -449,13 +455,14 @@ pub struct HlsVariant {
 pub struct HlsMediaPlaylist {
     pub init: Option<Url>,
     pub init_byte_range: Option<(u64, u64)>,
+    pub init_crypto: Option<SegmentCrypto>,
     pub segments: Vec<Url>,
     pub segment_specs: Vec<SegmentSpec>,
     pub unsupported_drm: Option<String>,
     pub ended: bool,
 }
 
-fn parse_hls_byterange(raw: &str, last_end: &mut Option<u64>) -> Option<(u64, u64)> {
+fn parse_hls_byterange_raw(raw: &str) -> Option<(u64, Option<u64>)> {
     let trimmed = raw.trim();
     let (len_str, off_str) = match trimmed.split_once('@') {
         Some((l, o)) => (l.trim(), Some(o.trim())),
@@ -465,12 +472,27 @@ fn parse_hls_byterange(raw: &str, last_end: &mut Option<u64>) -> Option<(u64, u6
     if len == 0 {
         return None;
     }
-    let start = match off_str {
-        Some(o) => o.parse::<u64>().ok()?,
-        None => last_end.unwrap_or(0),
+    let offset = match off_str {
+        Some(o) => Some(o.parse::<u64>().ok()?),
+        None => None,
+    };
+    Some((len, offset))
+}
+
+fn resolve_hls_byterange(
+    raw: (u64, Option<u64>),
+    last_end_for_uri: &mut Option<u64>,
+) -> Option<(u64, u64)> {
+    let (len, explicit_off) = raw;
+    if len == 0 {
+        return None;
+    }
+    let start = match explicit_off {
+        Some(o) => o,
+        None => last_end_for_uri.unwrap_or(0),
     };
     let end = start.checked_add(len - 1)?;
-    *last_end = start.checked_add(len);
+    *last_end_for_uri = start.checked_add(len);
     Some((start, end))
 }
 
@@ -541,12 +563,13 @@ pub fn parse_hls(base: &Url, text: &str) -> Result<HlsPlaylist, String> {
     let mut segment_specs: Vec<SegmentSpec> = Vec::new();
     let mut init: Option<Url> = None;
     let mut init_byte_range: Option<(u64, u64)> = None;
+    let mut init_crypto: Option<SegmentCrypto> = None;
     let mut unsupported_drm: Option<String> = None;
     let mut ended = false;
     let mut media_seq: u64 = 0;
     let mut current_key: Option<(Url, Option<[u8; 16]>)> = None;
-    let mut pending_byterange: Option<(u64, u64)> = None;
-    let mut last_byterange_end: Option<u64> = None;
+    let mut pending_byterange: Option<(u64, Option<u64>)> = None;
+    let mut last_byterange_end_by_uri: HashMap<String, u64> = HashMap::new();
     let mut pending_variant_bw: Option<u64> = None;
     let mut pending_segment = false;
 
@@ -565,17 +588,22 @@ pub fn parse_hls(base: &Url, text: &str) -> Result<HlsPlaylist, String> {
                 media_seq = seq;
             }
         } else if let Some(rest) = line.strip_prefix("#EXT-X-BYTERANGE:") {
-            pending_byterange = parse_hls_byterange(rest, &mut last_byterange_end);
+            pending_byterange = parse_hls_byterange_raw(rest);
         } else if line.starts_with("#EXTINF") {
             pending_segment = true;
         } else if let Some(rest) = line.strip_prefix("#EXT-X-MAP:") {
             let attrs = parse_attr_list(rest);
             if let Some(uri) = attrs.get("URI") {
                 init = base.join(uri).ok();
+                init_crypto = current_key.as_ref().map(|(key_url, explicit_iv)| SegmentCrypto {
+                    key_url: key_url.clone(),
+                    iv: explicit_iv.unwrap_or_else(|| sequence_to_iv(media_seq)),
+                });
             }
             if let Some(br) = attrs.get("BYTERANGE") {
                 let mut dummy_end = None;
-                init_byte_range = parse_hls_byterange(br, &mut dummy_end);
+                init_byte_range = parse_hls_byterange_raw(br)
+                    .and_then(|raw| resolve_hls_byterange(raw, &mut dummy_end));
             }
         } else if let Some(rest) = line.strip_prefix("#EXT-X-KEY:") {
             let attrs = parse_attr_list(rest);
@@ -623,7 +651,15 @@ pub fn parse_hls(base: &Url, text: &str) -> Result<HlsPlaylist, String> {
                     key_url: key_url.clone(),
                     iv: explicit_iv.unwrap_or_else(|| sequence_to_iv(seq)),
                 });
-                let byte_range = pending_byterange.take();
+                let byte_range = pending_byterange.take().and_then(|raw| {
+                    let key_uri = u.as_str().to_string();
+                    let mut last_end = last_byterange_end_by_uri.get(&key_uri).copied();
+                    let resolved = resolve_hls_byterange(raw, &mut last_end);
+                    if let Some(next_off) = last_end {
+                        last_byterange_end_by_uri.insert(key_uri, next_off);
+                    }
+                    resolved
+                });
                 segments.push(u.clone());
                 segment_specs.push(SegmentSpec {
                     url: u,
@@ -643,6 +679,7 @@ pub fn parse_hls(base: &Url, text: &str) -> Result<HlsPlaylist, String> {
     Ok(HlsPlaylist::Media(HlsMediaPlaylist {
         init,
         init_byte_range,
+        init_crypto,
         segments,
         segment_specs,
         unsupported_drm,
@@ -1125,6 +1162,7 @@ pub fn parse_dash(base: &Url, text: &str) -> Result<SegmentPlan, String> {
         segments,
         ext: "mp4",
         init_byte_range: None,
+        init_crypto: None,
         segment_specs,
     })
 }
@@ -1178,6 +1216,7 @@ pub fn plan_from_hls_media(pl: HlsMediaPlaylist) -> Result<SegmentPlan, String> 
         segments: pl.segments,
         ext,
         init_byte_range: pl.init_byte_range,
+        init_crypto: pl.init_crypto,
         segment_specs: pl.segment_specs,
     })
 }
@@ -1322,14 +1361,17 @@ mod tests {
         );
         assert_eq!(sequence_to_iv(42)[15], 42);
 
-        let hls = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:10\n#EXT-X-KEY:METHOD=AES-128,URI=\"keys/k1.bin\"\n#EXT-X-BYTERANGE:512@100\n#EXTINF:4,\nseg1.ts\n#EXT-X-KEY:METHOD=NONE\n#EXT-X-BYTERANGE:256\n#EXTINF:4,\nseg2.ts\n#EXT-X-ENDLIST\n";
+        let hls = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:10\n#EXT-X-KEY:METHOD=AES-128,URI=\"keys/k1.bin\"\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXT-X-BYTERANGE:512@100\n#EXTINF:4,\nseg.ts\n#EXT-X-KEY:METHOD=NONE\n#EXT-X-BYTERANGE:256\n#EXTINF:4,\nseg.ts\n#EXT-X-BYTERANGE:128\n#EXTINF:4,\nother.ts\n#EXT-X-ENDLIST\n";
         let HlsPlaylist::Media(m) = parse_hls(&base(), hls).unwrap() else {
             panic!();
         };
         let plan = plan_from_hls_media(m).unwrap();
-        assert_eq!(plan.segment_specs.len(), 2);
+        assert_eq!(plan.segment_specs.len(), 3);
         assert_eq!(plan.segment_specs[0].byte_range, Some((100, 611)));
         assert_eq!(plan.segment_specs[1].byte_range, Some((612, 867)));
+        // Different URI resets implicit byte-range start offset to 0 per RFC 8216 §4.3.2.2
+        assert_eq!(plan.segment_specs[2].byte_range, Some((0, 127)));
+        assert!(plan.init_crypto.is_some());
         let c0 = plan.segment_specs[0].crypto.as_ref().unwrap();
         assert_eq!(c0.key_url.as_str(), "https://cdn.example.com/video/keys/k1.bin");
         assert_eq!(c0.iv, sequence_to_iv(10));
