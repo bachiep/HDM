@@ -18,6 +18,7 @@ import type {
   ZipPreviewResult,
 } from "./types";
 import { getTranslator, normalizeLanguage } from "./i18n";
+import { playEventSound } from "./lib/sounds";
 import {
   extractFilenameFromUrl,
   formatSpeed,
@@ -50,6 +51,7 @@ import {
   openConfirmWindow,
   openDownloadedFile,
   openDownloadFolder,
+  openDropTargetWindow,
   openProgressWindow,
   parseImportFile,
   pauseAllDownloads,
@@ -323,9 +325,32 @@ export const App: React.FC = () => {
     [downloads]
   );
 
+  const prevStatusRef = useRef<Map<string, string>>(new Map());
+
   useEffect(() => {
     currentSpeedRef.current = aggregateSpeed;
   }, [aggregateSpeed]);
+
+  useEffect(() => {
+    const prev = prevStatusRef.current;
+    const next = new Map<string, string>();
+    let playedComplete = false;
+    let playedError = false;
+    for (const d of downloads) {
+      next.set(d.id, d.status);
+      const oldStatus = prev.get(d.id);
+      if (oldStatus && oldStatus !== d.status && (oldStatus === "downloading" || oldStatus === "verifying")) {
+        if (d.status === "completed" && !playedComplete) {
+          playedComplete = true;
+          playEventSound("complete");
+        } else if (d.status === "error" && !playedError) {
+          playedError = true;
+          playEventSound("error");
+        }
+      }
+    }
+    prevStatusRef.current = next;
+  }, [downloads]);
 
   const handleIncomingUrls = useCallback(async (urls: string[]) => {
     if (urls.length === 1) {
@@ -898,6 +923,7 @@ export const App: React.FC = () => {
         onImportFromFile={() => void handleImportFromFile()}
         onExportList={(fmt) => void handleExportList(fmt)}
         onOpenSiteGrabber={() => setGrabberModalOpen(true)}
+        onOpenDropTarget={() => void openDropTargetWindow()}
         onCleanupMissing={() => void handleCleanupMissing()}
         onOpenSettings={() => setSettingsModalOpen(true)}
         onResumeSelected={() => {

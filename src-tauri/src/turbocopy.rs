@@ -32,6 +32,9 @@ pub struct TurboCopyRequest {
     /// "overwrite", or "skip_existing".
     #[serde(default = "default_conflict")]
     pub conflict: String,
+    /// When true (and mode != "burst_tar"), deletes each source file after verified copy.
+    #[serde(default)]
+    pub move_files: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -67,6 +70,8 @@ pub struct TurboCopyJob {
     pub failed_samples: Vec<String>,
     #[serde(default)]
     pub eta_seconds: Option<u64>,
+    #[serde(default)]
+    pub move_files: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,6 +100,7 @@ struct FileEntry {
 
 enum BufferedPayload {
     InMemory {
+        src_path: PathBuf,
         rel_path: PathBuf,
         dst_path: PathBuf,
         data: Vec<u8>,
@@ -673,6 +679,7 @@ fn run_copy_plan(
     plan: CopyPlan,
     mode: &str,
     verify_hash: bool,
+    move_files: bool,
     reader_threads: usize,
     writer_threads: usize,
     counters: Arc<LiveCounters>,
@@ -772,6 +779,7 @@ fn run_copy_plan(
                                 None
                             };
                             BufferedPayload::InMemory {
+                                src_path: file_entry.src_path,
                                 rel_path: file_entry.rel_path,
                                 dst_path: file_entry.dst_path,
                                 data,
@@ -975,6 +983,7 @@ fn run_copy_plan(
 
                     let res: FileResult = match payload {
                         BufferedPayload::InMemory {
+                            src_path,
                             rel_path,
                             dst_path,
                             data,
@@ -1012,6 +1021,9 @@ fn run_copy_plan(
                                         Ok(v) => {
                                             if v {
                                                 cnt.verified_count.fetch_add(1, Ordering::Relaxed);
+                                            }
+                                            if move_files {
+                                                let _ = fs::remove_file(&src_path);
                                             }
                                             cnt.copied_bytes
                                                 .fetch_add(data.len() as u64, Ordering::Relaxed);
@@ -1087,6 +1099,9 @@ fn run_copy_plan(
                                         return Err((format!("{}: hash verification mismatch", label), false));
                                     }
                                     cnt.verified_count.fetch_add(1, Ordering::Relaxed);
+                                }
+                                if move_files {
+                                    let _ = fs::remove_file(&src_path);
                                 }
                                 cnt.copied_files.fetch_add(1, Ordering::Relaxed);
                                 Ok(())
@@ -1201,6 +1216,7 @@ fn execute_turbocopy_pipeline(
         plan,
         mode,
         verify_hash,
+        false,
         reader_threads,
         writer_threads,
         counters,
@@ -1219,6 +1235,7 @@ fn execute_turbocopy_pipeline(
 pub struct TurboCopyManager {
     jobs: Arc<RwLock<Vec<TurboCopyJob>>>,
     cancels: Arc<Mutex<std::collections::HashMap<String, Arc<AtomicBool>>>>,
+    pauses: Arc<Mutex<std::collections::HashMap<String, Arc<AtomicBool>>>>,
     app_handle: Arc<RwLock<Option<AppHandle>>>,
 }
 
@@ -1227,6 +1244,7 @@ impl TurboCopyManager {
         Arc::new(Self {
             jobs: Arc::new(RwLock::new(Vec::new())),
             cancels: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            pauses: Arc::new(Mutex::new(std::collections::HashMap::new())),
             app_handle: Arc::new(RwLock::new(None)),
         })
     }
@@ -1246,6 +1264,51 @@ impl TurboCopyManager {
 
     pub async fn get_jobs(&self) -> Vec<TurboCopyJob> {
         self.jobs.read().await.clone()
+    }
+
+    pub async fn pause_job(&self, id: &str) -> Result<(), String> {
+        let flag = { self.pauses.lock().unwrap().get(id).cloned() };
+        if let Some(f) = flag {
+            f.store(true, Ordering::Relaxed);
+        }
+        let mut jobs = self.jobs.write().await;
+        let job = jobs
+            .iter_mut()
+            .find(|j| j.id == id)
+            .ok_or_else(|| format!("TurboCopy job '{}' not found", id))?;
+        if job.status == "scanning" || job.status == "copying" || job.status == "verifying" {
+            job.status = "paused".to_string();
+            job.speed_bytes_per_sec = 0;
+            job.files_per_sec = 0.0;
+            job.eta_seconds = None;
+        }
+        drop(jobs);
+        self.emit_jobs().await;
+        Ok(())
+    }
+
+    pub async fn resume_job(self: &Arc<Self>, id: &str) -> Result<TurboCopyJob, String> {
+        let job = {
+            let mut jobs = self.jobs.write().await;
+            let idx = jobs
+                .iter()
+                .position(|j| j.id == id)
+                .ok_or_else(|| format!("TurboCopy job '{}' not found", id))?;
+            if jobs[idx].status != "paused" {
+                return Err("Only paused TurboCopy jobs can be resumed".to_string());
+            }
+            jobs.remove(idx)
+        };
+        self.emit_jobs().await;
+        self.start_job(TurboCopyRequest {
+            source_dir: job.source_dir,
+            dest_dir: job.dest_dir,
+            mode: job.mode,
+            verify_hash: job.verify_hash,
+            conflict: "skip_same".to_string(),
+            move_files: job.move_files,
+        })
+        .await
     }
 
     pub async fn cancel_job(&self, id: &str) -> Result<(), String> {
@@ -1298,6 +1361,7 @@ impl TurboCopyManager {
 
         let mode = normalize_mode(&req.mode);
         let conflict = normalize_conflict(&req.conflict);
+        let move_files = req.move_files && mode != "burst_tar";
         let (reader_threads, writer_threads) = resolve_thread_counts(&mode, &dst);
 
         let job = self
@@ -1307,6 +1371,7 @@ impl TurboCopyManager {
                 &mode,
                 &conflict,
                 req.verify_hash,
+                move_files,
                 reader_threads,
                 writer_threads,
             )
@@ -1320,6 +1385,7 @@ impl TurboCopyManager {
             dst,
             mode,
             req.verify_hash,
+            move_files,
             reader_threads,
             writer_threads,
             move || plan_folder_copy(&plan_src, &plan_dst, &plan_conflict),
@@ -1335,6 +1401,7 @@ impl TurboCopyManager {
         mode: &str,
         conflict: &str,
         verify_hash: bool,
+        move_files: bool,
         reader_threads: usize,
         writer_threads: usize,
     ) -> TurboCopyJob {
@@ -1348,6 +1415,7 @@ impl TurboCopyManager {
             reader_threads,
             writer_threads,
             verify_hash,
+            move_files,
             created_at: Utc::now().to_rfc3339(),
             conflict: conflict.to_string(),
             ..Default::default()
@@ -1357,6 +1425,10 @@ impl TurboCopyManager {
             list.insert(0, job.clone());
         }
         self.cancels
+            .lock()
+            .unwrap()
+            .insert(id.clone(), Arc::new(AtomicBool::new(false)));
+        self.pauses
             .lock()
             .unwrap()
             .insert(id, Arc::new(AtomicBool::new(false)));
@@ -1373,6 +1445,7 @@ impl TurboCopyManager {
         dest_dir: PathBuf,
         mode: String,
         verify_hash: bool,
+        move_files: bool,
         reader_threads: usize,
         writer_threads: usize,
         plan_fn: F,
@@ -1383,6 +1456,13 @@ impl TurboCopyManager {
         tokio::spawn(async move {
             let cancel_flag = manager
                 .cancels
+                .lock()
+                .unwrap()
+                .get(&job_id)
+                .cloned()
+                .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+            let pause_flag = manager
+                .pauses
                 .lock()
                 .unwrap()
                 .get(&job_id)
@@ -1442,13 +1522,14 @@ impl TurboCopyManager {
             let poll_cnt = Arc::clone(&counters);
             let poll_fail = Arc::clone(&failures);
             let poll_cancel = Arc::clone(&cancel_flag);
+            let poll_pause = Arc::clone(&pause_flag);
             let poll_done = Arc::clone(&done_flag);
             let poller = tokio::spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_millis(150));
                 let mut window: VecDeque<(Instant, u64)> = VecDeque::new();
                 while !poll_done.load(Ordering::Relaxed) {
                     tick.tick().await;
-                    if poll_cancel.load(Ordering::Relaxed) {
+                    if poll_cancel.load(Ordering::Relaxed) || poll_pause.load(Ordering::Relaxed) {
                         poll_cnt.cancelled.store(true, Ordering::Relaxed);
                     }
                     let now = Instant::now();
@@ -1501,6 +1582,7 @@ impl TurboCopyManager {
                     plan,
                     &mode,
                     verify_hash,
+                    move_files,
                     reader_threads,
                     writer_threads,
                     run_cnt,
@@ -1512,6 +1594,7 @@ impl TurboCopyManager {
             done_flag.store(true, Ordering::Relaxed);
             let _ = poller.await;
             manager.cancels.lock().unwrap().remove(&job_id);
+            manager.pauses.lock().unwrap().remove(&job_id);
 
             let elapsed = started.elapsed().as_secs_f64().max(0.001);
             let cf = counters.copied_files.load(Ordering::Relaxed);
@@ -1531,7 +1614,9 @@ impl TurboCopyManager {
                     j.files_per_sec = (cf as f64) / elapsed;
                     j.eta_seconds = None;
 
-                    if counters.cancelled.load(Ordering::Relaxed) || cancel_flag.load(Ordering::Relaxed) {
+                    if pause_flag.load(Ordering::Relaxed) {
+                        j.status = "paused".to_string();
+                    } else if counters.cancelled.load(Ordering::Relaxed) || cancel_flag.load(Ordering::Relaxed) {
                         j.status = "cancelled".to_string();
                     } else {
                         match run_res {
@@ -1664,6 +1749,7 @@ impl TurboCopyManager {
                     mode: "auto".to_string(),
                     verify_hash: false,
                     conflict: default_conflict(),
+                    move_files: false,
                 })
                 .await;
         }
@@ -1681,6 +1767,7 @@ impl TurboCopyManager {
                 &mode,
                 &conflict,
                 false,
+                false,
                 reader_threads,
                 writer_threads,
             )
@@ -1692,6 +1779,7 @@ impl TurboCopyManager {
             job.id.clone(),
             dst_root,
             mode,
+            false,
             false,
             reader_threads,
             writer_threads,
@@ -2200,6 +2288,7 @@ mod tests {
             mode: "auto".to_string(),
             verify_hash: false,
             conflict: conflict.to_string(),
+            move_files: false,
         };
 
         let j1 = mgr.start_job(req("skip_same")).await.unwrap();
@@ -2259,6 +2348,7 @@ mod tests {
                 mode: "ssd".to_string(),
                 verify_hash: false,
                 conflict: "overwrite".to_string(),
+                move_files: false,
             })
             .await
             .unwrap();
@@ -2307,6 +2397,78 @@ mod tests {
         let r2 = wait_job_done(&mgr, &again.id).await;
         assert_eq!(r2.copied_files, 0);
         assert_eq!(r2.skipped_files, 120);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn test_v43_turbocopy_move_files_and_pause_resume() {
+        let base = std::env::temp_dir().join(format!("hdm_v43_move_{}", Uuid::new_v4()));
+        let src = base.join("src");
+        let dst = base.join("dst");
+        fs::create_dir_all(&src).unwrap();
+        for i in 0..24 {
+            fs::write(src.join(format!("m{:02}.bin", i)), vec![(i + 1) as u8; 4096]).unwrap();
+        }
+        let mgr = TurboCopyManager::new();
+        let job = mgr
+            .start_job(TurboCopyRequest {
+                source_dir: src.to_string_lossy().to_string(),
+                dest_dir: dst.to_string_lossy().to_string(),
+                mode: "ssd".to_string(),
+                verify_hash: true,
+                conflict: "overwrite".to_string(),
+                move_files: true,
+            })
+            .await
+            .unwrap();
+        let r = wait_job_done(&mgr, &job.id).await;
+        assert_eq!(r.status, "completed", "{:?}", r.error);
+        assert_eq!(r.copied_files, 24);
+        assert_eq!(r.verified_count, 24);
+        // Move mode must remove source files after verified copy
+        for i in 0..24 {
+            assert!(!src.join(format!("m{:02}.bin", i)).exists());
+            assert!(dst.join(format!("m{:02}.bin", i)).exists());
+        }
+
+        // Pause & Resume flow: pause a copying job, then resume skips already copied files
+        let src2 = base.join("src2");
+        let dst2 = base.join("dst2");
+        fs::create_dir_all(&src2).unwrap();
+        for i in 0..60 {
+            fs::write(src2.join(format!("p{:02}.bin", i)), vec![(i + 3) as u8; 8192]).unwrap();
+        }
+        let j2 = mgr
+            .start_job(TurboCopyRequest {
+                source_dir: src2.to_string_lossy().to_string(),
+                dest_dir: dst2.to_string_lossy().to_string(),
+                mode: "auto".to_string(),
+                verify_hash: false,
+                conflict: "skip_same".to_string(),
+                move_files: false,
+            })
+            .await
+            .unwrap();
+        let _ = mgr.pause_job(&j2.id).await;
+        let mut paused_snap = None;
+        for _ in 0..400 {
+            if let Some(j) = mgr.get_jobs().await.into_iter().find(|x| x.id == j2.id) {
+                if matches!(j.status.as_str(), "paused" | "completed" | "error" | "cancelled") {
+                    paused_snap = Some(j);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let paused_snap = paused_snap.expect("turbocopy j2 did not pause or finish");
+        if paused_snap.status == "paused" {
+            let resumed = mgr.resume_job(&j2.id).await.unwrap();
+            let done2 = wait_job_done(&mgr, &resumed.id).await;
+            assert_eq!(done2.status, "completed", "{:?}", done2.error);
+        }
+        for i in 0..60 {
+            assert!(dst2.join(format!("p{:02}.bin", i)).exists());
+        }
         let _ = fs::remove_dir_all(&base);
     }
 }

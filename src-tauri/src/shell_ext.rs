@@ -28,6 +28,90 @@ where
     parse_flag_arg(args, "--turbocopy-paste")
 }
 
+/// Parsed IDM-compatible CLI command (`/d URL [/p path] [/f file] [/a] [/n] [/s]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdmCliCommand {
+    pub url: Option<String>,
+    pub save_dir: Option<String>,
+    pub filename: Option<String>,
+    pub add_only: bool,
+    pub silent: bool,
+    pub start_queue: bool,
+}
+
+/// Parses IDM-compatible CLI flags (`/d`, `/p`, `/f`, `/a`, `/n`, `/s`).
+pub fn parse_idm_cli_args<I, S>(args: I) -> Option<IdmCliCommand>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let list: Vec<String> = args.into_iter().skip(1).map(|s| s.as_ref().to_string()).collect();
+    let mut cmd = IdmCliCommand {
+        url: None,
+        save_dir: None,
+        filename: None,
+        add_only: false,
+        silent: false,
+        start_queue: false,
+    };
+    let mut i = 0;
+    let mut matched = false;
+    while i < list.len() {
+        let a = list[i].trim();
+        let lower = a.to_ascii_lowercase();
+        match lower.as_str() {
+            "/d" | "--url" => {
+                if let Some(val) = list.get(i + 1) {
+                    let v = val.trim().trim_matches('"').to_string();
+                    if !v.is_empty() {
+                        cmd.url = Some(v);
+                        matched = true;
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            "/p" | "--save-dir" => {
+                if let Some(val) = list.get(i + 1) {
+                    let v = val.trim().trim_matches('"').to_string();
+                    if !v.is_empty() {
+                        cmd.save_dir = Some(v);
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            "/f" | "--filename" => {
+                if let Some(val) = list.get(i + 1) {
+                    let v = val.trim().trim_matches('"').to_string();
+                    if !v.is_empty() {
+                        cmd.filename = Some(v);
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            "/a" => {
+                cmd.add_only = true;
+            }
+            "/n" => {
+                cmd.silent = true;
+            }
+            "/s" => {
+                cmd.start_queue = true;
+                matched = true;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if matched {
+        Some(cmd)
+    } else {
+        None
+    }
+}
+
 /// Extracts an existing `.ef2` (IDM Export File) path passed as a positional CLI argument
 /// (e.g. when the user double-clicks a `.ef2` file associated with HDM in Windows Explorer).
 pub fn parse_ef2_cli_arg<I, S>(args: I) -> Option<String>
@@ -329,5 +413,30 @@ mod tests {
         let _ = std::process::Command::new("reg")
             .args(["delete", &format!(r"HKCU\Software\HDMTest_{}", id), "/f"])
             .output();
+    }
+
+    #[test]
+    fn test_v43_parse_idm_cli_args() {
+        let cmd = parse_idm_cli_args([
+            "hdm.exe",
+            "/n",
+            "/a",
+            "/d",
+            "https://example.com/archive.zip",
+            "/p",
+            "D:\\Downloads",
+            "/f",
+            "custom.zip",
+            "/s",
+        ])
+        .expect("must parse IDM CLI flags");
+        assert_eq!(cmd.url.as_deref(), Some("https://example.com/archive.zip"));
+        assert_eq!(cmd.save_dir.as_deref(), Some("D:\\Downloads"));
+        assert_eq!(cmd.filename.as_deref(), Some("custom.zip"));
+        assert!(cmd.add_only);
+        assert!(cmd.silent);
+        assert!(cmd.start_queue);
+
+        assert!(parse_idm_cli_args(["hdm.exe", "--background"]).is_none());
     }
 }

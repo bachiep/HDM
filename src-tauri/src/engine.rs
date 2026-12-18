@@ -1523,6 +1523,7 @@ pub struct DownloadEngine {
     probe_cache: Arc<std::sync::Mutex<HashMap<String, (Instant, ProbeInfo)>>>,
     prefetch_slots: Arc<Mutex<HashMap<String, PrefetchSlot>>>,
     quota_state: Arc<Mutex<QuotaState>>,
+    site_logins: Arc<RwLock<Vec<crate::site_logins::SiteLoginRecord>>>,
     persist_to_disk: bool,
 }
 
@@ -1595,6 +1596,9 @@ pub fn sanitize_queue_and_host_settings(s: &mut AppSettings) {
         }
         q.name = name;
         q.max_concurrent = q.max_concurrent.min(32);
+        if q.sync_enabled && q.sync_interval_mins == 0 {
+            q.sync_interval_mins = 15;
+        }
         queues.push(q);
     }
     if !seen.contains("main") {
@@ -1603,6 +1607,8 @@ pub fn sanitize_queue_and_host_settings(s: &mut AppSettings) {
             crate::models::QueueConfig {
                 name: "main".to_string(),
                 max_concurrent: 0,
+                sync_enabled: false,
+                sync_interval_mins: 60,
             },
         );
     }
@@ -1688,6 +1694,7 @@ impl DownloadEngine {
             probe_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             prefetch_slots: Arc::new(Mutex::new(HashMap::new())),
             quota_state: Arc::new(Mutex::new(QuotaState::default())),
+            site_logins: Arc::new(RwLock::new(crate::site_logins::load_records())),
             persist_to_disk: true,
         })
     }
@@ -1717,6 +1724,7 @@ impl DownloadEngine {
             probe_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             prefetch_slots: Arc::new(Mutex::new(HashMap::new())),
             quota_state: Arc::new(Mutex::new(QuotaState::default())),
+            site_logins: Arc::new(RwLock::new(Vec::new())),
             persist_to_disk: false,
         })
     }
@@ -1731,15 +1739,25 @@ impl DownloadEngine {
     async fn headers_with_auth(
         &self,
         id: &str,
+        url: &str,
         base: Option<&HashMap<String, String>>,
     ) -> Option<HashMap<String, String>> {
-        let auth = self.ephemeral_auth.read().await.get(id).cloned();
+        let ephemeral = self.ephemeral_auth.read().await.get(id).cloned();
+        let auth = match ephemeral {
+            Some(a) => Some(a),
+            None => {
+                let records = self.site_logins.read().await;
+                crate::site_logins::match_basic_auth_for_url(&records, url)
+            }
+        };
         match (base, auth) {
             (Some(b), None) => Some(b.clone()),
             (None, None) => None,
             (maybe_b, Some(auth_val)) => {
                 let mut merged = maybe_b.cloned().unwrap_or_default();
-                merged.insert("Authorization".to_string(), auth_val);
+                if !merged.keys().any(|k| k.eq_ignore_ascii_case("authorization")) {
+                    merged.insert("Authorization".to_string(), auth_val);
+                }
                 Some(merged)
             }
         }
@@ -1808,6 +1826,7 @@ impl DownloadEngine {
         // Periodic 250ms emitter + speed/ETA calculator while any download is active.
         let engine = Arc::clone(self);
         engine.start_scheduler();
+        engine.start_sync_queues_loop();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(250));
             let mut ticks_since_save = 0u32;
@@ -4186,6 +4205,119 @@ impl DownloadEngine {
         self.emit_scheduler_event("window-closed", "").await;
     }
 
+    pub async fn reload_site_logins(&self) {
+        let recs = tokio::task::spawn_blocking(crate::site_logins::load_records)
+            .await
+            .unwrap_or_default();
+        *self.site_logins.write().await = recs;
+    }
+
+    /// Checks completed items in a Synchronization Queue (`sync_enabled == true`):
+    /// if the server's `Content-Length` or `Last-Modified` changed, resets and re-queues them.
+    pub async fn sync_queue_once(self: &Arc<Self>, queue_name: &str) -> usize {
+        let candidates: Vec<(String, String, Option<HashMap<String, String>>, Option<u64>, String)> = {
+            let list = self.downloads.read().await;
+            list.iter()
+                .filter(|d| {
+                    d.status == "completed"
+                        && !d.is_media
+                        && d.queue_name.eq_ignore_ascii_case(queue_name)
+                })
+                .map(|d| (d.id.clone(), d.url.clone(), d.headers.clone(), d.total_size, d.save_path.clone()))
+                .collect()
+        };
+        if candidates.is_empty() {
+            return 0;
+        }
+        let client = self.http_client();
+        let mut changed_ids = Vec::new();
+        for (id, url, base_hdrs, prev_len, save_path) in candidates {
+            let hdrs = self.headers_with_auth(&id, &url, base_hdrs.as_ref()).await;
+            let hdr_map = build_header_map(hdrs.as_ref());
+            let Ok(resp) = tokio::time::timeout(
+                Duration::from_secs(12),
+                client.head(&url).headers(hdr_map).send(),
+            )
+            .await
+            else {
+                continue;
+            };
+            let Ok(resp) = resp else { continue };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let remote_len = resp
+                .headers()
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok());
+            let remote_mtime = resp
+                .headers()
+                .get(LAST_MODIFIED)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_http_last_modified);
+
+            let size_changed = matches!((prev_len, remote_len), (Some(a), Some(b)) if a != b);
+            let mtime_changed = match (std::fs::metadata(&save_path).and_then(|m| m.modified()).ok(), remote_mtime) {
+                (Some(local_mt), Some(rmt)) => rmt > local_mt + Duration::from_secs(2),
+                _ => false,
+            };
+            if size_changed || mtime_changed {
+                changed_ids.push(id);
+            }
+        }
+        if changed_ids.is_empty() {
+            return 0;
+        }
+        let count = changed_ids.len();
+        {
+            let mut list = self.downloads.write().await;
+            for item in list.iter_mut() {
+                if changed_ids.contains(&item.id) {
+                    item.status = "queued".to_string();
+                    item.downloaded_size = 0;
+                    item.chunks.clear();
+                    item.error = None;
+                    item.sha256 = None;
+                    item.md5 = None;
+                    item.hash_matched = None;
+                }
+            }
+        }
+        self.persist_downloads().await;
+        self.emit_downloads().await;
+        self.schedule_queue().await;
+        count
+    }
+
+    pub fn start_sync_queues_loop(self: &Arc<Self>) {
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(60));
+            let mut last_run: HashMap<String, Instant> = HashMap::new();
+            loop {
+                tick.tick().await;
+                let sync_queues = {
+                    let s = engine.settings.read().await;
+                    s.queues
+                        .iter()
+                        .filter(|q| q.sync_enabled)
+                        .map(|q| (q.name.clone(), q.sync_interval_mins.max(1)))
+                        .collect::<Vec<_>>()
+                };
+                for (qname, mins) in sync_queues {
+                    let due = last_run
+                        .get(&qname)
+                        .map_or(true, |t| t.elapsed() >= Duration::from_secs(u64::from(mins) * 60));
+                    if due {
+                        last_run.insert(qname.clone(), Instant::now());
+                        let _ = engine.sync_queue_once(&qname).await;
+                    }
+                }
+            }
+        });
+    }
+
     pub fn start_scheduler(self: &Arc<Self>) {
         let engine = Arc::clone(self);
         tokio::spawn(async move {
@@ -4695,7 +4827,7 @@ impl DownloadEngine {
         }
 
         let effective_headers = self
-            .headers_with_auth(id, item_snapshot.headers.as_ref())
+            .headers_with_auth(id, &effective_url, item_snapshot.headers.as_ref())
             .await;
 
         let (save_path, total_size, resumable, chunks) = if is_resuming {
@@ -7218,7 +7350,7 @@ https://example.com/file2.iso
         assert!(!json.contains("YWxpY2U"));
 
         // Ephemeral auth map holds it in memory for the HTTP worker
-        let hdrs = engine.headers_with_auth(&item.id, item.headers.as_ref()).await.unwrap();
+        let hdrs = engine.headers_with_auth(&item.id, &item.url, item.headers.as_ref()).await.unwrap();
         assert_eq!(
             hdrs.get("Authorization").map(String::as_str),
             Some("Basic YWxpY2U6czNjcjN0")
@@ -8421,6 +8553,8 @@ https://example.com/file2.iso
             s.queues.push(crate::models::QueueConfig {
                 name: "Night Sync".to_string(),
                 max_concurrent: 1,
+                sync_enabled: false,
+                sync_interval_mins: 60,
             });
             sanitize_queue_and_host_settings(&mut s);
         }

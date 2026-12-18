@@ -26,6 +26,7 @@ interface ToolbarProps {
   onImportFromFile: () => void;
   onExportList: (format: "txt" | "ef2") => void;
   onOpenSiteGrabber: () => void;
+  onOpenDropTarget?: () => void;
   onOpenSettings: () => void;
   onResumeSelected: () => void;
   onPauseSelected: () => void;
@@ -61,6 +62,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   onImportFromFile,
   onExportList,
   onOpenSiteGrabber,
+  onOpenDropTarget,
   onOpenSettings,
   onResumeSelected,
   onPauseSelected,
@@ -248,6 +250,11 @@ export const Toolbar: React.FC<ToolbarProps> = ({
               <button type="button" onClick={() => runAndClose(onOpenSiteGrabber)}>
                 {t("siteGrabber")}
               </button>
+              {onOpenDropTarget && (
+                <button type="button" onClick={() => runAndClose(onOpenDropTarget)}>
+                  {t("openDropTarget")}
+                </button>
+              )}
             </div>
           )}
         </div>

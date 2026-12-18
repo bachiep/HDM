@@ -35,6 +35,19 @@ export const SiteGrabberModal: React.FC<SiteGrabberModalProps> = ({
   const [depth, setDepth] = useState<number>(1);
   const [preset, setPreset] = useState<PresetId>("all");
   const [customExts, setCustomExts] = useState("");
+  const [includePattern, setIncludePattern] = useState("");
+  const [excludePattern, setExcludePattern] = useState("");
+  const [sameHostOnly, setSameHostOnly] = useState(false);
+  const [savedProjects, setSavedProjects] = useState<
+    Array<{ name: string; url: string; depth: number; preset: PresetId; customExts: string; includePattern: string; excludePattern: string; sameHostOnly: boolean }>
+  >(() => {
+    try {
+      const raw = localStorage.getItem("hdm.grabberProjects");
+      return raw ? JSON.parse(raw) : [];
+    } catch {
+      return [];
+    }
+  });
   const [scanning, setScanning] = useState(false);
   const [queueing, setQueueing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -76,6 +89,9 @@ export const SiteGrabberModal: React.FC<SiteGrabberModalProps> = ({
         depth,
         extensions: effectiveExtensions,
         maxItems: 250,
+        includePattern: includePattern.trim() || undefined,
+        excludePattern: excludePattern.trim() || undefined,
+        sameHostOnly,
       });
       setResources(found);
       setSelectedUrls(new Set(found.map((r) => r.url)));
@@ -220,6 +236,97 @@ export const SiteGrabberModal: React.FC<SiteGrabberModalProps> = ({
                 />
               </div>
             )}
+
+            <div className="form-row-2">
+              <div className="form-field">
+                <input
+                  type="text"
+                  className="form-input kv-mono"
+                  value={includePattern}
+                  onChange={(e) => setIncludePattern(e.target.value)}
+                  placeholder={t("grabberIncludePlaceholder")}
+                />
+              </div>
+              <div className="form-field">
+                <input
+                  type="text"
+                  className="form-input kv-mono"
+                  value={excludePattern}
+                  onChange={(e) => setExcludePattern(e.target.value)}
+                  placeholder={t("grabberExcludePlaceholder")}
+                />
+              </div>
+            </div>
+
+            <div className="input-with-btn" style={{ justifyContent: "space-between", alignItems: "center" }}>
+              <label className="idm-check-row">
+                <input
+                  type="checkbox"
+                  checked={sameHostOnly}
+                  onChange={(e) => setSameHostOnly(e.target.checked)}
+                />
+                <span>{t("grabberSameHostOnly")}</span>
+              </label>
+              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                {savedProjects.length > 0 && (
+                  <select
+                    className="form-select"
+                    style={{ width: "auto", maxWidth: 160 }}
+                    value=""
+                    onChange={(e) => {
+                      const p = savedProjects.find((x) => x.name === e.target.value);
+                      if (!p) return;
+                      setUrl(p.url);
+                      setDepth(p.depth);
+                      setPreset(p.preset);
+                      setCustomExts(p.customExts);
+                      setIncludePattern(p.includePattern);
+                      setExcludePattern(p.excludePattern);
+                      setSameHostOnly(p.sameHostOnly);
+                    }}
+                  >
+                    <option value="">{t("grabberLoadProject")}</option>
+                    {savedProjects.map((p) => (
+                      <option key={p.name} value={p.name}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <button
+                  type="button"
+                  className="idm-mini-btn"
+                  disabled={!url.trim()}
+                  onClick={() => {
+                    let hostName = url.trim();
+                    try {
+                      hostName = new URL(hostName).hostname;
+                    } catch {
+                      // keep raw
+                    }
+                    const next = [
+                      {
+                        name: `${hostName} (${preset})`,
+                        url: url.trim(),
+                        depth,
+                        preset,
+                        customExts,
+                        includePattern,
+                        excludePattern,
+                        sameHostOnly,
+                      },
+                      ...savedProjects.filter((p) => p.url !== url.trim() || p.preset !== preset),
+                    ].slice(0, 12);
+                    setSavedProjects(next);
+                    try {
+                      localStorage.setItem("hdm.grabberProjects", JSON.stringify(next));
+                    } catch {}
+                  }}
+                >
+                  {t("grabberSaveProject")}
+                </button>
+              </div>
+            </div>
           </form>
 
           {/* Discovered Results */}

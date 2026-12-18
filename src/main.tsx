@@ -15,6 +15,11 @@ const StandaloneProgressWindow = React.lazy(() =>
     default: m.StandaloneProgressWindow,
   }))
 );
+const DropTargetWindow = React.lazy(() =>
+  import("./components/DropTargetWindow").then((m) => ({
+    default: m.DropTargetWindow,
+  }))
+);
 
 function renderRoot(): React.ReactNode {
   const params = new URLSearchParams(window.location.search);
@@ -32,6 +37,10 @@ function renderRoot(): React.ReactNode {
   if (windowKind === "progress") {
     const id = params.get("id") ?? "";
     return <StandaloneProgressWindow downloadId={id} />;
+  }
+
+  if (windowKind === "droptarget") {
+    return <DropTargetWindow />;
   }
 
   return <App />;

@@ -1484,3 +1484,74 @@ export async function openLocalFolder(path: string): Promise<void> {
     await invoke("open_local_folder", { path });
   }
 }
+
+export async function pauseTurboCopy(id: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke("pause_turbo_copy", { id });
+  }
+}
+
+export async function resumeTurboCopy(id: string): Promise<TurboCopyJob | null> {
+  if (isTauriRuntime()) {
+    return invoke<TurboCopyJob>("resume_turbo_copy", { id });
+  }
+  return null;
+}
+
+export async function listSiteLogins(): Promise<import("../types").SiteLoginPublic[]> {
+  if (isTauriRuntime()) {
+    return invoke<import("../types").SiteLoginPublic[]>("list_site_logins");
+  }
+  return [];
+}
+
+export async function upsertSiteLogin(args: {
+  id?: string | null;
+  pattern: string;
+  username: string;
+  password: string;
+}): Promise<import("../types").SiteLoginPublic[]> {
+  if (isTauriRuntime()) {
+    return invoke<import("../types").SiteLoginPublic[]>("upsert_site_login", {
+      id: args.id ?? null,
+      pattern: args.pattern,
+      username: args.username,
+      password: args.password,
+    });
+  }
+  return [];
+}
+
+export async function deleteSiteLogin(id: string): Promise<import("../types").SiteLoginPublic[]> {
+  if (isTauriRuntime()) {
+    return invoke<import("../types").SiteLoginPublic[]>("delete_site_login", { id });
+  }
+  return [];
+}
+
+export async function syncQueueNow(queueName: string): Promise<number> {
+  if (isTauriRuntime()) {
+    return invoke<number>("sync_queue_now", { queueName });
+  }
+  return 0;
+}
+
+export async function openDropTargetWindow(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke("open_drop_target_window");
+  }
+}
+
+export async function checkHdmUpdate(): Promise<import("../types").HdmUpdateInfo> {
+  if (isTauriRuntime()) {
+    return invoke<import("../types").HdmUpdateInfo>("check_hdm_update");
+  }
+  return {
+    currentVersion: "4.3.0",
+    latestVersion: "4.3.0",
+    hasUpdate: false,
+    releaseUrl: "https://github.com/bachiep/HDM/releases/latest",
+    installerUrl: null,
+    notes: "",
+  };
+}

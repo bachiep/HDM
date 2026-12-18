@@ -217,7 +217,8 @@ fn default_duplicate_policy() -> String {
     "rename".to_string()
 }
 
-/// IDM-style download queue: each queue has its own "files at the same time" limit.
+/// IDM-style download queue: each queue has its own "files at the same time" limit
+/// and optional periodic synchronization (`ETag` / `Last-Modified` / `Content-Length` check).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct QueueConfig {
@@ -225,6 +226,12 @@ pub struct QueueConfig {
     /// Files downloaded at the same time from this queue (0 = follow the global limit).
     #[serde(default)]
     pub max_concurrent: u8,
+    /// When true, HDM periodically checks completed items in this queue for server changes.
+    #[serde(default)]
+    pub sync_enabled: bool,
+    /// Interval in minutes for periodic synchronization (minimum 1 when enabled).
+    #[serde(default)]
+    pub sync_interval_mins: u32,
 }
 
 pub fn default_queues() -> Vec<QueueConfig> {
@@ -232,10 +239,14 @@ pub fn default_queues() -> Vec<QueueConfig> {
         QueueConfig {
             name: "main".to_string(),
             max_concurrent: 0,
+            sync_enabled: false,
+            sync_interval_mins: 60,
         },
         QueueConfig {
             name: "secondary".to_string(),
             max_concurrent: 1,
+            sync_enabled: false,
+            sync_interval_mins: 60,
         },
     ]
 }
@@ -410,7 +421,7 @@ pub struct ToolCapabilities {
     pub explorer_menu_enabled: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GrabberRequest {
     pub url: String,
@@ -420,6 +431,12 @@ pub struct GrabberRequest {
     pub extensions: Vec<String>,
     #[serde(default = "default_grabber_max_items")]
     pub max_items: usize,
+    #[serde(default)]
+    pub include_pattern: Option<String>,
+    #[serde(default)]
+    pub exclude_pattern: Option<String>,
+    #[serde(default)]
+    pub same_host_only: Option<bool>,
 }
 
 fn default_grabber_depth() -> u8 {

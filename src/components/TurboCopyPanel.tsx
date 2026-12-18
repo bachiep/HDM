@@ -6,6 +6,7 @@ import {
   Gauge,
   HardDrive,
   Package,
+  Pause,
   Play,
   RotateCw,
   ShieldAlert,
@@ -25,7 +26,7 @@ import type {
 } from "../types";
 import type { TranslationKey } from "../i18n";
 import { formatBytes, formatEta, formatPercent, formatSpeed } from "../lib/format";
-import { openLocalFolder, pickDirectory } from "../lib/tauri";
+import { openLocalFolder, pauseTurboCopy, pickDirectory, resumeTurboCopy } from "../lib/tauri";
 
 interface TurboCopyPanelProps {
   jobs: TurboCopyJob[];
@@ -132,6 +133,7 @@ export const TurboCopyPanel: React.FC<TurboCopyPanelProps> = ({
   const [mode, setMode] = useState<TurboCopyMode>("auto");
   const [verifyHash, setVerifyHash] = useState(true);
   const [conflict, setConflict] = useState<TurboCopyConflict>("skip_same");
+  const [moveFiles, setMoveFiles] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
 
@@ -177,6 +179,7 @@ export const TurboCopyPanel: React.FC<TurboCopyPanelProps> = ({
         mode,
         verifyHash,
         conflict,
+        moveFiles: mode === "burst_tar" ? false : moveFiles,
       });
     } catch (err) {
       setFormError(err instanceof Error ? err.message : String(err));
@@ -326,6 +329,17 @@ export const TurboCopyPanel: React.FC<TurboCopyPanelProps> = ({
               <span>{t("turboVerifyHash")}</span>
             </label>
 
+            {mode !== "burst_tar" && (
+              <label className="idm-check-row">
+                <input
+                  type="checkbox"
+                  checked={moveFiles}
+                  onChange={(e) => setMoveFiles(e.target.checked)}
+                />
+                <span>{t("turboMoveFiles")}</span>
+              </label>
+            )}
+
             <button
               type="submit"
               className="btn btn-primary turbo-start-btn"
@@ -451,6 +465,9 @@ export const TurboCopyPanel: React.FC<TurboCopyPanelProps> = ({
                           {t(jobStatusKey(job.status))}
                         </span>
                         <span className="mini-pill">{job.mode}</span>
+                        {job.moveFiles && (
+                          <span className="mini-pill">{t("turboMoveBadge")}</span>
+                        )}
                         {skipped > 0 && (
                           <span className="mini-pill tnum" title={t("turboSkippedHint")}>
                             {t("turboSkippedLabel")} {skipped.toLocaleString()}
@@ -473,7 +490,27 @@ export const TurboCopyPanel: React.FC<TurboCopyPanelProps> = ({
                     </div>
 
                     <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-                      {!isRunning && (failed > 0 || job.status === "error" || job.status === "cancelled") && (
+                      {job.status === "paused" && (
+                        <button
+                          type="button"
+                          className="idm-mini-btn primary"
+                          onClick={() => void resumeTurboCopy(job.id)}
+                        >
+                          <Play size={12} />
+                          <span>{t("actionResume")}</span>
+                        </button>
+                      )}
+                      {isRunning && (
+                        <button
+                          type="button"
+                          className="idm-mini-btn"
+                          onClick={() => void pauseTurboCopy(job.id)}
+                        >
+                          <Pause size={12} />
+                          <span>{t("actionPause")}</span>
+                        </button>
+                      )}
+                      {!isRunning && job.status !== "paused" && (failed > 0 || job.status === "error" || job.status === "cancelled") && (
                         <button
                           type="button"
                           className="idm-mini-btn"

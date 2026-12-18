@@ -12,23 +12,30 @@ import {
 } from "lucide-react";
 import type {
   AppSettings,
+  HdmUpdateInfo,
   Language,
   MediaToolsStatus,
   SchedulerConfig,
+  SiteLoginPublic,
   ThemeMode,
   ToolCapabilities,
 } from "../types";
 import type { TranslationKey } from "../i18n";
 import { LANGUAGES } from "../i18n";
 import {
+  checkHdmUpdate,
   checkMediaTools,
+  deleteSiteLogin,
   getToolCapabilities,
   installFfmpegLocal,
+  listSiteLogins,
   pickDirectory,
   pickFile,
   setExplorerContextMenu,
+  syncQueueNow,
   testCookieSource,
   updateYtdlpTool,
+  upsertSiteLogin,
 } from "../lib/tauri";
 
 interface SettingsModalProps {
@@ -62,6 +69,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [newHostMaxConn, setNewHostMaxConn] = useState(2);
   const [newQueueName, setNewQueueName] = useState("");
   const [newQueueMaxConc, setNewQueueMaxConc] = useState(1);
+  const [siteLogins, setSiteLogins] = useState<SiteLoginPublic[]>([]);
+  const [loginPattern, setLoginPattern] = useState("");
+  const [loginUser, setLoginUser] = useState("");
+  const [loginPass, setLoginPass] = useState("");
+  const [syncingQueue, setSyncingQueue] = useState<string | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<HdmUpdateInfo | null>(null);
   const [capabilities, setCapabilities] = useState<ToolCapabilities | null>(null);
   const [mediaTools, setMediaTools] = useState<MediaToolsStatus | null>(null);
   const [installingFfmpeg, setInstallingFfmpeg] = useState(false);
@@ -84,6 +98,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         .catch(() => {});
       void checkMediaTools()
         .then(setMediaTools)
+        .catch(() => {});
+      void listSiteLogins()
+        .then(setSiteLogins)
         .catch(() => {});
     }
   }, [open, settings]);
@@ -979,6 +996,91 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </div>
                   </div>
                 </details>
+
+                <details className="idm-settings-collapse">
+                  <summary>{t("siteLoginsTitle")}</summary>
+                  <div className="idm-settings-collapse-body">
+                    <div className="idm-settings-row" style={{ gap: 6, flexWrap: "wrap" }}>
+                      <input
+                        className="idm-input"
+                        style={{ flex: "1 1 130px" }}
+                        placeholder={t("sitePatternPlaceholder")}
+                        value={loginPattern}
+                        onChange={(e) => setLoginPattern(e.target.value)}
+                      />
+                      <input
+                        className="idm-input"
+                        style={{ flex: "1 1 100px" }}
+                        placeholder={t("siteUserPlaceholder")}
+                        value={loginUser}
+                        onChange={(e) => setLoginUser(e.target.value)}
+                      />
+                      <input
+                        className="idm-input"
+                        type="password"
+                        style={{ flex: "1 1 100px" }}
+                        placeholder={t("sitePassPlaceholder")}
+                        value={loginPass}
+                        onChange={(e) => setLoginPass(e.target.value)}
+                      />
+                      <button
+                        type="button"
+                        className="idm-btn"
+                        disabled={!loginPattern.trim() || !loginUser.trim()}
+                        onClick={async () => {
+                          try {
+                            const updated = await upsertSiteLogin({
+                              pattern: loginPattern.trim(),
+                              username: loginUser.trim(),
+                              password: loginPass,
+                            });
+                            setSiteLogins(updated);
+                            setLoginPattern("");
+                            setLoginUser("");
+                            setLoginPass("");
+                            onNotify?.("Site login saved (DPAPI encrypted).", "success");
+                          } catch (err) {
+                            onNotify?.(String(err), "error");
+                          }
+                        }}
+                      >
+                        +
+                      </button>
+                    </div>
+                    {siteLogins.length > 0 && (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 6 }}>
+                        {siteLogins.map((entry) => (
+                          <div
+                            key={entry.id}
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              fontSize: 12,
+                              padding: "4px 8px",
+                              background: "var(--idm-surface-2, rgba(0,0,0,0.03))",
+                              borderRadius: 4,
+                            }}
+                          >
+                            <span>
+                              <strong>{entry.pattern}</strong> · {entry.username} (••••)
+                            </span>
+                            <button
+                              type="button"
+                              className="idm-btn idm-btn-sm"
+                              onClick={async () => {
+                                const updated = await deleteSiteLogin(entry.id);
+                                setSiteLogins(updated);
+                              }}
+                            >
+                              <X size={12} />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </details>
               </div>
             )}
 
@@ -1144,6 +1246,65 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             }));
                           }}
                         />
+                        <label
+                          style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11 }}
+                          title={t("queueSyncLabel")}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={Boolean(q.syncEnabled)}
+                            onChange={(e) => {
+                              const checked = e.target.checked;
+                              setDraft((p) => ({
+                                ...p,
+                                queues: (p.queues ?? []).map((item) =>
+                                  item.name === q.name ? { ...item, syncEnabled: checked } : item
+                                ),
+                              }));
+                            }}
+                          />
+                          {t("queueSyncLabel")}
+                        </label>
+                        {q.syncEnabled && (
+                          <>
+                            <input
+                              type="number"
+                              min={5}
+                              max={1440}
+                              className="idm-input"
+                              style={{ width: 64 }}
+                              title={t("queueSyncMinsHint")}
+                              value={q.syncIntervalMins ?? 60}
+                              onChange={(e) => {
+                                const mins = Math.max(5, Math.min(1440, Number(e.target.value) || 60));
+                                setDraft((p) => ({
+                                  ...p,
+                                  queues: (p.queues ?? []).map((item) =>
+                                    item.name === q.name ? { ...item, syncIntervalMins: mins } : item
+                                  ),
+                                }));
+                              }}
+                            />
+                            <button
+                              type="button"
+                              className="idm-btn idm-btn-sm"
+                              disabled={syncingQueue === q.name}
+                              onClick={async () => {
+                                setSyncingQueue(q.name);
+                                try {
+                                  const count = await syncQueueNow(q.name);
+                                  onNotify?.(`Synced queue "${q.name}": ${count} updated.`, "info");
+                                } catch (err) {
+                                  onNotify?.(String(err), "error");
+                                } finally {
+                                  setSyncingQueue(null);
+                                }
+                              }}
+                            >
+                              {syncingQueue === q.name ? "..." : t("syncNowBtn")}
+                            </button>
+                          </>
+                        )}
                         {q.name !== "main" && (
                           <button
                             type="button"
@@ -1285,6 +1446,50 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       )}
                     </div>
                   </div>
+                </div>
+                <div className="idm-settings-card" style={{ marginTop: 10 }}>
+                  <div className="idm-settings-card-head">
+                    <span>HDM Software Update</span>
+                    <button
+                      type="button"
+                      className="idm-btn"
+                      disabled={checkingUpdate}
+                      onClick={async () => {
+                        setCheckingUpdate(true);
+                        try {
+                          const info = await checkHdmUpdate();
+                          setUpdateInfo(info);
+                        } catch (err) {
+                          onNotify?.(String(err), "error");
+                        } finally {
+                          setCheckingUpdate(false);
+                        }
+                      }}
+                    >
+                      {checkingUpdate ? <Loader2 size={13} className="spin" /> : <RefreshCw size={13} />}{" "}
+                      {t("checkUpdateBtn")}
+                    </button>
+                  </div>
+                  {updateInfo && (
+                    <div style={{ fontSize: 12, marginTop: 6, display: "flex", alignItems: "center", gap: 8 }}>
+                      <span>
+                        v{updateInfo.currentVersion} → v{updateInfo.latestVersion}:{" "}
+                        <strong>
+                          {updateInfo.hasUpdate ? t("updateAvailable") : t("updateUpToDate")}
+                        </strong>
+                      </span>
+                      {updateInfo.hasUpdate && updateInfo.releaseUrl && (
+                        <a
+                          href={updateInfo.releaseUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="idm-link"
+                        >
+                          GitHub Release ↗
+                        </a>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
             )}

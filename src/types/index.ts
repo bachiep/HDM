@@ -198,6 +198,24 @@ export interface SchedulerConfig {
 export interface QueueConfig {
   name: string;
   maxConcurrent: number;
+  syncEnabled?: boolean;
+  syncIntervalMins?: number;
+}
+
+export interface SiteLoginPublic {
+  id: string;
+  pattern: string;
+  username: string;
+  hasPassword: boolean;
+}
+
+export interface HdmUpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseUrl: string;
+  installerUrl: string | null;
+  notes: string;
 }
 
 export interface QuotaConfig {
@@ -253,6 +271,9 @@ export interface GrabberRequest {
   depth: number;
   extensions: string[];
   maxItems: number;
+  includePattern?: string;
+  excludePattern?: string;
+  sameHostOnly?: boolean;
 }
 
 export interface GrabbedResource {
@@ -315,6 +336,7 @@ export interface TurboCopyRequest {
   mode: TurboCopyMode;
   verifyHash: boolean;
   conflict?: TurboCopyConflict;
+  moveFiles?: boolean;
 }
 
 export interface TurboCopyJob {
@@ -341,6 +363,7 @@ export interface TurboCopyJob {
   failedFiles?: number;
   failedSamples?: string[];
   etaSeconds?: number | null;
+  moveFiles?: boolean;
 }
 
 export interface TurboBenchmarkResult {

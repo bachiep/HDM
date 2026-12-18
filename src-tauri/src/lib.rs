@@ -10,6 +10,7 @@ pub mod models;
 pub mod native_host;
 pub mod prompts;
 pub mod shell_ext;
+pub mod site_logins;
 pub mod storage;
 pub mod turbocopy;
 pub mod ws_bridge;
@@ -991,6 +992,216 @@ async fn get_tool_capabilities() -> Result<ToolCapabilities, String> {
     .map_err(|e| format!("Capability probe failed: {}", e))
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HdmUpdateInfo {
+    current_version: String,
+    latest_version: String,
+    has_update: bool,
+    release_url: String,
+    installer_url: Option<String>,
+    notes: String,
+}
+
+fn parse_semver_tuple(v: &str) -> (u64, u64, u64) {
+    let clean = v.trim().trim_start_matches(['v', 'V']);
+    let mut parts = clean.split('.').map(|p| {
+        p.chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse::<u64>()
+            .unwrap_or(0)
+    });
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+async fn handle_idm_cli(app: AppHandle, cmd: shell_ext::IdmCliCommand) {
+    let state = app.state::<AppState>();
+    if let Some(url) = cmd.url {
+        if cmd.silent || cmd.add_only {
+            let _ = state
+                .engine
+                .add_download(AddDownloadRequest {
+                    url,
+                    filename: cmd.filename,
+                    save_dir: cmd.save_dir,
+                    start_paused: Some(cmd.add_only),
+                    ..Default::default()
+                })
+                .await;
+        } else {
+            let incoming = IncomingBrowserDownload {
+                url,
+                filename: cmd.filename,
+                headers: None,
+                is_media: ytdlp::is_ytdlp_url(""),
+                file_size: None,
+                content_type: None,
+                referer: None,
+            };
+            let _ = spawn_confirm_window(&app, incoming).await;
+        }
+    }
+    if cmd.start_queue {
+        let _ = state.engine.start_queue("main").await;
+    }
+}
+
+#[tauri::command]
+async fn list_site_logins() -> Result<Vec<site_logins::SiteLoginPublic>, String> {
+    tokio::task::spawn_blocking(|| {
+        site_logins::load_records()
+            .iter()
+            .map(site_logins::SiteLoginPublic::from)
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|e| format!("Failed reading site logins: {}", e))
+}
+
+#[tauri::command]
+async fn upsert_site_login(
+    state: State<'_, AppState>,
+    id: Option<String>,
+    pattern: String,
+    username: String,
+    password: String,
+) -> Result<Vec<site_logins::SiteLoginPublic>, String> {
+    let list = tokio::task::spawn_blocking(move || {
+        site_logins::upsert_record(id, pattern, username, password)
+    })
+    .await
+    .map_err(|e| format!("Vault task failed: {}", e))??;
+    state.engine.reload_site_logins().await;
+    Ok(list)
+}
+
+#[tauri::command]
+async fn delete_site_login(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Vec<site_logins::SiteLoginPublic>, String> {
+    let list = tokio::task::spawn_blocking(move || site_logins::delete_record(&id))
+        .await
+        .map_err(|e| format!("Vault task failed: {}", e))??;
+    state.engine.reload_site_logins().await;
+    Ok(list)
+}
+
+#[tauri::command]
+async fn pause_turbo_copy(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.turbocopy.pause_job(&id).await
+}
+
+#[tauri::command]
+async fn resume_turbo_copy(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<TurboCopyJob, String> {
+    state.turbocopy.resume_job(&id).await
+}
+
+#[tauri::command]
+async fn sync_queue_now(state: State<'_, AppState>, queue_name: String) -> Result<usize, String> {
+    Ok(state.engine.sync_queue_once(&queue_name).await)
+}
+
+#[tauri::command]
+async fn open_drop_target_window(app: AppHandle) -> Result<(), String> {
+    if let Some(w) = app.get_webview_window("drop-target") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+        return Ok(());
+    }
+    WebviewWindowBuilder::new(
+        &app,
+        "drop-target",
+        WebviewUrl::App("index.html?window=droptarget".into()),
+    )
+    .title("HDM Drop Target")
+    .inner_size(116.0, 116.0)
+    .resizable(false)
+    .maximizable(false)
+    .minimizable(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .build()
+    .map_err(|e| format!("Failed opening Drop Target: {}", e))?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn check_hdm_update() -> Result<HdmUpdateInfo, String> {
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    let client = reqwest::Client::builder()
+        .user_agent(format!("HDM/{}", current))
+        .timeout(std::time::Duration::from_secs(12))
+        .build()
+        .map_err(|e| format!("HTTP client error: {}", e))?;
+    let resp = client
+        .get("https://api.github.com/repos/bachiep/HDM/releases/latest")
+        .send()
+        .await
+        .map_err(|e| format!("Update check failed: {}", e))?;
+    if !resp.status().is_success() {
+        return Err(format!("GitHub API returned HTTP {}", resp.status()));
+    }
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("Failed reading release body: {}", e))?;
+    let json: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|e| format!("Invalid release JSON: {}", e))?;
+    let tag = json
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&current)
+        .to_string();
+    let latest_clean = tag.trim_start_matches(['v', 'V']).to_string();
+    let release_url = json
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("https://github.com/bachiep/HDM/releases/latest")
+        .to_string();
+    let notes = json
+        .get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .chars()
+        .take(1500)
+        .collect();
+    let installer_url = json
+        .get("assets")
+        .and_then(|a| a.as_array())
+        .and_then(|arr| {
+            arr.iter().find_map(|asset| {
+                let name = asset.get("name")?.as_str()?;
+                if name.to_ascii_lowercase().ends_with("-setup.exe") {
+                    asset
+                        .get("browser_download_url")
+                        .and_then(|u| u.as_str())
+                        .map(str::to_string)
+                } else {
+                    None
+                }
+            })
+        });
+    let has_update = parse_semver_tuple(&latest_clean) > parse_semver_tuple(&current);
+    Ok(HdmUpdateInfo {
+        current_version: current,
+        latest_version: latest_clean,
+        has_update,
+        release_url,
+        installer_url,
+        notes,
+    })
+}
+
 #[tauri::command]
 async fn set_explorer_context_menu(enabled: bool) -> Result<bool, String> {
     tokio::task::spawn_blocking(move || shell_ext::set_explorer_context_menu(enabled))
@@ -1087,6 +1298,11 @@ pub fn run() {
                 let h = app.clone();
                 tauri::async_runtime::spawn(async move {
                     open_ef2_from_cli(h, ef2_path).await;
+                });
+            } else if let Some(idm_cmd) = shell_ext::parse_idm_cli_args(args.iter()) {
+                let h = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    handle_idm_cli(h, idm_cmd).await;
                 });
             }
         }))
@@ -1250,9 +1466,16 @@ pub fn run() {
                 tauri::async_runtime::spawn(async move {
                     open_ef2_from_cli(h, ef2_path).await;
                 });
+            } else if let Some(idm_cmd) = shell_ext::parse_idm_cli_args(std::env::args()) {
+                let h = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                    handle_idm_cli(h, idm_cmd).await;
+                });
             }
 
-            let is_background = std::env::args().any(|a| a == "--background");
+            let is_background = std::env::args().any(|a| a == "--background")
+                || shell_ext::parse_idm_cli_args(std::env::args()).is_some_and(|c| c.silent);
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_title("HDM — Hyper Download Manager");
                 if !is_background {
@@ -1329,7 +1552,15 @@ pub fn run() {
             update_ytdlp_tool,
             transform_video,
             test_cookie_source,
-            get_available_encoders
+            get_available_encoders,
+            list_site_logins,
+            upsert_site_login,
+            delete_site_login,
+            sync_queue_now,
+            pause_turbo_copy,
+            resume_turbo_copy,
+            open_drop_target_window,
+            check_hdm_update
         ])
         .run(tauri::generate_context!())
         .expect("error while running HDM application");

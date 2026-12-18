@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>Hyper Download Manager (HDM) v4.2.0</strong> — A clean, instant, open-source multi-connection download manager, Pro Media Studio, and adaptive small-file transfer accelerator built with <strong>Rust</strong>, <strong>Tauri v2</strong>, and <strong>React + TypeScript</strong>.
+  <strong>Hyper Download Manager (HDM) v4.3.0</strong> — A clean, instant, open-source multi-connection download manager, Pro Media Studio, and adaptive small-file transfer accelerator built with <strong>Rust</strong>, <strong>Tauri v2</strong>, and <strong>React + TypeScript</strong>.
 </p>
 
 ---
@@ -12,10 +12,19 @@
 
 Download the pre-built Windows 64-bit installer and Chrome/Edge MV3 extension directly from **[GitHub Releases](https://github.com/bachiep/HDM/releases/latest)**:
 
-- **Desktop App (Windows 10/11 x64)**: `HDM_4.2.0_x64-setup.exe` (NSIS installer — registers Native Messaging host `com.bachiep.hdm`, `.ef2` download list association, and Windows Explorer TurboCopy menu automatically).
-- **Browser Extension (Edge / Chrome MV3)**: `HDM-Extension-v4.2.0.zip` (unzip and load via **Load unpacked** — zero-config automatic pairing).
+- **Desktop App (Windows 10/11 x64)**: `HDM_4.3.0_x64-setup.exe` (NSIS installer — registers Native Messaging host `com.bachiep.hdm`, `.ef2` download list association, and Windows Explorer TurboCopy menu automatically).
+- **Browser Extension (Edge / Chrome MV3)**: `HDM-Extension-v4.3.0.zip` (unzip and load via **Load unpacked** — zero-config automatic pairing).
 
 ---
+
+## Highlights (v4.3.0)
+
+- **IDM-Compatible CLI (`shell_ext.rs`, `lib.rs`)**: Supports `/d URL`, `/p path`, `/f filename`, `/a`, `/n`, `/s` flags in both cold start and `single_instance` forwarding.
+- **Site Logins (Windows DPAPI Encrypted Vault) (`site_logins.rs`, `engine.rs`, `SettingsModal.tsx`)**: Store host-pattern credentials encrypted via Windows `CryptProtectData`, automatically injected as HTTP Basic Auth fallback without plaintext disk storage.
+- **Synchronization Queue (`models.rs`, `engine.rs`, `SettingsModal.tsx`)**: Per-queue periodic `HEAD` checks (`Content-Length` / `Last-Modified`) with one-click *Sync Now* to refresh changed remote files.
+- **TurboCopy Pause/Resume & Move Mode (`turbocopy.rs`, `TurboCopyPanel.tsx`)**: Pause/resume active transfers and optionally delete source files only after verified destination copy.
+- **Site Grabber Wildcard Filters & Project Save/Load (`grabber.rs`, `SiteGrabberModal.tsx`)**: Wildcard `includePattern` / `excludePattern`, `sameHostOnly` enforcement, and persistent project presets.
+- **Floating Drop Target, Event Sounds, Customizable Columns & Auto-Updater (`DropTargetWindow.tsx`, `sounds.ts`, `DownloadTable.tsx`, `Toolbar.tsx`, `SettingsModal.tsx`)**: Always-on-top drag-and-drop basket, WebAudio completion/error chimes, right-click table column toggles, and GitHub Releases update checker.
 
 ## Highlights (v4.2.0)
 

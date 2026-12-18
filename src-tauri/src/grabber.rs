@@ -54,6 +54,36 @@ fn normalize_extension_filter(exts: &[String]) -> HashSet<String> {
         .collect()
 }
 
+/// Simple glob wildcard matching (`*` matches any sequence of characters, case-insensitive).
+pub fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.to_ascii_lowercase().chars().collect();
+    let t: Vec<char> = text.to_ascii_lowercase().chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(s) = star_idx {
+            pi = s + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
 /// Pure extraction: returns `(resources, page_links)` found in `html` relative to `base`.
 pub fn extract_from_html(base: &Url, html: &str) -> (Vec<GrabbedResource>, Vec<Url>) {
     let mut resources: Vec<GrabbedResource> = Vec::new();
@@ -187,6 +217,19 @@ pub async fn scan_site(req: GrabberRequest) -> Result<Vec<GrabbedResource>, Stri
     let depth = req.depth.clamp(1, 2);
     let max_items = req.max_items.clamp(1, MAX_ITEMS_CAP);
     let ext_filter = normalize_extension_filter(&req.extensions);
+    let include_pat = req
+        .include_pattern
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let exclude_pat = req
+        .exclude_pattern
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let same_host_only = req.same_host_only.unwrap_or(false);
 
     let client = Client::builder()
         .user_agent("HDM/1.1 (Site Grabber)")
@@ -230,6 +273,23 @@ pub async fn scan_site(req: GrabberRequest) -> Result<Vec<GrabbedResource>, Stri
             }
             if !ext_filter.is_empty() && !ext_filter.contains(&r.extension) {
                 continue;
+            }
+            if same_host_only {
+                if let Ok(ru) = Url::parse(&r.url) {
+                    if ru.host_str() != root.host_str() {
+                        continue;
+                    }
+                }
+            }
+            if let Some(ref inc) = include_pat {
+                if !wildcard_match(inc, &r.filename) && !wildcard_match(inc, &r.url) {
+                    continue;
+                }
+            }
+            if let Some(ref exc) = exclude_pat {
+                if wildcard_match(exc, &r.filename) || wildcard_match(exc, &r.url) {
+                    continue;
+                }
             }
             if seen_resources.insert(r.url.clone()) {
                 results.push(r);
@@ -350,6 +410,7 @@ mod tests {
             depth: 1,
             extensions: vec![".ZIP".to_string()],
             max_items: 100,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -362,6 +423,7 @@ mod tests {
             depth: 2,
             extensions: vec![],
             max_items: 100,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -375,6 +437,7 @@ mod tests {
             depth: 2,
             extensions: vec![],
             max_items: 2,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -386,6 +449,7 @@ mod tests {
             depth: 1,
             extensions: vec![],
             max_items: 10,
+            ..Default::default()
         })
         .await
         .is_err());
@@ -404,5 +468,12 @@ mod tests {
         assert!(pages.is_empty());
 
         server.abort();
+    }
+
+    #[test]
+    fn test_v43_grabber_wildcard_filters() {
+        assert!(wildcard_match("image*.jpg", "image01.jpg"));
+        assert!(wildcard_match("*archive*", "https://cdn.example.com/my_archive_v2.zip"));
+        assert!(!wildcard_match("*thumb*", "full_photo.png"));
     }
 }

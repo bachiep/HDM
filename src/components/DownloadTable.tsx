@@ -97,6 +97,25 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
   t,
 }) => {
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
+  const [colMenu, setColMenu] = useState<{ x: number; y: number } | null>(null);
+  const [hiddenCols, setHiddenCols] = useState<Record<string, boolean>>(() => {
+    try {
+      const raw = localStorage.getItem("hdm.hiddenCols");
+      return raw ? (JSON.parse(raw) as Record<string, boolean>) : {};
+    } catch {
+      return {};
+    }
+  });
+  const toggleCol = (colKey: string) => {
+    setHiddenCols((prev) => {
+      const next = { ...prev, [colKey]: !prev[colKey] };
+      try {
+        localStorage.setItem("hdm.hiddenCols", JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+  };
+  const visibleColCount = 1 + (["size", "status", "eta", "speed", "date"].filter((k) => !hiddenCols[k]).length);
   const [sortCol, setSortCol] = useState<
     "filename" | "totalSize" | "status" | "eta" | "speed" | "createdAt"
   >("createdAt");
@@ -173,11 +192,18 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
       className="idm-table-pane"
       onClick={() => {
         if (ctxMenu) setCtxMenu(null);
+        if (colMenu) setColMenu(null);
       }}
     >
       <div className="idm-table-scroll">
         <table className="idm-table">
-          <thead>
+          <thead
+            onContextMenu={(e) => {
+              e.preventDefault();
+              setCtxMenu(null);
+              setColMenu({ x: e.clientX, y: e.clientY });
+            }}
+          >
             <tr>
               <th className="col-name idm-sortable-th" onClick={() => toggleSort("filename")}>
                 <span className="idm-th-inner">
@@ -185,42 +211,52 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
                   {sortIcon("filename")}
                 </span>
               </th>
-              <th className="col-size idm-sortable-th" onClick={() => toggleSort("totalSize")}>
-                <span className="idm-th-inner right">
-                  {sortIcon("totalSize")}
-                  {t("fieldFileSize")}
-                </span>
-              </th>
-              <th className="col-status idm-sortable-th" onClick={() => toggleSort("status")}>
-                <span className="idm-th-inner">
-                  {t("chunkColStatus")}
-                  {sortIcon("status")}
-                </span>
-              </th>
-              <th className="col-eta idm-sortable-th" onClick={() => toggleSort("eta")}>
-                <span className="idm-th-inner right">
-                  {sortIcon("eta")}
-                  {t("fieldTimeLeft")}
-                </span>
-              </th>
-              <th className="col-speed idm-sortable-th" onClick={() => toggleSort("speed")}>
-                <span className="idm-th-inner right">
-                  {sortIcon("speed")}
-                  {t("fieldTransferRate")}
-                </span>
-              </th>
-              <th className="col-date idm-sortable-th" onClick={() => toggleSort("createdAt")}>
-                <span className="idm-th-inner right">
-                  {sortIcon("createdAt")}
-                  {t("fieldCreatedAt")}
-                </span>
-              </th>
+              {!hiddenCols.size && (
+                <th className="col-size idm-sortable-th" onClick={() => toggleSort("totalSize")}>
+                  <span className="idm-th-inner right">
+                    {sortIcon("totalSize")}
+                    {t("fieldFileSize")}
+                  </span>
+                </th>
+              )}
+              {!hiddenCols.status && (
+                <th className="col-status idm-sortable-th" onClick={() => toggleSort("status")}>
+                  <span className="idm-th-inner">
+                    {t("chunkColStatus")}
+                    {sortIcon("status")}
+                  </span>
+                </th>
+              )}
+              {!hiddenCols.eta && (
+                <th className="col-eta idm-sortable-th" onClick={() => toggleSort("eta")}>
+                  <span className="idm-th-inner right">
+                    {sortIcon("eta")}
+                    {t("fieldTimeLeft")}
+                  </span>
+                </th>
+              )}
+              {!hiddenCols.speed && (
+                <th className="col-speed idm-sortable-th" onClick={() => toggleSort("speed")}>
+                  <span className="idm-th-inner right">
+                    {sortIcon("speed")}
+                    {t("fieldTransferRate")}
+                  </span>
+                </th>
+              )}
+              {!hiddenCols.date && (
+                <th className="col-date idm-sortable-th" onClick={() => toggleSort("createdAt")}>
+                  <span className="idm-th-inner right">
+                    {sortIcon("createdAt")}
+                    {t("fieldCreatedAt")}
+                  </span>
+                </th>
+              )}
             </tr>
           </thead>
           <tbody>
             {sortedItems.length === 0 ? (
               <tr className="idm-empty-row">
-                <td colSpan={6}>
+                <td colSpan={visibleColCount}>
                   <div className="idm-empty-box">
                     <span>{t("emptyTitle")}</span>
                     <small>{t("emptyDesc")}</small>
@@ -293,10 +329,13 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
                         )}
                       </div>
                     </td>
-                    <td className="col-size tnum">
-                      {displaySize ?? <span className="idm-empty-dash">—</span>}
-                    </td>
-                    <td className="col-status" title={item.error || ""}>
+                    {!hiddenCols.size && (
+                      <td className="col-size tnum">
+                        {displaySize ?? <span className="idm-empty-dash">—</span>}
+                      </td>
+                    )}
+                    {!hiddenCols.status && (
+                      <td className="col-status" title={item.error || ""}>
                       <div className="idm-status-cell">
                         {showBar ? (
                           <div className="idm-mini-progress">
@@ -312,24 +351,31 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
                           {statusText(item)}
                         </span>
                       </div>
-                    </td>
-                    <td className="col-eta tnum">
-                      {item.status === "downloading" ? (
-                        formatEta(item.etaSeconds)
-                      ) : (
-                        <span className="idm-empty-dash">—</span>
-                      )}
-                    </td>
-                    <td className="col-speed tnum">
-                      {item.status === "downloading" && item.speedBytesPerSec > 0 ? (
-                        <span className="idm-speed-active">
-                          {formatSpeed(item.speedBytesPerSec)}
-                        </span>
-                      ) : (
-                        <span className="idm-empty-dash">—</span>
-                      )}
-                    </td>
-                    <td className="col-date tnum">{formatShortDate(item.createdAt)}</td>
+                      </td>
+                    )}
+                    {!hiddenCols.eta && (
+                      <td className="col-eta tnum">
+                        {item.status === "downloading" ? (
+                          formatEta(item.etaSeconds)
+                        ) : (
+                          <span className="idm-empty-dash">—</span>
+                        )}
+                      </td>
+                    )}
+                    {!hiddenCols.speed && (
+                      <td className="col-speed tnum">
+                        {item.status === "downloading" && item.speedBytesPerSec > 0 ? (
+                          <span className="idm-speed-active">
+                            {formatSpeed(item.speedBytesPerSec)}
+                          </span>
+                        ) : (
+                          <span className="idm-empty-dash">—</span>
+                        )}
+                      </td>
+                    )}
+                    {!hiddenCols.date && (
+                      <td className="col-date tnum">{formatShortDate(item.createdAt)}</td>
+                    )}
                   </tr>
                 );
               })
@@ -544,6 +590,28 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
           >
             <Trash2 size={14} /> {t("actionDelete")}
           </button>
+        </div>
+      )}
+      {colMenu && (
+        <div
+          className="idm-context-menu"
+          style={{ left: Math.min(colMenu.x, window.innerWidth - 200), top: Math.min(colMenu.y, window.innerHeight - 220) }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          {(
+            [
+              ["size", t("fieldFileSize")],
+              ["status", t("chunkColStatus")],
+              ["eta", t("fieldTimeLeft")],
+              ["speed", t("fieldTransferRate")],
+              ["date", t("fieldCreatedAt")],
+            ] as const
+          ).map(([key, label]) => (
+            <button key={key} type="button" onClick={() => toggleCol(key)}>
+              <span style={{ width: 14, display: "inline-block" }}>{hiddenCols[key] ? "" : "✓"}</span>
+              {label}
+            </button>
+          ))}
         </div>
       )}
     </div>
