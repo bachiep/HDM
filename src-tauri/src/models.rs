@@ -217,6 +217,59 @@ fn default_duplicate_policy() -> String {
     "rename".to_string()
 }
 
+/// IDM-style download queue: each queue has its own "files at the same time" limit.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueConfig {
+    pub name: String,
+    /// Files downloaded at the same time from this queue (0 = follow the global limit).
+    #[serde(default)]
+    pub max_concurrent: u8,
+}
+
+pub fn default_queues() -> Vec<QueueConfig> {
+    vec![
+        QueueConfig {
+            name: "main".to_string(),
+            max_concurrent: 0,
+        },
+        QueueConfig {
+            name: "secondary".to_string(),
+            max_concurrent: 1,
+        },
+    ]
+}
+
+fn default_quota_mb() -> u64 {
+    1024
+}
+
+fn default_quota_hours() -> u32 {
+    1
+}
+
+/// IDM "Download limits": download at most `megabytes` every `hours`, then resume automatically.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_quota_mb")]
+    pub megabytes: u64,
+    #[serde(default = "default_quota_hours")]
+    pub hours: u32,
+}
+
+impl Default for QuotaConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            megabytes: default_quota_mb(),
+            hours: default_quota_hours(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -269,6 +322,16 @@ pub struct AppSettings {
     /// IDM: "Start download immediately while showing Download File Info dialog".
     #[serde(default = "default_true")]
     pub prestart_while_confirm: bool,
+    #[serde(default = "default_queues")]
+    pub queues: Vec<QueueConfig>,
+    /// IDM Options -> Connection -> exceptions: max connections per server (`host` or `*.domain`).
+    #[serde(default)]
+    pub host_connection_limits: HashMap<String, u8>,
+    /// Limits HDM learned automatically when a server refused extra connections.
+    #[serde(default)]
+    pub learned_host_limits: HashMap<String, u8>,
+    #[serde(default)]
+    pub quota: QuotaConfig,
 }
 
 impl Default for AppSettings {
@@ -309,6 +372,10 @@ impl Default for AppSettings {
             scan_with_defender: false,
             category_dirs: HashMap::new(),
             prestart_while_confirm: true,
+            queues: default_queues(),
+            host_connection_limits: HashMap::new(),
+            learned_host_limits: HashMap::new(),
+            quota: QuotaConfig::default(),
         }
     }
 }

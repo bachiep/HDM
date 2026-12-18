@@ -58,6 +58,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [draft, setDraft] = useState<AppSettings>(settings);
   const [tab, setTab] = useState<SettingsTab>("general");
   const [saving, setSaving] = useState(false);
+  const [newHostPattern, setNewHostPattern] = useState("");
+  const [newHostMaxConn, setNewHostMaxConn] = useState(2);
+  const [newQueueName, setNewQueueName] = useState("");
+  const [newQueueMaxConc, setNewQueueMaxConc] = useState(1);
   const [capabilities, setCapabilities] = useState<ToolCapabilities | null>(null);
   const [mediaTools, setMediaTools] = useState<MediaToolsStatus | null>(null);
   const [installingFfmpeg, setInstallingFfmpeg] = useState(false);
@@ -808,6 +812,173 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     placeholder={t("customUserAgentPlaceholder")}
                   />
                 </div>
+
+                <div className="idm-settings-sep" />
+
+                <details className="idm-catdirs-details">
+                  <summary className="form-label" style={{ cursor: "pointer", userSelect: "none" }}>
+                    {t("hostLimitsTitle")}
+                  </summary>
+                  <div className="settings-group" style={{ marginTop: 8, gap: 6 }}>
+                    <div className="input-with-btn">
+                      <input
+                        type="text"
+                        className="form-input kv-mono"
+                        placeholder="*.example.com"
+                        value={newHostPattern}
+                        onChange={(e) => setNewHostPattern(e.target.value)}
+                      />
+                      <input
+                        type="number"
+                        min={1}
+                        max={32}
+                        className="form-input tnum"
+                        style={{ width: 64 }}
+                        value={newHostMaxConn}
+                        onChange={(e) =>
+                          setNewHostMaxConn(Math.max(1, Math.min(32, Number(e.target.value) || 1)))
+                        }
+                      />
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => {
+                          const key = newHostPattern.trim().toLowerCase();
+                          if (!key) return;
+                          setDraft((p) => ({
+                            ...p,
+                            hostConnectionLimits: {
+                              ...(p.hostConnectionLimits ?? {}),
+                              [key]: newHostMaxConn,
+                            },
+                          }));
+                          setNewHostPattern("");
+                        }}
+                      >
+                        {t("btnAdd")}
+                      </button>
+                    </div>
+                    {Object.entries(draft.hostConnectionLimits ?? {}).map(([host, cap]) => (
+                      <div key={host} className="input-with-btn" style={{ alignItems: "center" }}>
+                        <span className="kv-mono" style={{ flex: 1, fontSize: 12 }}>
+                          {host}
+                        </span>
+                        <span className="tnum" style={{ fontSize: 12, minWidth: 36, textAlign: "right" }}>
+                          {cap}x
+                        </span>
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() =>
+                            setDraft((p) => {
+                              const next = { ...(p.hostConnectionLimits ?? {}) };
+                              delete next[host];
+                              return { ...p, hostConnectionLimits: next };
+                            })
+                          }
+                        >
+                          <X size={12} />
+                        </button>
+                      </div>
+                    ))}
+                    {Object.keys(draft.learnedHostLimits ?? {}).length > 0 && (
+                      <>
+                        <div className="form-label" style={{ marginTop: 6, fontSize: 11.5 }}>
+                          {t("learnedHostLimitsTitle")}
+                        </div>
+                        {Object.entries(draft.learnedHostLimits ?? {}).map(([host, cap]) => (
+                          <div key={`learned-${host}`} className="input-with-btn" style={{ alignItems: "center" }}>
+                            <span className="kv-mono" style={{ flex: 1, fontSize: 12 }}>
+                              {host}
+                            </span>
+                            <span className="tnum" style={{ fontSize: 12, minWidth: 36, textAlign: "right" }}>
+                              {cap}x
+                            </span>
+                            <button
+                              type="button"
+                              className="btn"
+                              onClick={() =>
+                                setDraft((p) => {
+                                  const next = { ...(p.learnedHostLimits ?? {}) };
+                                  delete next[host];
+                                  return { ...p, learnedHostLimits: next };
+                                })
+                              }
+                            >
+                              <X size={12} />
+                            </button>
+                          </div>
+                        ))}
+                      </>
+                    )}
+                  </div>
+                </details>
+
+                <details className="idm-catdirs-details">
+                  <summary className="form-label" style={{ cursor: "pointer", userSelect: "none" }}>
+                    {t("quotaTitle")}
+                  </summary>
+                  <div className="settings-group" style={{ marginTop: 8, gap: 6 }}>
+                    <label className="idm-check-row">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(draft.quota?.enabled)}
+                        onChange={(e) =>
+                          setDraft((p) => ({
+                            ...p,
+                            quota: {
+                              enabled: e.target.checked,
+                              megabytes: p.quota?.megabytes ?? 1024,
+                              hours: p.quota?.hours ?? 1,
+                            },
+                          }))
+                        }
+                      />
+                      <span>{t("quotaEnableLabel")}</span>
+                    </label>
+                    <div className="form-row-2">
+                      <div className="form-field">
+                        <label className="form-label">{t("quotaMegabytesLabel")}</label>
+                        <input
+                          type="number"
+                          min={10}
+                          className="form-input tnum"
+                          value={draft.quota?.megabytes ?? 1024}
+                          onChange={(e) =>
+                            setDraft((p) => ({
+                              ...p,
+                              quota: {
+                                enabled: p.quota?.enabled ?? false,
+                                megabytes: Math.max(10, Number(e.target.value) || 10),
+                                hours: p.quota?.hours ?? 1,
+                              },
+                            }))
+                          }
+                        />
+                      </div>
+                      <div className="form-field">
+                        <label className="form-label">{t("quotaHoursLabel")}</label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={720}
+                          className="form-input tnum"
+                          value={draft.quota?.hours ?? 1}
+                          onChange={(e) =>
+                            setDraft((p) => ({
+                              ...p,
+                              quota: {
+                                enabled: p.quota?.enabled ?? false,
+                                megabytes: p.quota?.megabytes ?? 1024,
+                                hours: Math.max(1, Math.min(720, Number(e.target.value) || 1)),
+                              },
+                            }))
+                          }
+                        />
+                      </div>
+                    </div>
+                  </div>
+                </details>
               </div>
             )}
 
@@ -890,6 +1061,107 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <option value="shutdown">{t("schedulerActionShutdown")}</option>
                   </select>
                 </div>
+
+                <div className="idm-settings-sep" />
+
+                <details className="idm-catdirs-details" open>
+                  <summary className="form-label" style={{ cursor: "pointer", userSelect: "none" }}>
+                    {t("customQueuesTitle")}
+                  </summary>
+                  <div className="settings-group" style={{ marginTop: 8, gap: 6 }}>
+                    <div className="input-with-btn">
+                      <input
+                        type="text"
+                        className="form-input"
+                        placeholder={t("customQueueNamePlaceholder")}
+                        value={newQueueName}
+                        onChange={(e) => setNewQueueName(e.target.value)}
+                      />
+                      <input
+                        type="number"
+                        min={0}
+                        max={32}
+                        className="form-input tnum"
+                        style={{ width: 64 }}
+                        title={t("queueMaxConcurrentHint")}
+                        value={newQueueMaxConc}
+                        onChange={(e) =>
+                          setNewQueueMaxConc(Math.max(0, Math.min(32, Number(e.target.value) || 0)))
+                        }
+                      />
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => {
+                          const name = newQueueName.trim();
+                          if (!name) return;
+                          setDraft((p) => {
+                            const list = p.queues ?? [
+                              { name: "main", maxConcurrent: 0 },
+                              { name: "secondary", maxConcurrent: 1 },
+                            ];
+                            if (list.some((q) => q.name.toLowerCase() === name.toLowerCase())) {
+                              return p;
+                            }
+                            return {
+                              ...p,
+                              queues: [...list, { name, maxConcurrent: newQueueMaxConc }],
+                            };
+                          });
+                          setNewQueueName("");
+                        }}
+                      >
+                        {t("btnAdd")}
+                      </button>
+                    </div>
+                    {(draft.queues ?? [
+                      { name: "main", maxConcurrent: 0 },
+                      { name: "secondary", maxConcurrent: 1 },
+                    ]).map((q) => (
+                      <div key={q.name} className="input-with-btn" style={{ alignItems: "center" }}>
+                        <span style={{ flex: 1, fontSize: 12 }}>
+                          {q.name === "main"
+                            ? t("mainQueue")
+                            : q.name === "secondary"
+                              ? t("secondaryQueue")
+                              : q.name}
+                        </span>
+                        <input
+                          type="number"
+                          min={0}
+                          max={32}
+                          className="form-input tnum"
+                          style={{ width: 64 }}
+                          title={t("queueMaxConcurrentHint")}
+                          value={q.maxConcurrent}
+                          onChange={(e) => {
+                            const val = Math.max(0, Math.min(32, Number(e.target.value) || 0));
+                            setDraft((p) => ({
+                              ...p,
+                              queues: (p.queues ?? []).map((item) =>
+                                item.name === q.name ? { ...item, maxConcurrent: val } : item
+                              ),
+                            }));
+                          }}
+                        />
+                        {q.name !== "main" && (
+                          <button
+                            type="button"
+                            className="btn"
+                            onClick={() =>
+                              setDraft((p) => ({
+                                ...p,
+                                queues: (p.queues ?? []).filter((item) => item.name !== q.name),
+                              }))
+                            }
+                          >
+                            <X size={12} />
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </details>
               </div>
             )}
 

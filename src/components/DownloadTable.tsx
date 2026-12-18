@@ -17,7 +17,7 @@ import {
   Trash2,
   ExternalLink,
 } from "lucide-react";
-import type { DownloadItem } from "../types";
+import type { DownloadItem, QueueConfig } from "../types";
 import type { TranslationKey } from "../i18n";
 import { FileTypeIcon } from "./HdmIcons";
 import {
@@ -32,6 +32,7 @@ interface DownloadTableProps {
   items: DownloadItem[];
   selectedId: string | null;
   selectedIds: Set<string>;
+  queues?: QueueConfig[];
   verifyingId: string | null;
   onSelect: (id: string | null) => void;
   onSelectRow: (id: string, opts: { multi: boolean; range: boolean; orderedIds: string[] }) => void;
@@ -75,6 +76,7 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
   items,
   selectedId,
   selectedIds,
+  queues = [],
   verifyingId,
   onSelect,
   onSelectRow,
@@ -281,9 +283,9 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
                           size={20}
                         />
                         <span className="idm-filename">{item.filename}</span>
-                        {item.queueName === "secondary" && (
-                          <span className="mini-pill" title={t("secondaryQueue")}>
-                            Q2
+                        {item.queueName && item.queueName !== "main" && (
+                          <span className="idm-q-badge" title={item.queueName}>
+                            {item.queueName === "secondary" ? "Q2" : item.queueName}
                           </span>
                         )}
                         {item.hashMatched === true && (
@@ -494,23 +496,41 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({
             <Copy size={14} /> {t("copyUrl")}
           </button>
 
-          <button
-            type="button"
-            onClick={() => {
-              const targetIds =
-                selectedIds.size > 1 && selectedIds.has(ctxMenu.item.id)
-                  ? Array.from(selectedIds)
-                  : [ctxMenu.item.id];
-              const nextQ = ctxMenu.item.queueName === "secondary" ? "main" : "secondary";
-              onAssignQueue(targetIds, nextQ);
-              setCtxMenu(null);
-            }}
-          >
-            <ArrowDown size={14} />{" "}
-            {ctxMenu.item.queueName === "secondary"
-              ? t("moveToMainQueue")
-              : t("moveToSecondaryQueue")}
-          </button>
+          {(queues.length > 0
+            ? queues
+            : [
+                { name: "main", maxConcurrent: 0 },
+                { name: "secondary", maxConcurrent: 1 },
+              ]
+          )
+            .filter(
+              (q) =>
+                q.name.toLowerCase() !== (ctxMenu.item.queueName || "main").toLowerCase()
+            )
+            .map((q) => {
+              const label =
+                q.name === "main"
+                  ? t("moveToMainQueue")
+                  : q.name === "secondary"
+                    ? t("moveToSecondaryQueue")
+                    : `${t("moveToQueuePrefix")} ${q.name}`;
+              return (
+                <button
+                  key={q.name}
+                  type="button"
+                  onClick={() => {
+                    const targetIds =
+                      selectedIds.size > 1 && selectedIds.has(ctxMenu.item.id)
+                        ? Array.from(selectedIds)
+                        : [ctxMenu.item.id];
+                    onAssignQueue(targetIds, q.name);
+                    setCtxMenu(null);
+                  }}
+                >
+                  <ArrowDown size={14} /> {label}
+                </button>
+              );
+            })}
 
           <div className="idm-ctx-sep" />
 

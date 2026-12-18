@@ -195,6 +195,17 @@ export interface SchedulerConfig {
   onComplete: SchedulerOnComplete | string;
 }
 
+export interface QueueConfig {
+  name: string;
+  maxConcurrent: number;
+}
+
+export interface QuotaConfig {
+  enabled: boolean;
+  megabytes: number;
+  hours: number;
+}
+
 export interface AppSettings {
   defaultSaveDir: string;
   maxConcurrentDownloads: number;
@@ -225,6 +236,10 @@ export interface AppSettings {
   scanWithDefender?: boolean;
   categoryDirs?: Record<string, string>;
   prestartWhileConfirm?: boolean;
+  queues?: QueueConfig[];
+  hostConnectionLimits?: Record<string, number>;
+  learnedHostLimits?: Record<string, number>;
+  quota?: QuotaConfig;
 }
 
 export interface ToolCapabilities {

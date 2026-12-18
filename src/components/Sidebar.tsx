@@ -1,5 +1,5 @@
 import React from "react";
-import type { ActiveView, DownloadCategory, DownloadItem, StatusFilter } from "../types";
+import type { ActiveView, DownloadCategory, DownloadItem, QueueConfig, StatusFilter } from "../types";
 import type { TranslationKey } from "../i18n";
 import { normalizeCategory } from "../lib/format";
 import {
@@ -25,8 +25,11 @@ interface SidebarProps {
   turboActiveCount: number;
   statusFilter: StatusFilter;
   categoryFilter: DownloadCategory | null;
+  queueFilter?: string | null;
+  queues?: QueueConfig[];
   onSelectStatus: (s: StatusFilter) => void;
   onSelectCategory: (c: DownloadCategory | null) => void;
+  onSelectQueue?: (q: string | null) => void;
   isPreviewMode: boolean;
   t: (key: TranslationKey) => string;
 }
@@ -47,14 +50,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
   turboActiveCount,
   statusFilter,
   categoryFilter,
+  queueFilter = null,
+  queues = [],
   onSelectStatus,
   onSelectCategory,
+  onSelectQueue,
   t,
 }) => {
   const countByStatus = (st: StatusFilter) => {
     if (st === "all") return downloads.length;
     return downloads.filter((d) => d.status === st).length;
   };
+  const countByQueue = (qName: string) =>
+    downloads.filter(
+      (d) => (d.queueName || "main").toLowerCase() === qName.toLowerCase()
+    ).length;
 
   const countByCategory = (cat: DownloadCategory) =>
     downloads.filter((d) => normalizeCategory(d.category) === cat).length;
@@ -81,7 +91,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       <button
         type="button"
         className={`idm-tree-item ${
-          activeView === "downloads" && statusFilter === "all" && categoryFilter === null
+          activeView === "downloads" && statusFilter === "all" && categoryFilter === null && !queueFilter
             ? "active"
             : ""
         }`}
@@ -89,6 +99,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           onSelectView("downloads");
           onSelectStatus("all");
           onSelectCategory(null);
+          onSelectQueue?.(null);
         }}
       >
         <span className="idm-tree-left">
@@ -101,7 +112,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       </button>
 
       {CATEGORIES.map((c) => {
-        const active = activeView === "downloads" && categoryFilter === c.key;
+        const active = activeView === "downloads" && categoryFilter === c.key && !queueFilter;
         const cnt = countByCategory(c.key);
         return (
           <button
@@ -112,6 +123,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               onSelectView("downloads");
               onSelectStatus("all");
               onSelectCategory(c.key);
+              onSelectQueue?.(null);
             }}
           >
             <span className="idm-tree-left">
@@ -194,13 +206,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
       <button
         type="button"
         className={`idm-tree-item ${
-          activeView === "downloads" && statusFilter === "completed" && !categoryFilter
+          activeView === "downloads" && statusFilter === "completed" && !categoryFilter && !queueFilter
             ? "active"
             : ""
         }`}
         onClick={() => {
           onSelectView("downloads");
           onSelectCategory(null);
+          onSelectQueue?.(null);
           onSelectStatus("completed");
         }}
       >
@@ -212,6 +225,43 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <span className="idm-tree-count tnum">{countByStatus("completed")}</span>
         )}
       </button>
+
+      {queues.length > 0 && onSelectQueue && (
+        <>
+          <div className="idm-tree-group-title">{t("queuesGroupTitle")}</div>
+          {queues.map((q) => {
+            const active =
+              activeView === "downloads" &&
+              queueFilter?.toLowerCase() === q.name.toLowerCase();
+            const cnt = countByQueue(q.name);
+            const label =
+              q.name === "main"
+                ? t("mainQueue")
+                : q.name === "secondary"
+                  ? t("secondaryQueue")
+                  : q.name;
+            return (
+              <button
+                key={q.name}
+                type="button"
+                className={`idm-tree-item ${active ? "active" : ""}`}
+                onClick={() => {
+                  onSelectView("downloads");
+                  onSelectStatus("all");
+                  onSelectCategory(null);
+                  onSelectQueue(q.name);
+                }}
+              >
+                <span className="idm-tree-left">
+                  <SidebarQueuedIcon size={15} />
+                  <span>{label}</span>
+                </span>
+                {cnt > 0 && <span className="idm-tree-count tnum">{cnt}</span>}
+              </button>
+            );
+          })}
+        </>
+      )}
 
       <div className="idm-tree-group-title">{t("navTools")}</div>
 

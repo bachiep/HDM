@@ -53,6 +53,8 @@ struct StealBoard {
     /// chunk_id -> mutable end offset (inclusive)
     ends: std::sync::Mutex<HashMap<u8, Arc<AtomicU64>>>,
     next_id: AtomicU8,
+    /// Extra connections the server refused (503/429 before any byte) -> learned per-host limit.
+    rejected: AtomicU8,
 }
 
 impl StealBoard {
@@ -68,6 +70,7 @@ impl StealBoard {
         Arc::new(Self {
             ends: std::sync::Mutex::new(map),
             next_id: AtomicU8::new(max_id),
+            rejected: AtomicU8::new(0),
         })
     }
 
@@ -1519,7 +1522,112 @@ pub struct DownloadEngine {
     server_mtimes: Arc<RwLock<HashMap<String, SystemTime>>>,
     probe_cache: Arc<std::sync::Mutex<HashMap<String, (Instant, ProbeInfo)>>>,
     prefetch_slots: Arc<Mutex<HashMap<String, PrefetchSlot>>>,
+    quota_state: Arc<Mutex<QuotaState>>,
     persist_to_disk: bool,
+}
+
+const QUOTA_DETAIL_PREFIX: &str = "Download limit reached — resumes in ";
+
+/// Rolling per-second traffic log for the download quota window.
+#[derive(Default)]
+struct QuotaState {
+    log: VecDeque<(Instant, u64)>,
+    used: u64,
+    waiting_until: Option<Instant>,
+}
+
+impl QuotaState {
+    fn prune(&mut self, now: Instant, window: Duration) {
+        while let Some((t, b)) = self.log.front().copied() {
+            if now.duration_since(t) >= window {
+                self.log.pop_front();
+                self.used = self.used.saturating_sub(b);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn record(&mut self, now: Instant, bytes: u64) {
+        match self.log.back_mut() {
+            Some((t, b)) if now.duration_since(*t) < Duration::from_secs(1) => *b += bytes,
+            _ => self.log.push_back((now, bytes)),
+        }
+        self.used = self.used.saturating_add(bytes);
+    }
+}
+
+/// Lower-cased host without a leading `www.` (key for per-server limits).
+pub fn host_key(url: &str) -> Option<String> {
+    let parsed = Url::parse(url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    Some(host.strip_prefix("www.").unwrap_or(&host).to_string())
+}
+
+/// Matches `host` against user limits: exact host, or `*.domain` (domain itself and subdomains).
+pub fn lookup_host_limit(map: &HashMap<String, u8>, host: &str) -> Option<u8> {
+    if let Some(v) = map.get(host) {
+        return Some(*v);
+    }
+    map.iter()
+        .filter_map(|(k, v)| {
+            let suffix = k.strip_prefix("*.")?;
+            (host == suffix || host.ends_with(&format!(".{}", suffix))).then_some((suffix.len(), *v))
+        })
+        .max_by_key(|(len, _)| *len)
+        .map(|(_, v)| v)
+}
+
+/// Keeps queue names unique/clean (with `main` always present) and host-limit keys normalized.
+pub fn sanitize_queue_and_host_settings(s: &mut AppSettings) {
+    let mut seen = HashSet::new();
+    let mut queues = Vec::new();
+    for mut q in std::mem::take(&mut s.queues) {
+        let name: String = q
+            .name
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(40)
+            .collect();
+        if name.is_empty() || !seen.insert(name.to_lowercase()) {
+            continue;
+        }
+        q.name = name;
+        q.max_concurrent = q.max_concurrent.min(32);
+        queues.push(q);
+    }
+    if !seen.contains("main") {
+        queues.insert(
+            0,
+            crate::models::QueueConfig {
+                name: "main".to_string(),
+                max_concurrent: 0,
+            },
+        );
+    }
+    queues.truncate(20);
+    s.queues = queues;
+
+    let clean = |m: &HashMap<String, u8>| -> HashMap<String, u8> {
+        m.iter()
+            .filter_map(|(k, v)| {
+                let mut key = k.trim().to_ascii_lowercase();
+                if let Some(h) = host_key(&key) {
+                    key = h; // a full URL was pasted
+                }
+                let key = key.strip_prefix("www.").map(str::to_string).unwrap_or(key);
+                let valid = !key.is_empty()
+                    && key.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '*' | ':'));
+                valid.then(|| (key, (*v).clamp(1, MAX_CONNECTIONS)))
+            })
+            .collect()
+    };
+    s.host_connection_limits = clean(&s.host_connection_limits);
+    s.learned_host_limits = clean(&s.learned_host_limits);
+    if s.quota.hours == 0 {
+        s.quota.hours = 1;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1579,6 +1687,7 @@ impl DownloadEngine {
             server_mtimes: Arc::new(RwLock::new(HashMap::new())),
             probe_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             prefetch_slots: Arc::new(Mutex::new(HashMap::new())),
+            quota_state: Arc::new(Mutex::new(QuotaState::default())),
             persist_to_disk: true,
         })
     }
@@ -1607,6 +1716,7 @@ impl DownloadEngine {
             server_mtimes: Arc::new(RwLock::new(HashMap::new())),
             probe_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             prefetch_slots: Arc::new(Mutex::new(HashMap::new())),
+            quota_state: Arc::new(Mutex::new(QuotaState::default())),
             persist_to_disk: false,
         })
     }
@@ -1638,6 +1748,7 @@ impl DownloadEngine {
     /// Global limit first, then the per-download override (both are enforced).
     async fn throttle(&self, id: &str, bytes: usize) {
         self.rate_limiter.acquire(bytes).await;
+        self.quota_gate(bytes as u64).await;
         let limit = self
             .item_limits
             .read()
@@ -1720,11 +1831,29 @@ impl DownloadEngine {
 
     async fn update_live_metrics(&self) -> bool {
         let now = Instant::now();
+        let quota_resume = self.quota_state.lock().await.waiting_until;
         let mut downloads = self.downloads.write().await;
         let mut tracker = self.speed_tracker.lock().await;
         let mut any_active = false;
 
         for item in downloads.iter_mut() {
+            if item.status == "downloading" && !item.is_media {
+                match quota_resume {
+                    Some(until) if until > now => {
+                        let mins = until.duration_since(now).as_secs().div_ceil(60);
+                        item.status_detail = Some(format!("{}{} min", QUOTA_DETAIL_PREFIX, mins));
+                    }
+                    _ => {
+                        if item
+                            .status_detail
+                            .as_deref()
+                            .is_some_and(|d| d.starts_with(QUOTA_DETAIL_PREFIX))
+                        {
+                            item.status_detail = None;
+                        }
+                    }
+                }
+            }
             if item.status == "downloading" {
                 any_active = true;
                 if item.status_detail.as_deref() == Some("Muxing Video + Audio...") {
@@ -1826,6 +1955,82 @@ impl DownloadEngine {
             .filter(|d| d.prefetch_prompt.is_none())
             .cloned()
             .collect()
+    }
+
+    // ── IDM "Download limits" (quota) ───────────────────────────────────────────────────────────────────
+
+    /// Blocks transfers once `megabytes` were downloaded within the last `hours`, and lets them
+    /// continue automatically as old traffic leaves the window (no user action needed).
+    async fn quota_gate(&self, bytes: u64) {
+        let quota = self.settings.read().await.quota.clone();
+        if !quota.enabled || quota.megabytes == 0 || quota.hours == 0 {
+            let mut st = self.quota_state.lock().await;
+            st.waiting_until = None;
+            return;
+        }
+        let window = Duration::from_secs(u64::from(quota.hours) * 3600);
+        let limit = quota.megabytes.saturating_mul(1024 * 1024);
+        loop {
+            let wait = {
+                let mut st = self.quota_state.lock().await;
+                let now = Instant::now();
+                st.prune(now, window);
+                if st.used.saturating_add(bytes) <= limit || st.used == 0 {
+                    st.record(now, bytes);
+                    st.waiting_until = None;
+                    None
+                } else {
+                    let until = st
+                        .log
+                        .front()
+                        .map(|(t, _)| *t + window)
+                        .unwrap_or(now + Duration::from_secs(1));
+                    st.waiting_until = Some(until);
+                    Some(until.saturating_duration_since(now))
+                }
+            };
+            match wait {
+                None => return,
+                Some(d) => tokio::time::sleep(d.clamp(Duration::from_millis(50), Duration::from_secs(5))).await,
+            }
+        }
+    }
+
+    // ── Per-server connection limits (IDM Options -> Connection -> exceptions) ─────────────
+
+    /// Connections to open for `url`: the user's per-server limit and the limit HDM learned when
+    /// the server refused extra connections both cap the requested number.
+    pub async fn effective_connections(&self, url: &str, requested: u8) -> u8 {
+        let Some(host) = host_key(url) else {
+            return requested.max(1);
+        };
+        let s = self.settings.read().await;
+        let mut out = requested.max(1);
+        if let Some(manual) = lookup_host_limit(&s.host_connection_limits, &host) {
+            out = out.min(manual.max(1));
+        }
+        if let Some(learned) = s.learned_host_limits.get(&host).copied() {
+            out = out.min(learned.max(1));
+        }
+        out
+    }
+
+    async fn learn_host_limit(&self, url: &str, allowed: u8) {
+        let Some(host) = host_key(url) else {
+            return;
+        };
+        let allowed = allowed.max(1);
+        let snapshot = {
+            let mut s = self.settings.write().await;
+            let entry = s.learned_host_limits.entry(host).or_insert(allowed);
+            if allowed < *entry {
+                *entry = allowed;
+            }
+            s.clone()
+        };
+        if self.persist_to_disk {
+            let _ = tokio::task::spawn_blocking(move || storage::save_settings(&snapshot)).await;
+        }
     }
 
     // ── IDM "start download immediately while showing Download File Info dialog" ───────────
@@ -2131,6 +2336,7 @@ impl DownloadEngine {
             return Err("Invalid Custom User-Agent".to_string());
         }
         new_settings.custom_user_agent = new_settings.custom_user_agent.trim().to_string();
+        sanitize_queue_and_host_settings(&mut new_settings);
         let rebuilt_client = build_http_client(&new_settings.proxy_url, &new_settings.custom_user_agent)?;
 
         if self.persist_to_disk {
@@ -2632,9 +2838,15 @@ impl DownloadEngine {
     }
 
     pub async fn schedule_queue(self: &Arc<Self>) {
-        let (max_concurrent, sched) = {
+        let (max_concurrent, sched, queue_limits) = {
             let s = self.settings.read().await;
-            (s.max_concurrent_downloads.max(1) as usize, s.scheduler.clone())
+            let limits: HashMap<String, usize> = s
+                .queues
+                .iter()
+                .filter(|q| q.max_concurrent > 0)
+                .map(|q| (q.name.to_lowercase(), q.max_concurrent as usize))
+                .collect();
+            (s.max_concurrent_downloads.max(1) as usize, s.scheduler.clone(), limits)
         };
         // When the scheduler is enabled, queued items only start inside the time window.
         if !scheduler_allows_now(&sched) {
@@ -2653,6 +2865,11 @@ impl DownloadEngine {
 
             let mut slots = max_concurrent - active_count;
             let mut ids = Vec::new();
+            // Per-queue "files at the same time" (IDM Scheduler -> Files in the queue).
+            let mut active_per_queue: HashMap<String, usize> = HashMap::new();
+            for d in list.iter().filter(|d| d.status == "downloading" || d.status == "verifying") {
+                *active_per_queue.entry(d.queue_name.to_lowercase()).or_default() += 1;
+            }
             // Pick highest priority first; for equal priority, start oldest queued item (highest index).
             let mut queued_candidates: Vec<(usize, i32)> = list
                 .iter()
@@ -2666,10 +2883,17 @@ impl DownloadEngine {
                 if slots == 0 {
                     break;
                 }
+                let q = list[idx].queue_name.to_lowercase();
+                if let Some(limit) = queue_limits.get(&q) {
+                    if active_per_queue.get(&q).copied().unwrap_or(0) >= *limit {
+                        continue;
+                    }
+                }
                 let item = &mut list[idx];
                 item.status = "downloading".to_string();
                 item.error = None;
                 ids.push(item.id.clone());
+                *active_per_queue.entry(q).or_default() += 1;
                 slots -= 1;
             }
             ids
@@ -2751,13 +2975,13 @@ impl DownloadEngine {
         let clean: String = queue_name
             .trim()
             .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-            .take(32)
+            .filter(|c| !c.is_control())
+            .take(40)
             .collect();
         let target_q = if clean.is_empty() {
             "main".to_string()
         } else {
-            clean.to_ascii_lowercase()
+            clean
         };
         {
             let mut list = self.downloads.write().await;
@@ -4566,7 +4790,7 @@ impl DownloadEngine {
                     .await
                     .map_err(|e| format!("Pre-allocation task panicked: {}", e))??;
 
-                    split_chunks(sz, item_snapshot.connections)
+                    split_chunks(sz, self.effective_connections(&effective_url, item_snapshot.connections).await)
                 }
                 (_, Some(sz)) => {
                     vec![ChunkProgress {
@@ -4799,6 +5023,7 @@ impl DownloadEngine {
         let board = StealBoard::from_chunks(&chunks);
         let mut round_chunks = chunks;
         let mut last_error: Option<String> = None;
+        let mut initial_workers: Option<usize> = None;
 
         for _round in 0..MAX_RECOVERY_ROUNDS {
             let bytes_before = self.chunk_bytes_done(id).await;
@@ -4847,11 +5072,21 @@ impl DownloadEngine {
                 }));
             }
 
+            let spawned = handles.len();
             for h in handles {
                 match h.await {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => last_error = Some(e),
                     Err(join_err) => last_error = Some(format!("Chunk worker failed: {}", join_err)),
+                }
+            }
+
+            if initial_workers.is_none() {
+                initial_workers = Some(spawned);
+                let rejected = board.rejected.load(Ordering::Acquire) as usize;
+                if rejected > 0 && spawned > 1 {
+                    let allowed = spawned.saturating_sub(rejected).max(1) as u8;
+                    self.learn_host_limit(url, allowed).await;
                 }
             }
 
@@ -4983,6 +5218,22 @@ impl DownloadEngine {
                 Ok(r) => {
                     let status = r.status();
                     let msg = format!("Chunk {} HTTP error {}", chunk_id, status);
+                    // An extra connection refused before sending any byte means the server caps
+                    // connections: drop it (its range is adopted by the others) instead of hammering.
+                    if (status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+                        || status == reqwest::StatusCode::TOO_MANY_REQUESTS)
+                        && chunk_id != 0
+                        && chunk.downloaded == 0
+                        && attempt == 0
+                    {
+                        board.rejected.fetch_add(1, Ordering::AcqRel);
+                        self.update_chunk_state(download_id, chunk_id, chunk.downloaded, "error")
+                            .await;
+                        return Err(format!(
+                            "Chunk {} refused by server (HTTP {}): connection limit",
+                            chunk_id, status
+                        ));
+                    }
                     if is_retryable_http_status(status) && attempt < max_retries {
                         self.increment_retry_count(download_id).await;
                         let delay = Duration::from_millis(compute_retry_backoff_ms(
@@ -8119,5 +8370,91 @@ https://example.com/file2.iso
         assert!(leftovers.is_empty(), "no staging files left behind");
         server.abort();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn test_v42_per_queue_limits_host_caps_and_quota_window() {
+        // 1) Host wildcard & manual + learned limits
+        let engine = DownloadEngine::new_for_test();
+        {
+            let mut s = engine.settings.write().await;
+            s.host_connection_limits.insert("*.example.org".to_string(), 4);
+            s.host_connection_limits.insert("cdn.example.org".to_string(), 2);
+            s.learned_host_limits.insert("slow.example.org".to_string(), 1);
+            sanitize_queue_and_host_settings(&mut s);
+        }
+        assert_eq!(engine.effective_connections("https://dl.example.org/a.zip", 8).await, 4);
+        assert_eq!(engine.effective_connections("https://cdn.example.org/a.zip", 8).await, 2);
+        assert_eq!(engine.effective_connections("https://slow.example.org/a.zip", 8).await, 1);
+        assert_eq!(engine.effective_connections("https://other.net/a.zip", 8).await, 8);
+
+        // 2) Auto-learning a server connection cap on HTTP 503
+        let payload = test_payload(2 * 1024 * 1024);
+        let cfg = FaultCfg { max_concurrent: 2, support_range: true, ..Default::default() };
+        let (addr, _stats, server) = spawn_fault_server(Arc::clone(&payload), cfg).await;
+        let dir = std::env::temp_dir().join(format!("hdm_v42_learn_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let url = format!("http://{}/cap.bin", addr);
+        let added = engine
+            .add_download(AddDownloadRequest {
+                url: url.clone(),
+                filename: Some("cap.bin".to_string()),
+                save_dir: Some(dir.to_string_lossy().to_string()),
+                connections: Some(6),
+                use_ytdlp: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let done = wait_for_status(&engine, &added.id, &["completed", "error"], 60).await;
+        assert_eq!(done.status, "completed", "{:?}", done.error);
+        let learned = engine.settings.read().await.learned_host_limits.get("127.0.0.1").copied();
+        assert!(learned.is_some_and(|n| n <= 3), "expected learned cap <= 3, got {:?}", learned);
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 3) Per-queue max_concurrent enforcement (custom queue limited to 1)
+        let q_engine = DownloadEngine::new_for_test();
+        {
+            let mut s = q_engine.settings.write().await;
+            s.max_concurrent_downloads = 4;
+            s.queues.push(crate::models::QueueConfig {
+                name: "Night Sync".to_string(),
+                max_concurrent: 1,
+            });
+            sanitize_queue_and_host_settings(&mut s);
+        }
+        for i in 0..2 {
+            let it = q_engine
+                .add_download(AddDownloadRequest {
+                    url: format!("https://example.net/q{}.bin", i),
+                    filename: Some(format!("q{}.bin", i)),
+                    queue_name: Some("Night Sync".to_string()),
+                    start_paused: Some(true),
+                    use_ytdlp: Some(false),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(it.queue_name, "Night Sync");
+        }
+        // Mark first as active and second as queued, then schedule: second must stay queued
+        {
+            let mut list = q_engine.downloads.write().await;
+            list[0].status = "downloading".to_string();
+            list[1].status = "queued".to_string();
+        }
+        q_engine.schedule_queue().await;
+        let list = q_engine.get_downloads().await;
+        let active_night = list.iter().filter(|d| d.queue_name == "Night Sync" && d.status == "downloading").count();
+        assert_eq!(active_night, 1, "Night Sync queue max_concurrent=1 must be enforced");
+
+        // 4) Rolling QuotaState window
+        let mut qs = QuotaState::default();
+        let t0 = Instant::now();
+        qs.record(t0, 500);
+        assert_eq!(qs.used, 500);
+        qs.prune(t0 + Duration::from_secs(10), Duration::from_secs(5));
+        assert_eq!(qs.used, 0);
     }
 }

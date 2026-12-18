@@ -164,6 +164,7 @@ export const App: React.FC = () => {
   const [turboJobs, setTurboJobs] = useState<TurboCopyJob[]>([]);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [categoryFilter, setCategoryFilter] = useState<DownloadCategory | null>(null);
+  const [queueFilter, setQueueFilter] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -505,13 +506,19 @@ export const App: React.FC = () => {
         }
       }
 
+      if (queueFilter) {
+        if ((item.queueName || "main").toLowerCase() !== queueFilter.toLowerCase()) {
+          return false;
+        }
+      }
+
       if (q) {
         const hay = `${item.filename} ${item.url} ${item.category}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [downloads, statusFilter, categoryFilter, searchQuery]);
+  }, [downloads, statusFilter, categoryFilter, queueFilter, searchQuery]);
 
   const selectedItem = useMemo(
     () => downloads.find((d) => d.id === selectedId) ?? null,
@@ -601,36 +608,18 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleStartQueue = async () => {
+  const handleStartQueue = async (queueName = "main") => {
     try {
-      await startQueue("main");
+      await startQueue(queueName);
       pushToast(t("toastQueueStarted"), "info");
     } catch (err) {
       pushToast(err instanceof Error ? err.message : String(err), "error");
     }
   };
 
-  const handleStopQueue = async () => {
+  const handleStopQueue = async (queueName = "main") => {
     try {
-      await stopQueue("main");
-      pushToast(t("toastQueueStopped"), "info");
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "error");
-    }
-  };
-
-  const handleStartSecondaryQueue = async () => {
-    try {
-      await startQueue("secondary");
-      pushToast(t("toastQueueStarted"), "info");
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "error");
-    }
-  };
-
-  const handleStopSecondaryQueue = async () => {
-    try {
-      await stopQueue("secondary");
+      await stopQueue(queueName);
       pushToast(t("toastQueueStopped"), "info");
     } catch (err) {
       pushToast(err instanceof Error ? err.message : String(err), "error");
@@ -642,10 +631,13 @@ export const App: React.FC = () => {
       for (const id of ids) {
         await setDownloadQueue(id, queueName);
       }
-      pushToast(
-        `${ids.length} → ${queueName === "secondary" ? t("secondaryQueue") : t("mainQueue")}`,
-        "info"
-      );
+      const qLabel =
+        queueName === "main"
+          ? t("mainQueue")
+          : queueName === "secondary"
+            ? t("secondaryQueue")
+            : queueName;
+      pushToast(`${ids.length} → ${qLabel}`, "info");
     } catch (err) {
       pushToast(err instanceof Error ? err.message : String(err), "error");
     }
@@ -927,10 +919,9 @@ export const App: React.FC = () => {
         }}
         onPauseAll={handlePauseAll}
         onResumeAll={handleResumeAll}
-        onStartQueue={handleStartQueue}
-        onStopQueue={handleStopQueue}
-        onStartSecondaryQueue={handleStartSecondaryQueue}
-        onStopSecondaryQueue={handleStopSecondaryQueue}
+        queues={settings.queues}
+        onStartQueue={(q) => void handleStartQueue(q)}
+        onStopQueue={(q) => void handleStopQueue(q)}
         onClearCompleted={() => void handleClearCompleted()}
         onDeleteSelected={() => {
           if (selectedItem) setDeleteTarget(selectedItem);
@@ -952,8 +943,11 @@ export const App: React.FC = () => {
           turboActiveCount={turboActiveCount}
           statusFilter={statusFilter}
           categoryFilter={categoryFilter}
+          queueFilter={queueFilter}
+          queues={settings.queues}
           onSelectStatus={setStatusFilter}
           onSelectCategory={setCategoryFilter}
+          onSelectQueue={setQueueFilter}
           isPreviewMode={isPreviewMode}
           t={t}
         />
@@ -991,6 +985,7 @@ export const App: React.FC = () => {
             items={filteredDownloads}
             selectedId={selectedId}
             selectedIds={selectedIds}
+            queues={settings.queues}
             verifyingId={verifyingId}
             onSelect={(id) => {
               setSelectedId(id);

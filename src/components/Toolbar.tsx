@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { Search, X } from "lucide-react";
-import type { ActiveView, DownloadItem, Language, ThemeMode } from "../types";
+import type { ActiveView, DownloadItem, Language, QueueConfig, ThemeMode } from "../types";
 import type { TranslationKey } from "../i18n";
 import { LANGUAGES } from "../i18n";
 import {
@@ -31,10 +31,9 @@ interface ToolbarProps {
   onPauseSelected: () => void;
   onPauseAll: () => void;
   onResumeAll: () => void;
-  onStartQueue: () => void;
-  onStopQueue: () => void;
-  onStartSecondaryQueue: () => void;
-  onStopSecondaryQueue: () => void;
+  queues?: QueueConfig[];
+  onStartQueue: (queueName?: string) => void;
+  onStopQueue: (queueName?: string) => void;
   onClearCompleted: () => void;
   onCleanupMissing: () => void;
   onDeleteSelected: () => void;
@@ -67,10 +66,9 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   onPauseSelected,
   onPauseAll,
   onResumeAll,
+  queues = [],
   onStartQueue,
   onStopQueue,
-  onStartSecondaryQueue,
-  onStopSecondaryQueue,
   onClearCompleted,
   onCleanupMissing,
   onDeleteSelected,
@@ -182,18 +180,26 @@ export const Toolbar: React.FC<ToolbarProps> = ({
                 {t("pauseAll")}
               </button>
               <div className="idm-ctx-sep" />
-              <button type="button" onClick={() => runAndClose(onStartQueue)}>
-                {t("startQueue")}
-              </button>
-              <button type="button" onClick={() => runAndClose(onStopQueue)}>
-                {t("stopQueue")}
-              </button>
-              <button type="button" onClick={() => runAndClose(onStartSecondaryQueue)}>
-                {t("startSecondaryQueue")}
-              </button>
-              <button type="button" onClick={() => runAndClose(onStopSecondaryQueue)}>
-                {t("stopSecondaryQueue")}
-              </button>
+              {(queues.length > 0 ? queues : [{ name: "main", maxConcurrent: 0 }, { name: "secondary", maxConcurrent: 1 }]).map(
+                (q) => {
+                  const qLabel =
+                    q.name === "main"
+                      ? t("mainQueue")
+                      : q.name === "secondary"
+                        ? t("secondaryQueue")
+                        : q.name;
+                  return (
+                    <React.Fragment key={q.name}>
+                      <button type="button" onClick={() => runAndClose(() => onStartQueue(q.name))}>
+                        {t("startQueue")} — {qLabel}
+                      </button>
+                      <button type="button" onClick={() => runAndClose(() => onStopQueue(q.name))}>
+                        {t("stopQueue")} — {qLabel}
+                      </button>
+                    </React.Fragment>
+                  );
+                }
+              )}
               <button
                 type="button"
                 disabled={!hasCompletedDownloads}

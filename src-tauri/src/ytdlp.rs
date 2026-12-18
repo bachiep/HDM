@@ -1749,8 +1749,7 @@ pub async fn fetch_douyin_share_item(url: &url::Url) -> Result<DouyinShareItem, 
     Err("Douyin share page unavailable".to_string())
 }
 
-async fn resolve_douyin_share(url: &url::Url) -> Option<TikwmFallback> {
-    let item = fetch_douyin_share_item(url).await.ok()?;
+fn douyin_item_to_fallback(item: DouyinShareItem) -> Option<TikwmFallback> {
     let checked = |raw: Option<String>| -> Option<String> {
         let parsed = validate_url(raw?.as_str()).ok()?;
         if crate::engine::is_internal_or_private_url(&parsed) {
@@ -1772,6 +1771,48 @@ async fn resolve_douyin_share(url: &url::Url) -> Option<TikwmFallback> {
         sd_url,
         music_url: None,
     })
+}
+
+async fn resolve_douyin_share(url: &url::Url) -> Option<TikwmFallback> {
+    let item = fetch_douyin_share_item(url).await.ok()?;
+    douyin_item_to_fallback(item)
+}
+
+pub fn douyin_item_to_playlist_entries(item: &DouyinShareItem) -> Vec<PlaylistEntry> {
+    let base_title = sanitize_filename(&item.title);
+    if !item.images.is_empty() {
+        return item
+            .images
+            .iter()
+            .filter_map(|raw| {
+                let parsed = validate_url(raw).ok()?;
+                if crate::engine::is_internal_or_private_url(&parsed) {
+                    return None;
+                }
+                Some(parsed.to_string())
+            })
+            .enumerate()
+            .map(|(idx, img_url)| PlaylistEntry {
+                index: idx + 1,
+                title: format!("{}_{:02}", base_title, idx + 1),
+                url: img_url,
+                duration_secs: None,
+            })
+            .collect();
+    }
+    if let Some(video_url) = item.play_url_hd.as_ref().or(item.play_url.as_ref()) {
+        if let Ok(parsed) = validate_url(video_url) {
+            if !crate::engine::is_internal_or_private_url(&parsed) {
+                return vec![PlaylistEntry {
+                    index: 1,
+                    title: base_title,
+                    url: parsed.to_string(),
+                    duration_secs: item.duration_secs,
+                }];
+            }
+        }
+    }
+    Vec::new()
 }
 
 pub async fn resolve_direct_stream(
@@ -2087,8 +2128,34 @@ pub async fn probe_media_info(
     validate_media_target(&validated_url)?;
 
     if is_douyin_url(&validated_url) && cookie_source.map_or(true, |c| c.trim().is_empty()) {
-        if let Some(tk) = resolve_douyin_share(&validated_url).await {
-            return Ok(short_video_probe_result(tk, configured_ffmpeg));
+        if let Ok(item) = fetch_douyin_share_item(&validated_url).await {
+            if !item.images.is_empty() {
+                let ffmpeg_avail = resolve_ffmpeg_path(configured_ffmpeg).is_some()
+                    && resolve_ffprobe_path(configured_ffmpeg).is_some();
+                return Ok(MediaProbeResult {
+                    title: item.title,
+                    uploader: item.author,
+                    duration_secs: None,
+                    thumbnail: item.images.first().cloned().or(item.cover),
+                    is_playlist: true,
+                    playlist_count: Some(item.images.len() as u64),
+                    formats: vec![MediaFormatOption {
+                        format_id: "best".to_string(),
+                        label: format!("Images · {} photos", item.images.len()),
+                        resolution: "original".to_string(),
+                        ext: "jpg".to_string(),
+                        filesize: None,
+                        audio_only: false,
+                        needs_ffmpeg: false,
+                        has_direct_url: true,
+                    }],
+                    subtitles: Vec::new(),
+                    ffmpeg_available: ffmpeg_avail,
+                });
+            }
+            if let Some(tk) = douyin_item_to_fallback(item) {
+                return Ok(short_video_probe_result(tk, configured_ffmpeg));
+            }
         }
     }
 
@@ -2281,6 +2348,15 @@ pub async fn probe_playlist(
 ) -> Result<Vec<PlaylistEntry>, String> {
     let validated_url = validate_url(url)?;
     validate_media_target(&validated_url)?;
+
+    if is_douyin_url(&validated_url) && cookie_source.map_or(true, |c| c.trim().is_empty()) {
+        if let Ok(item) = fetch_douyin_share_item(&validated_url).await {
+            let entries = douyin_item_to_playlist_entries(&item);
+            if !entries.is_empty() {
+                return Ok(entries);
+            }
+        }
+    }
 
     let (p_start, p_end) = build_playlist_range_args(start, end);
     let mut cmd = Command::new(resolve_ytdlp_path());
@@ -3074,6 +3150,15 @@ mod tests {
         let removed = r#"<script>window._ROUTER_DATA = {"loaderData":{"video_(id)/page":{"videoInfoRes":{"item_list":[],"filter_list":[{"filter_reason":"status_self_see"}]}}}};</script>"#;
         let err = parse_douyin_share_html(removed).unwrap_err();
         assert!(err.contains("status_self_see"), "{}", err);
+
+        // Photo-carousel (/note/) post maps cleanly to PlaylistEntry items
+        let carousel_html = r##"<script>window._ROUTER_DATA = {"loaderData":{"note_(id)/page":{"videoInfoRes":{"status_code":0,"item_list":[{"aweme_id":"7123456789012345678","desc":"Summer Album","author":{"nickname":"Tester"},"images":[{"url_list":["https://p3.douyinpic.com/img1.jpeg"]},{"url_list":["https://p3.douyinpic.com/img2.jpeg"]},{"url_list":["http://127.0.0.1/ssrf.jpg"]}],"video":{}}]}}}};</script>"##;
+        let carousel = parse_douyin_share_html(carousel_html).expect("must parse note carousel");
+        assert_eq!(carousel.images.len(), 3);
+        let entries = douyin_item_to_playlist_entries(&carousel);
+        assert_eq!(entries.len(), 2, "loopback SSRF image must be filtered out");
+        assert_eq!(entries[0].title, "Summer Album_01");
+        assert_eq!(entries[1].url, "https://p3.douyinpic.com/img2.jpeg");
     }
 
     /// Live network proof (run with `cargo test -- --ignored live_douyin`): a real Douyin link

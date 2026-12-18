@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>Hyper Download Manager (HDM) v4.1.0</strong> — A clean, instant, open-source multi-connection download manager, Pro Media Studio, and adaptive small-file transfer accelerator built with <strong>Rust</strong>, <strong>Tauri v2</strong>, and <strong>React + TypeScript</strong>.
+  <strong>Hyper Download Manager (HDM) v4.2.0</strong> — A clean, instant, open-source multi-connection download manager, Pro Media Studio, and adaptive small-file transfer accelerator built with <strong>Rust</strong>, <strong>Tauri v2</strong>, and <strong>React + TypeScript</strong>.
 </p>
 
 ---
@@ -12,10 +12,17 @@
 
 Download the pre-built Windows 64-bit installer and Chrome/Edge MV3 extension directly from **[GitHub Releases](https://github.com/bachiep/HDM/releases/latest)**:
 
-- **Desktop App (Windows 10/11 x64)**: `HDM_4.1.0_x64-setup.exe` (NSIS installer — registers Native Messaging host `com.bachiep.hdm`, `.ef2` download list association, and Windows Explorer TurboCopy menu automatically).
-- **Browser Extension (Edge / Chrome MV3)**: `HDM-Extension-v4.1.0.zip` (unzip and load via **Load unpacked** — zero-config automatic pairing).
+- **Desktop App (Windows 10/11 x64)**: `HDM_4.2.0_x64-setup.exe` (NSIS installer — registers Native Messaging host `com.bachiep.hdm`, `.ef2` download list association, and Windows Explorer TurboCopy menu automatically).
+- **Browser Extension (Edge / Chrome MV3)**: `HDM-Extension-v4.2.0.zip` (unzip and load via **Load unpacked** — zero-config automatic pairing).
 
 ---
+
+## Highlights (v4.2.0)
+
+- **Unlimited Custom Queues & Per-Queue Concurrency (`models.rs`, `engine.rs`, `Sidebar.tsx`, `Toolbar.tsx`, `DownloadTable.tsx`, `SettingsModal.tsx`)**: Create unlimited custom queues (e.g., *Main Queue*, *Secondary Queue*, *Night Sync*), each with its own simultaneous-file limit (`maxConcurrent`), filterable directly from the Sidebar tree and selectable in the right-click context menu.
+- **Per-Server Connection Limits + Automatic Learning (`engine.rs`, `SettingsModal.tsx`)**: Configure exact or wildcard (`*.example.com`) connection caps per host, plus automatic learning (`learnedHostLimits`) whenever a server refuses extra connections with HTTP `503`/`429` — HDM remembers and avoids hammering that server on future downloads.
+- **Rolling Download Quota (`engine.rs`, `SettingsModal.tsx`)**: IDM-style volume cap (`Max MB` per `N hours`) that automatically pauses transfers when reached and resumes as old traffic exits the rolling window.
+- **Douyin Photo-Carousel (`/note/`) Support (`ytdlp.rs`)**: Automatically detects and extracts full-resolution Douyin image galleries into batch-downloadable playlist entries without cookies or third-party APIs (with SSRF loopback/private-IP filtering).
 
 ## Highlights (v4.1.0)
 
