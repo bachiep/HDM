@@ -143,25 +143,26 @@ Download the pre-built Windows 64-bit installer and Chrome/Edge MV3 extension di
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────┐
-│                    HDM Desktop App v3.3.2 (Tauri v2)                    │
+│                    HDM Desktop App v4.3.0 (Tauri v2)                    │
 ├───────────────────────────────────┬─────────────────────────────────────┤
 │   Frontend (React + TypeScript)   │      Backend (Rust + Tokio)         │
 │  • Classic IDM Clean UI & 5-Tab   │  • engine.rs: HTTP/2 Range/Retry/EF2│
-│  • ZIP Preview + Batch Checklist  │  • zip_preview.rs: Remote/Local ZIP │
-│  • Pre-Warmed Confirm & Progress  │  • native_host.rs: Persistent Bridge│
-│  • Wildcard [01-24] + Refresh Link│  • media_parser.rs: HLS AES-128/DASH│
+│  • ZIP Preview + Batch Checklist  │  • site_logins.rs: DPAPI Auth Vault │
+│  • Pre-Warmed Confirm & Progress  │  • zip_preview.rs: Remote/Local ZIP │
+│  • Drop Target + Event Sounds     │  • native_host.rs: Persistent Bridge│
+│  • Customizable Table Columns     │  • media_parser.rs: HLS AES-128/DASH│
 │  • 6-Tab Pro Media Studio + Shorts│  • media_tools.rs: Mux/Compress/TTS │
-│  • TurboCopy Panel & Benchmark    │  • grabber.rs: Same-host crawler    │
-│  • Clipboard Prompt + Cookie Test │  • ytdlp.rs: Safe-mux/EJS/TikTok    │
-│  • 8-Language i18n                │  • clipboard.rs & shell_ext.rs      │
+│  • TurboCopy Pause/Move/Benchmark │  • grabber.rs: Wildcard/Host crawler│
+│  • Clipboard Prompt + Cookie Test │  • ytdlp.rs: Safe-mux/EJS/Douyin    │
+│  • 8-Language i18n + Auto-Updater │  • clipboard.rs & shell_ext.rs (CLI)│
 │                                   │  • hasher.rs & turbocopy.rs         │
 │           Tauri v2 IPC            │  • storage.rs: Atomic JSON state    │
-│    (59 commands + 8 events) ◄────►│  • ws_bridge.rs: 127.0.0.1 WS       │
+│    (67 commands + 8 events) ◄────►│  • ws_bridge.rs: 127.0.0.1 WS       │
 └───────────────────────────────────┴──────────────────▲──────────────────┘
                                                        │ ws://127.0.0.1:45890
                                                        │ Origin Check + 64-hex Auth
                                     ┌──────────────────┴──────────────────┐
-                                    │ Chrome / Edge MV3 Extension v3.3.2  │
+                                    │ Chrome / Edge MV3 Extension v4.3.0  │
                                     │ • 0ms Takeover + defexclist + Ping│
                                     │ • Selected/All Links + Multi-Stream│
                                     │ • Signed-CDN / R2 / S3 + 302 Match│
@@ -226,16 +227,24 @@ npm run tauri build
 
 Artifacts produced:
 - Standalone executable: `src-tauri/target/release/hdm.exe`
-- Windows NSIS installer: `src-tauri/target/release/bundle/nsis/HDM_3.3.2_x64-setup.exe`
+- Windows NSIS installer: `src-tauri/target/release/bundle/nsis/HDM_4.3.0_x64-setup.exe`
+
+### 5. Reclaim Build Cache Space (Optional)
+
+Rust incremental `debug` / `release` build artifacts in `src-tauri/target/` can grow to tens of gigabytes over repeated builds. Clean them anytime without affecting source code:
+
+```powershell
+cargo clean --manifest-path src-tauri/Cargo.toml
+```
 
 ---
 
 ## Chrome / Edge Browser Extension Setup (0-Click Auto-Pairing)
 
-1. Install **HDM** using `HDM_3.3.2_x64-setup.exe` (the app registers the `com.bachiep.hdm` Native Messaging Host automatically on first launch).
+1. Install **HDM** using `HDM_4.3.0_x64-setup.exe` (the app registers the `com.bachiep.hdm` Native Messaging Host automatically on first launch).
 2. Open Chrome (`chrome://extensions`) or Microsoft Edge (`edge://extensions`).
 3. Enable **Developer mode** (top-right toggle).
-4. Click **Load unpacked** and select either the `extension/` folder in this repository or the extracted `HDM-Extension-v3.3.2.zip` folder.
+4. Click **Load unpacked** and select either the `extension/` folder in this repository or the extracted `HDM-Extension-v4.3.0.zip` folder.
 5. **No manual token copy-paste is required**: the extension automatically pairs with HDM over Native Messaging (`com.bachiep.hdm`), stays silent with zero console errors when HDM is closed (**Ready (Standby)**), and cold-wakes HDM in `< 500 ms` on any download capture:
    - Matching browser downloads are intercepted at `0 ms` (suppressing the browser downloads popup) and open HDM's pre-warmed **Download File Info** dialog.
    - Hold **`Alt`** while clicking any link to bypass HDM for 3 seconds.
