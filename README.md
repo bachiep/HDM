@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>Hyper Download Manager (HDM) v4.0.0</strong> — A clean, instant, open-source multi-connection download manager, Pro Media Studio, and adaptive small-file transfer accelerator built with <strong>Rust</strong>, <strong>Tauri v2</strong>, and <strong>React + TypeScript</strong>.
+  <strong>Hyper Download Manager (HDM) v4.1.0</strong> — A clean, instant, open-source multi-connection download manager, Pro Media Studio, and adaptive small-file transfer accelerator built with <strong>Rust</strong>, <strong>Tauri v2</strong>, and <strong>React + TypeScript</strong>.
 </p>
 
 ---
@@ -12,10 +12,21 @@
 
 Download the pre-built Windows 64-bit installer and Chrome/Edge MV3 extension directly from **[GitHub Releases](https://github.com/bachiep/HDM/releases/latest)**:
 
-- **Desktop App (Windows 10/11 x64)**: `HDM_4.0.0_x64-setup.exe` (NSIS installer — registers Native Messaging host `com.bachiep.hdm`, `.ef2` download list association, and Windows Explorer TurboCopy menu automatically).
-- **Browser Extension (Edge / Chrome MV3)**: `HDM-Extension-v4.0.0.zip` (unzip and load via **Load unpacked** — zero-config automatic pairing).
+- **Desktop App (Windows 10/11 x64)**: `HDM_4.1.0_x64-setup.exe` (NSIS installer — registers Native Messaging host `com.bachiep.hdm`, `.ef2` download list association, and Windows Explorer TurboCopy menu automatically).
+- **Browser Extension (Edge / Chrome MV3)**: `HDM-Extension-v4.1.0.zip` (unzip and load via **Load unpacked** — zero-config automatic pairing).
 
 ---
+
+## Highlights (v4.1.0)
+
+- **Download engine reliability, the IDM way (`v4.1.0`)** — each item verified by real TCP fault-injection tests (and the same tests fail on v4.0.0):
+  - **Starts downloading while the "Download File Info" dialog is open** (IDM option *Start download immediately while showing Download File Info dialog*, on by default): the transfer runs hidden into a `.hdmpart` staging file, *Start Download* adopts it (moved to the chosen name/folder on completion), *Cancel* deletes it.
+  - **A server that limits connections no longer fails the download**: connections rejected with 503/429 or dropped hand their remaining range to healthy connections (orphan-range adoption + recovery rounds).
+  - **Stalled connections are detected** (no data for 25 s) and reconnected at the exact offset instead of hanging forever.
+  - **Non-resumable (single-stream) downloads retry** with `Range: bytes=N-`, or restart from zero when the server ignores ranges, instead of failing on the first drop.
+  - **One round-trip probe** (`GET Range: bytes=0-0`, HEAD only as fallback) cached between the dialog and the engine start; progress is published every 1 MiB / 200 ms instead of taking the global lock per packet.
+- **Native Douyin downloads** (`ytdlp.rs`): resolves Douyin links (incl. `v.douyin.com` short links and `modal_id`) from the public share page to the **watermark-free 1080p MP4**, without browser cookies or any third-party signing service, then downloads it with the multi-connection engine.
+- **TurboCopy, robocopy-grade** (`turbocopy.rs`): preserves file modified time, **skips identical files on re-runs** (size + time, 2 s FAT tolerance), *If file exists* policy (skip identical / overwrite / skip existing), **a locked or unreadable file is reported and skipped instead of aborting the whole copy**, live instant speed + ETA, failed-file list with one-click **Retry**, and Explorer multi-file paste now uses the same parallel AIMD pipeline (it was a single-threaded loop).
 
 ## Highlights (v4.0.0)
 

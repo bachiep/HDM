@@ -329,6 +329,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <label className="idm-check-row">
                   <input
                     type="checkbox"
+                    checked={draft.prestartWhileConfirm ?? true}
+                    onChange={(e) =>
+                      setDraft((p) => ({
+                        ...p,
+                        prestartWhileConfirm: e.target.checked,
+                      }))
+                    }
+                  />
+                  <span>{t("prestartWhileConfirmLabel")}</span>
+                </label>
+
+                <label className="idm-check-row">
+                  <input
+                    type="checkbox"
                     checked={draft.clipboardWatch}
                     onChange={(e) =>
                       setDraft((p) => ({ ...p, clipboardWatch: e.target.checked }))

@@ -140,6 +140,7 @@ pub async fn spawn_confirm_window(
         }
         // Stale entry whose window no longer exists: clean it up before spawning.
         state.pending_prompts.remove(&existing_id).await;
+        state.engine.cancel_prefetch(&existing_id).await;
     }
 
     // 2. Cap concurrent confirm windows at MAX_OPEN_CONFIRM_WINDOWS to prevent desktop flooding.
@@ -162,8 +163,22 @@ pub async fn spawn_confirm_window(
 
     let payload_for_emit = payload.clone();
     let is_media = payload.is_media;
+    let prefetch_src = (!is_media && !ytdlp::is_ytdlp_url(&payload.url)).then(|| {
+        (payload.url.clone(), payload.filename.clone(), payload.headers.clone())
+    });
     let prompt_id = state.pending_prompts.insert(payload).await;
     let target_height = if is_media { 348.0 } else { 296.0 };
+
+    // IDM: start downloading while the "Download File Info" dialog is still on screen.
+    if let Some((p_url, p_name, p_headers)) = prefetch_src {
+        if state.engine.get_settings().await.prestart_while_confirm {
+            let eng = Arc::clone(&state.engine);
+            let pid = prompt_id.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = eng.start_prefetch(&pid, &p_url, p_name, p_headers).await;
+            });
+        }
+    }
 
     // 3. Fast path: activate pre-warmed standby WebView2 window (< 30ms).
     if let Some(standby_label) = state.pending_prompts.take_ready_standby() {
@@ -238,6 +253,7 @@ pub async fn spawn_confirm_window(
         }
         Err(e) => {
             state.pending_prompts.remove(&prompt_id).await;
+            state.engine.cancel_prefetch(&prompt_id).await;
             Err(format!("Failed to open confirmation window: {}", e))
         }
     }
@@ -293,6 +309,8 @@ async fn remove_pending_prompt(
     prompt_id: String,
 ) -> Result<(), String> {
     state.pending_prompts.remove(&prompt_id).await;
+    // No-op when the dialog already adopted the prefetch via add_download.
+    state.engine.cancel_prefetch(&prompt_id).await;
     Ok(())
 }
 
@@ -1110,9 +1128,12 @@ pub fn run() {
                 if label.starts_with("confirm-") {
                     let app = window.app_handle().clone();
                     tauri::async_runtime::spawn(async move {
-                        let store = &app.state::<AppState>().pending_prompts;
+                        let state = app.state::<AppState>();
+                        let store = &state.pending_prompts;
                         store.clear_standby_if_matches(&label);
-                        store.remove_by_label(&label).await;
+                        if let Some(pid) = store.remove_by_label(&label).await {
+                            state.engine.cancel_prefetch(&pid).await;
+                        }
                     });
                 }
             }

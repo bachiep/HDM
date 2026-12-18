@@ -1199,6 +1199,21 @@ pub async fn resolve_adaptive_streams(
     let validated_url = validate_url(url)?;
     validate_media_target(&validated_url)?;
 
+    if is_douyin_url(&validated_url) && cookie_source.map_or(true, |c| c.trim().is_empty()) {
+        if let Some(tk) = resolve_douyin_share(&validated_url).await {
+            let use_sd = requested_fmt
+                .map(str::trim)
+                .is_some_and(|f| f.eq_ignore_ascii_case("best"));
+            if let Some(stream) = short_video_stream(tk, use_sd) {
+                return Ok(Some(ResolvedAdaptiveStreams {
+                    title: stream.title.clone(),
+                    video: stream,
+                    audio: None,
+                }));
+            }
+        }
+    }
+
     let selector = build_https_adaptive_selector(requested_fmt, has_ffmpeg);
     let mut cmd = Command::new(resolve_ytdlp_path());
     cmd.arg("--dump-single-json")
@@ -1442,6 +1457,12 @@ struct TikwmFallback {
 }
 
 async fn resolve_tikwm_fallback(url: &url::Url) -> Option<TikwmFallback> {
+    // Douyin: tikwm rejects douyin.com links, so resolve natively from the public share page first.
+    if is_douyin_url(url) {
+        if let Some(d) = resolve_douyin_share(url).await {
+            return Some(d);
+        }
+    }
     let encoded: String = url::form_urlencoded::byte_serialize(url.as_str().as_bytes()).collect();
     let api_url = format!("https://www.tikwm.com/api/?url={}&hd=1", encoded);
     let client = reqwest::Client::builder()
@@ -1508,6 +1529,251 @@ async fn resolve_tikwm_fallback(url: &url::Url) -> Option<TikwmFallback> {
     })
 }
 
+// ── Native Douyin resolver (no external signing service) ─────────────────────────────────────────
+// yt-dlp's Douyin extractor needs fresh browser cookies and tikwm rejects douyin.com links.
+// The public mobile share page (`iesdouyin.com/share/video/<id>/`) embeds the full item JSON in
+// `window._ROUTER_DATA`; its `playwm` address becomes the watermark-free `play` address.
+
+const DOUYIN_MOBILE_UA: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
+const MAX_DOUYIN_SHARE_BYTES: usize = 3 * 1024 * 1024;
+
+fn is_douyin_url(url: &url::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let h = host.to_ascii_lowercase();
+    h == "douyin.com" || h.ends_with(".douyin.com") || h == "iesdouyin.com" || h.ends_with(".iesdouyin.com")
+}
+
+/// Extracts the numeric aweme id from the many Douyin URL shapes
+/// (`/video/<id>`, `/note/<id>`, `/share/video/<id>`, `?modal_id=`, `?aweme_id=`, `?vid=`, `?item_ids=`).
+pub fn extract_douyin_aweme_id(raw: &str) -> Option<String> {
+    fn digits_after(s: &str, marker: &str) -> Option<String> {
+        let idx = s.find(marker)? + marker.len();
+        let id: String = s[idx..].chars().take_while(|c| c.is_ascii_digit()).collect();
+        (id.len() >= 15 && id.len() <= 25).then_some(id)
+    }
+    for marker in [
+        "/video/",
+        "/note/",
+        "/slides/",
+        "modal_id=",
+        "aweme_id=",
+        "item_ids=",
+        "vid=",
+        "video%2F",
+    ] {
+        if let Some(id) = digits_after(raw, marker) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DouyinShareItem {
+    pub aweme_id: String,
+    pub title: String,
+    pub author: Option<String>,
+    pub duration_secs: Option<u64>,
+    pub cover: Option<String>,
+    pub width: Option<u64>,
+    pub height: Option<u64>,
+    /// Watermark-free play address (720p as served).
+    pub play_url: Option<String>,
+    /// Watermark-free play address requesting the 1080p rendition.
+    pub play_url_hd: Option<String>,
+    /// Photo-carousel posts (`/note/`) expose their images instead of a video.
+    pub images: Vec<String>,
+}
+
+/// Parses `window._ROUTER_DATA` from a Douyin share page into the first post.
+pub fn parse_douyin_share_html(html: &str) -> Result<DouyinShareItem, String> {
+    let marker = "_ROUTER_DATA = ";
+    let start = html
+        .find(marker)
+        .ok_or_else(|| "Douyin share page has no _ROUTER_DATA".to_string())?
+        + marker.len();
+    let end = html[start..]
+        .find("</script>")
+        .map(|e| start + e)
+        .ok_or_else(|| "Unterminated _ROUTER_DATA script".to_string())?;
+    let raw = html[start..end].trim().trim_end_matches(';');
+    let root: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("Invalid Douyin router JSON: {}", e))?;
+    let loader = root
+        .get("loaderData")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| "Douyin router JSON has no loaderData".to_string())?;
+    let page = loader
+        .iter()
+        .find(|(k, v)| k.ends_with("/page") && v.get("videoInfoRes").is_some())
+        .map(|(_, v)| v)
+        .ok_or_else(|| "Douyin router JSON has no video page".to_string())?;
+    let info = &page["videoInfoRes"];
+    let item = match info.get("item_list").and_then(|l| l.as_array()).and_then(|l| l.first()) {
+        Some(it) => it,
+        None => {
+            let reason = info["filter_list"][0]["filter_reason"]
+                .as_str()
+                .unwrap_or("unavailable");
+            return Err(format!("Douyin post is not available ({})", reason));
+        }
+    };
+
+    let first_url = |v: &serde_json::Value| -> Option<String> {
+        v.get("url_list")?
+            .as_array()?
+            .iter()
+            .filter_map(|u| u.as_str())
+            .map(str::trim)
+            .find(|u| u.starts_with("https://") || u.starts_with("http://"))
+            .map(str::to_string)
+    };
+
+    let video = &item["video"];
+    let play_url = first_url(&video["play_addr"]).map(|u| u.replace("/playwm/", "/play/"));
+    let play_url_hd = play_url.as_ref().map(|u| {
+        if u.contains("ratio=") {
+            let mut out = String::with_capacity(u.len());
+            let mut rest = u.as_str();
+            while let Some(pos) = rest.find("ratio=") {
+                out.push_str(&rest[..pos]);
+                out.push_str("ratio=1080p");
+                let after = &rest[pos + "ratio=".len()..];
+                let skip = after.find('&').unwrap_or(after.len());
+                rest = &after[skip..];
+            }
+            out.push_str(rest);
+            out
+        } else {
+            u.clone()
+        }
+    });
+
+    let images: Vec<String> = item
+        .get("images")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|img| first_url(img)).collect())
+        .unwrap_or_default();
+
+    let aweme_id = item["aweme_id"]
+        .as_str()
+        .map(str::to_string)
+        .or_else(|| item["aweme_id"].as_u64().map(|n| n.to_string()))
+        .unwrap_or_default();
+    let title = item["desc"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Douyin {}", aweme_id));
+
+    if play_url.is_none() && images.is_empty() {
+        return Err("Douyin post has no playable video or images".to_string());
+    }
+
+    Ok(DouyinShareItem {
+        aweme_id,
+        title,
+        author: item["author"]["nickname"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        duration_secs: video["duration"].as_u64().map(|ms| if ms > 10_000 { ms / 1000 } else { ms }),
+        cover: first_url(&video["cover"]),
+        width: video["width"].as_u64(),
+        height: video["height"].as_u64(),
+        play_url,
+        play_url_hd,
+        images,
+    })
+}
+
+fn douyin_http_client() -> Option<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent(DOUYIN_MOBILE_UA)
+        .timeout(Duration::from_secs(15))
+        .redirect(safe_redirect_policy())
+        .build()
+        .ok()
+}
+
+/// Resolves the aweme id, following `v.douyin.com` short links when needed.
+async fn resolve_douyin_aweme_id(url: &url::Url) -> Option<String> {
+    if let Some(id) = extract_douyin_aweme_id(url.as_str()) {
+        return Some(id);
+    }
+    let client = douyin_http_client()?;
+    let resp = client.get(url.as_str()).send().await.ok()?;
+    let final_url = resp.url().clone();
+    if crate::engine::is_internal_or_private_url(&final_url) {
+        return None;
+    }
+    extract_douyin_aweme_id(final_url.as_str())
+}
+
+pub async fn fetch_douyin_share_item(url: &url::Url) -> Result<DouyinShareItem, String> {
+    let id = resolve_douyin_aweme_id(url)
+        .await
+        .ok_or_else(|| "Could not find a Douyin video id in this link".to_string())?;
+    let client = douyin_http_client().ok_or_else(|| "HTTP client init failed".to_string())?;
+    let mut html = Vec::new();
+    for kind in ["video", "note"] {
+        let share = format!("https://www.iesdouyin.com/share/{}/{}/", kind, id);
+        let resp = client
+            .get(&share)
+            .header("Referer", "https://www.douyin.com/")
+            .send()
+            .await
+            .map_err(|e| format!("Douyin share request failed: {}", e))?;
+        if !resp.status().is_success() {
+            continue;
+        }
+        html.clear();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| format!("Douyin share read failed: {}", e))?;
+            if html.len().saturating_add(chunk.len()) > MAX_DOUYIN_SHARE_BYTES {
+                return Err("Douyin share page too large".to_string());
+            }
+            html.extend_from_slice(&chunk);
+        }
+        match parse_douyin_share_html(&String::from_utf8_lossy(&html)) {
+            Ok(item) => return Ok(item),
+            Err(e) if kind == "note" => return Err(e),
+            Err(_) => continue,
+        }
+    }
+    Err("Douyin share page unavailable".to_string())
+}
+
+async fn resolve_douyin_share(url: &url::Url) -> Option<TikwmFallback> {
+    let item = fetch_douyin_share_item(url).await.ok()?;
+    let checked = |raw: Option<String>| -> Option<String> {
+        let parsed = validate_url(raw?.as_str()).ok()?;
+        if crate::engine::is_internal_or_private_url(&parsed) {
+            return None;
+        }
+        Some(parsed.to_string())
+    };
+    let hd_url = checked(item.play_url_hd.clone());
+    let sd_url = checked(item.play_url.clone());
+    if hd_url.is_none() && sd_url.is_none() {
+        return None;
+    }
+    Some(TikwmFallback {
+        title: item.title,
+        uploader: item.author,
+        duration_secs: item.duration_secs,
+        thumbnail: checked(item.cover),
+        hd_url,
+        sd_url,
+        music_url: None,
+    })
+}
+
 pub async fn resolve_direct_stream(
     url: &str,
     headers: Option<&HashMap<String, String>>,
@@ -1515,6 +1781,14 @@ pub async fn resolve_direct_stream(
 ) -> Result<Option<ResolvedStream>, String> {
     let validated_url = validate_url(url)?;
     validate_media_target(&validated_url)?;
+
+    if is_douyin_url(&validated_url) && cookie_source.map_or(true, |c| c.trim().is_empty()) {
+        if let Some(tk) = resolve_douyin_share(&validated_url).await {
+            if let Some(stream) = short_video_stream(tk, false) {
+                return Ok(Some(stream));
+            }
+        }
+    }
 
     let mut cmd = Command::new(resolve_ytdlp_path());
     cmd.arg("--dump-single-json")
@@ -1812,6 +2086,12 @@ pub async fn probe_media_info(
     let validated_url = validate_url(url)?;
     validate_media_target(&validated_url)?;
 
+    if is_douyin_url(&validated_url) && cookie_source.map_or(true, |c| c.trim().is_empty()) {
+        if let Some(tk) = resolve_douyin_share(&validated_url).await {
+            return Ok(short_video_probe_result(tk, configured_ffmpeg));
+        }
+    }
+
     let mut cmd = Command::new(resolve_ytdlp_path());
     cmd.arg("--dump-single-json")
         .arg("--no-warnings")
@@ -1843,58 +2123,7 @@ pub async fn probe_media_info(
     if !output.status.success() {
         if is_tiktok_or_douyin_url(&validated_url) {
             if let Some(tk) = resolve_tikwm_fallback(&validated_url).await {
-                let mut formats = Vec::new();
-                if let Some(hd) = tk.hd_url {
-                    let _ = hd;
-                    formats.push(MediaFormatOption {
-                        format_id: "bestvideo+bestaudio/best".to_string(),
-                        label: "MP4 · HD (No Watermark)".to_string(),
-                        resolution: "1080p".to_string(),
-                        ext: "mp4".to_string(),
-                        filesize: None,
-                        audio_only: false,
-                        needs_ffmpeg: false,
-                        has_direct_url: true,
-                    });
-                }
-                if let Some(sd) = tk.sd_url {
-                    let _ = sd;
-                    formats.push(MediaFormatOption {
-                        format_id: "best".to_string(),
-                        label: "MP4 · SD (No Watermark)".to_string(),
-                        resolution: "720p".to_string(),
-                        ext: "mp4".to_string(),
-                        filesize: None,
-                        audio_only: false,
-                        needs_ffmpeg: false,
-                        has_direct_url: true,
-                    });
-                }
-                if tk.music_url.is_some() {
-                    formats.push(MediaFormatOption {
-                        format_id: "bestaudio/best".to_string(),
-                        label: "M4A · Audio Only".to_string(),
-                        resolution: "audio".to_string(),
-                        ext: "m4a".to_string(),
-                        filesize: None,
-                        audio_only: true,
-                        needs_ffmpeg: false,
-                        has_direct_url: true,
-                    });
-                }
-                let ffmpeg_avail = resolve_ffmpeg_path(configured_ffmpeg).is_some()
-        && resolve_ffprobe_path(configured_ffmpeg).is_some();
-                return Ok(MediaProbeResult {
-                    title: tk.title,
-                    uploader: tk.uploader,
-                    duration_secs: tk.duration_secs,
-                    thumbnail: tk.thumbnail,
-                    is_playlist: false,
-                    playlist_count: None,
-                    formats,
-                    subtitles: Vec::new(),
-                    ffmpeg_available: ffmpeg_avail,
-                });
+                return Ok(short_video_probe_result(tk, configured_ffmpeg));
             }
         }
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1905,6 +2134,74 @@ pub async fn probe_media_info(
         && resolve_ffprobe_path(configured_ffmpeg).is_some();
     let stdout = String::from_utf8_lossy(&output.stdout);
     parse_media_probe_json(&stdout, ffmpeg_avail)
+}
+
+fn short_video_stream(tk: TikwmFallback, prefer_sd: bool) -> Option<ResolvedStream> {
+    let picked = if prefer_sd {
+        tk.sd_url.or(tk.hd_url)
+    } else {
+        tk.hd_url.or(tk.sd_url)
+    }?;
+    Some(ResolvedStream {
+        title: sanitize_filename(&tk.title),
+        ext: "mp4".to_string(),
+        url: picked,
+        filesize: None,
+        headers: HashMap::new(),
+    })
+}
+
+fn short_video_probe_result(tk: TikwmFallback, configured_ffmpeg: &str) -> MediaProbeResult {
+    let mut formats = Vec::new();
+    if tk.hd_url.is_some() {
+        formats.push(MediaFormatOption {
+            format_id: "bestvideo+bestaudio/best".to_string(),
+            label: "MP4 · HD (No Watermark)".to_string(),
+            resolution: "1080p".to_string(),
+            ext: "mp4".to_string(),
+            filesize: None,
+            audio_only: false,
+            needs_ffmpeg: false,
+            has_direct_url: true,
+        });
+    }
+    if tk.sd_url.is_some() {
+        formats.push(MediaFormatOption {
+            format_id: "best".to_string(),
+            label: "MP4 · SD (No Watermark)".to_string(),
+            resolution: "720p".to_string(),
+            ext: "mp4".to_string(),
+            filesize: None,
+            audio_only: false,
+            needs_ffmpeg: false,
+            has_direct_url: true,
+        });
+    }
+    if tk.music_url.is_some() {
+        formats.push(MediaFormatOption {
+            format_id: "bestaudio/best".to_string(),
+            label: "M4A · Audio Only".to_string(),
+            resolution: "audio".to_string(),
+            ext: "m4a".to_string(),
+            filesize: None,
+            audio_only: true,
+            needs_ffmpeg: false,
+            has_direct_url: true,
+        });
+    }
+    let ffmpeg_avail = resolve_ffmpeg_path(configured_ffmpeg).is_some()
+        && resolve_ffprobe_path(configured_ffmpeg).is_some();
+    MediaProbeResult {
+        title: tk.title,
+        uploader: tk.uploader,
+        duration_secs: tk.duration_secs,
+        thumbnail: tk.thumbnail,
+        is_playlist: false,
+        playlist_count: None,
+        formats,
+        subtitles: Vec::new(),
+        ffmpeg_available: ffmpeg_avail,
+    }
 }
 
 pub fn is_valid_youtube_video_id(id: &str) -> bool {
@@ -2739,5 +3036,91 @@ mod tests {
         let parsed = parse_playlist_json(playlist_json).unwrap();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].url, "https://www.youtube.com/watch?v=5GYQDQ5Dbko");
+    }
+
+    #[test]
+    fn test_v41_douyin_aweme_id_and_share_page_parser() {
+        assert_eq!(
+            extract_douyin_aweme_id("https://www.douyin.com/video/6961737553342991651").as_deref(),
+            Some("6961737553342991651")
+        );
+        assert_eq!(
+            extract_douyin_aweme_id("https://www.douyin.com/jingxuan?modal_id=7474811016195411238&x=1").as_deref(),
+            Some("7474811016195411238")
+        );
+        assert_eq!(
+            extract_douyin_aweme_id("https://www.iesdouyin.com/share/video/6982497745948921092/?region=CN").as_deref(),
+            Some("6982497745948921092")
+        );
+        assert_eq!(extract_douyin_aweme_id("https://v.douyin.com/iRNBho6u/"), None);
+        assert_eq!(extract_douyin_aweme_id("https://www.douyin.com/video/123"), None);
+
+        // Trimmed real _ROUTER_DATA layout (captured from iesdouyin.com share page).
+        let html = r##"<html><script>window._ROUTER_DATA = {"loaderData":{"video_layout":null,"video_(id)\u002Fpage":{"videoInfoRes":{"status_code":0,"item_list":[{"aweme_id":"6961737553342991651","desc":"#杨超越 小小水手","author":{"nickname":"杨超越"},"images":null,"video":{"play_addr":{"uri":"v0300","url_list":["https:\u002F\u002Faweme.snssdk.com\u002Faweme\u002Fv1\u002Fplaywm\u002F?video_id=v0300fg10000c2egtqtovkemgno0u7o0&ratio=720p&line=0"]},"cover":{"url_list":["https:\u002F\u002Fp5.douyinpic.com\u002Fcover.webp"]},"duration":19782,"width":1080,"height":1920}}]}}}};</script></html>"##;
+        let item = parse_douyin_share_html(html).expect("must parse share page");
+        assert_eq!(item.aweme_id, "6961737553342991651");
+        assert_eq!(item.author.as_deref(), Some("杨超越"));
+        assert_eq!(item.duration_secs, Some(19));
+        assert_eq!(
+            item.play_url.as_deref(),
+            Some("https://aweme.snssdk.com/aweme/v1/play/?video_id=v0300fg10000c2egtqtovkemgno0u7o0&ratio=720p&line=0"),
+            "playwm (watermarked) must become play (watermark-free)"
+        );
+        assert_eq!(
+            item.play_url_hd.as_deref(),
+            Some("https://aweme.snssdk.com/aweme/v1/play/?video_id=v0300fg10000c2egtqtovkemgno0u7o0&ratio=1080p&line=0")
+        );
+
+        let removed = r#"<script>window._ROUTER_DATA = {"loaderData":{"video_(id)/page":{"videoInfoRes":{"item_list":[],"filter_list":[{"filter_reason":"status_self_see"}]}}}};</script>"#;
+        let err = parse_douyin_share_html(removed).unwrap_err();
+        assert!(err.contains("status_self_see"), "{}", err);
+    }
+
+    /// Live network proof (run with `cargo test -- --ignored live_douyin`): a real Douyin link
+    /// resolves through HDM's own code path (no yt-dlp cookies, no third-party API) to a
+    /// watermark-free 1080p MP4 that the native engine downloads with multiple connections.
+    #[tokio::test]
+    #[ignore]
+    async fn live_douyin_resolve_and_engine_download() {
+        let stream = resolve_direct_stream("https://www.douyin.com/video/6961737553342991651", None, None)
+            .await
+            .expect("resolve must not error")
+            .expect("Douyin must resolve without cookies");
+        assert!(stream.url.contains("/aweme/v1/play/"), "watermark-free address: {}", stream.url);
+        assert!(stream.url.contains("ratio=1080p"), "{}", stream.url);
+
+        let dir = std::env::temp_dir().join(format!("hdm_live_douyin_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = crate::engine::DownloadEngine::new_for_test();
+        let item = engine
+            .add_download(crate::models::AddDownloadRequest {
+                url: stream.url.clone(),
+                filename: Some("douyin_live.mp4".to_string()),
+                save_dir: Some(dir.to_string_lossy().to_string()),
+                use_ytdlp: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(90);
+        let done = loop {
+            let it = engine.get_downloads().await.into_iter().find(|d| d.id == item.id).unwrap();
+            if it.status == "completed" || it.status == "error" {
+                break it;
+            }
+            assert!(std::time::Instant::now() < deadline, "live download timed out");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        assert_eq!(done.status, "completed", "{:?}", done.error);
+        let bytes = std::fs::read(&done.save_path).unwrap();
+        assert!(bytes.len() > 1_000_000, "size {}", bytes.len());
+        assert_eq!(&bytes[4..8], b"ftyp", "must be a real MP4");
+        println!(
+            "LIVE DOUYIN OK: {} bytes, {} connections, title={}",
+            bytes.len(),
+            done.chunks.len(),
+            stream.title
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

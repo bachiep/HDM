@@ -470,6 +470,8 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
           trimEnd: isMediaUrl && trimEnd.trim() ? trimEnd.trim() : undefined,
           cookieSource:
             isMediaUrl && settings?.cookieSource ? settings.cookieSource : undefined,
+          // Adopt the download that already started in the background when this dialog opened.
+          prefetchPromptId: !isMediaUrl && activePromptId ? activePromptId : undefined,
         });
 
         if (speedLimitKbps > 0) {

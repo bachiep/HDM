@@ -7,6 +7,7 @@ import {
   HardDrive,
   Package,
   Play,
+  RotateCw,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
@@ -17,12 +18,13 @@ import {
 } from "lucide-react";
 import type {
   TurboBenchmarkResult,
+  TurboCopyConflict,
   TurboCopyJob,
   TurboCopyMode,
   TurboCopyRequest,
 } from "../types";
 import type { TranslationKey } from "../i18n";
-import { formatBytes, formatPercent, formatSpeed } from "../lib/format";
+import { formatBytes, formatEta, formatPercent, formatSpeed } from "../lib/format";
 import { openLocalFolder, pickDirectory } from "../lib/tauri";
 
 interface TurboCopyPanelProps {
@@ -129,6 +131,7 @@ export const TurboCopyPanel: React.FC<TurboCopyPanelProps> = ({
   const [destDir, setDestDir] = useState("");
   const [mode, setMode] = useState<TurboCopyMode>("auto");
   const [verifyHash, setVerifyHash] = useState(true);
+  const [conflict, setConflict] = useState<TurboCopyConflict>("skip_same");
   const [formError, setFormError] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
 
@@ -173,11 +176,27 @@ export const TurboCopyPanel: React.FC<TurboCopyPanelProps> = ({
         destDir: destDir.trim(),
         mode,
         verifyHash,
+        conflict,
       });
     } catch (err) {
       setFormError(err instanceof Error ? err.message : String(err));
     } finally {
       setStarting(false);
+    }
+  };
+
+  // Re-run a finished job: with "skip_same" only failed or changed files are copied again.
+  const handleRetry = async (job: TurboCopyJob) => {
+    try {
+      await onStartJob({
+        sourceDir: job.sourceDir,
+        destDir: job.destDir,
+        mode: (job.mode as TurboCopyMode) || "auto",
+        verifyHash: job.verifyHash,
+        conflict: "skip_same",
+      });
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -285,6 +304,19 @@ export const TurboCopyPanel: React.FC<TurboCopyPanelProps> = ({
           </div>
 
           <div className="turbo-form-footer">
+            <label className="idm-check-row turbo-conflict-row">
+              <span>{t("turboConflictLabel")}</span>
+              <select
+                className="form-input turbo-conflict-select"
+                value={conflict}
+                onChange={(e) => setConflict(e.target.value as TurboCopyConflict)}
+              >
+                <option value="skip_same">{t("turboConflictSkipSame")}</option>
+                <option value="overwrite">{t("turboConflictOverwrite")}</option>
+                <option value="skip_existing">{t("turboConflictSkipExisting")}</option>
+              </select>
+            </label>
+
             <label className="idm-check-row">
               <input
                 type="checkbox"
@@ -403,6 +435,9 @@ export const TurboCopyPanel: React.FC<TurboCopyPanelProps> = ({
                       ? formatPercent(job.copiedFiles, job.totalFiles)
                       : 0;
               const isRunning = isTurboJobActive(job.status);
+              const failed = job.failedFiles ?? 0;
+              const skipped = job.skippedFiles ?? 0;
+              const eta = job.etaSeconds ?? null;
 
               return (
                 <article key={job.id} className="turbo-card turbo-job-card">
@@ -416,6 +451,16 @@ export const TurboCopyPanel: React.FC<TurboCopyPanelProps> = ({
                           {t(jobStatusKey(job.status))}
                         </span>
                         <span className="mini-pill">{job.mode}</span>
+                        {skipped > 0 && (
+                          <span className="mini-pill tnum" title={t("turboSkippedHint")}>
+                            {t("turboSkippedLabel")} {skipped.toLocaleString()}
+                          </span>
+                        )}
+                        {failed > 0 && (
+                          <span className="mini-pill turbo-failed-pill tnum">
+                            {t("turboFailedLabel")} {failed.toLocaleString()}
+                          </span>
+                        )}
                         {job.verifyHash && job.verifiedCount > 0 && (
                           <span className="mini-pill verified-ok tnum">
                             <ShieldCheck size={11} />
@@ -428,6 +473,17 @@ export const TurboCopyPanel: React.FC<TurboCopyPanelProps> = ({
                     </div>
 
                     <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                      {!isRunning && (failed > 0 || job.status === "error" || job.status === "cancelled") && (
+                        <button
+                          type="button"
+                          className="idm-mini-btn"
+                          title={t("turboRetryHint")}
+                          onClick={() => void handleRetry(job)}
+                        >
+                          <RotateCw size={12} />
+                          <span>{t("turboRetry")}</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="idm-mini-btn"
@@ -487,6 +543,12 @@ export const TurboCopyPanel: React.FC<TurboCopyPanelProps> = ({
                         {formatSpeed(job.speedBytesPerSec)}
                       </span>
                     </div>
+                    {isRunning && eta !== null && (
+                      <div className="speed-metric">
+                        <span className="speed-metric-label">{t("etaLabel")}</span>
+                        <span className="speed-metric-value">{formatEta(eta)}</span>
+                      </div>
+                    )}
                     <div className="speed-metric">
                       <span className="speed-metric-label">
                         {t("turboFilesPerSecLabel")}
@@ -509,6 +571,20 @@ export const TurboCopyPanel: React.FC<TurboCopyPanelProps> = ({
                   </div>
 
                   {job.error && <div className="dl-error-banner">{job.error}</div>}
+                  {failed > 0 && (job.failedSamples?.length ?? 0) > 0 && (
+                    <details className="turbo-failed-details">
+                      <summary>
+                        {t("turboFailedListTitle")} ({failed.toLocaleString()})
+                      </summary>
+                      <ul>
+                        {job.failedSamples!.map((line, idx) => (
+                          <li key={idx} className="kv-mono">
+                            {line}
+                          </li>
+                        ))}
+                      </ul>
+                    </details>
+                  )}
                 </article>
               );
             })}

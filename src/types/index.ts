@@ -95,6 +95,7 @@ export interface AddDownloadRequest {
   embedMetadata?: boolean;
   embedThumbnail?: boolean;
   sponsorblock?: boolean;
+  prefetchPromptId?: string;
 }
 
 export interface MediaFormatOption {
@@ -223,6 +224,7 @@ export interface AppSettings {
   preserveServerTimestamp?: boolean;
   scanWithDefender?: boolean;
   categoryDirs?: Record<string, string>;
+  prestartWhileConfirm?: boolean;
 }
 
 export interface ToolCapabilities {
@@ -290,11 +292,14 @@ export type ActiveView = "downloads" | "turbocopy" | "mediatools";
 
 export type TurboCopyMode = "auto" | "ssd" | "removable" | "burst_tar";
 
+export type TurboCopyConflict = "skip_same" | "overwrite" | "skip_existing";
+
 export interface TurboCopyRequest {
   sourceDir: string;
   destDir: string;
   mode: TurboCopyMode;
   verifyHash: boolean;
+  conflict?: TurboCopyConflict;
 }
 
 export interface TurboCopyJob {
@@ -316,6 +321,11 @@ export interface TurboCopyJob {
   error: string | null;
   statusDetail?: string | null;
   createdAt: string;
+  conflict?: TurboCopyConflict | string;
+  skippedFiles?: number;
+  failedFiles?: number;
+  failedSamples?: string[];
+  etaSeconds?: number | null;
 }
 
 export interface TurboBenchmarkResult {

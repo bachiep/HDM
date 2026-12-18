@@ -76,6 +76,13 @@ pub struct DownloadItem {
     pub retry_count: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_detail: Option<String>,
+    /// Set while the "Download File Info" dialog is still open: the download already runs in the
+    /// background (IDM "start download immediately while showing the dialog") but stays hidden.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefetch_prompt: Option<String>,
+    /// Destination chosen in the dialog; the staging file is moved here when the download finishes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_path: Option<String>,
 }
 
 fn default_queue_name() -> String {
@@ -121,6 +128,9 @@ pub struct AddDownloadRequest {
     pub embed_thumbnail: Option<bool>,
     #[serde(default)]
     pub sponsorblock: Option<bool>,
+    /// Adopt the background download started when the confirm dialog for this prompt opened.
+    #[serde(default)]
+    pub prefetch_prompt_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -256,6 +266,9 @@ pub struct AppSettings {
     pub scan_with_defender: bool,
     #[serde(default)]
     pub category_dirs: HashMap<String, String>,
+    /// IDM: "Start download immediately while showing Download File Info dialog".
+    #[serde(default = "default_true")]
+    pub prestart_while_confirm: bool,
 }
 
 impl Default for AppSettings {
@@ -295,6 +308,7 @@ impl Default for AppSettings {
             preserve_server_timestamp: true,
             scan_with_defender: false,
             category_dirs: HashMap::new(),
+            prestart_while_confirm: true,
         }
     }
 }
