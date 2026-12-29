@@ -1553,8 +1553,8 @@ export async function checkHdmUpdate(): Promise<import("../types").HdmUpdateInfo
     return invoke<import("../types").HdmUpdateInfo>("check_hdm_update");
   }
   return {
-    currentVersion: "4.4.0",
-    latestVersion: "4.4.0",
+    currentVersion: "4.4.1",
+    latestVersion: "4.4.1",
     hasUpdate: false,
     releaseUrl: "https://github.com/bachiep/HDM/releases/latest",
     installerUrl: null,

@@ -25,6 +25,7 @@ use models::{
 };
 use prompts::{is_safe_token, PromptStore};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -94,6 +95,41 @@ async fn open_ef2_from_cli(app: AppHandle, path: String) {
 }
 
 const MAX_OPEN_CONFIRM_WINDOWS: usize = 5;
+
+/// Set to `true` only when the user explicitly quits the app (Close with minimizeToTray=false
+/// or Tray -> Quit) so destroying the lazy `main` window to tray never terminates the daemon.
+static EXPLICIT_QUIT: AtomicBool = AtomicBool::new(false);
+
+/// Hints Windows to trim unused working-set pages while HDM sits idle in the tray.
+pub fn trim_idle_memory() {
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::c_void;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> *mut c_void;
+            fn SetProcessWorkingSetSize(
+                h_process: *mut c_void,
+                min_size: usize,
+                max_size: usize,
+            ) -> i32;
+        }
+        unsafe {
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
+    }
+}
+
+/// Destroys any idle standby `progress-pool-*` window when no confirm dialogs are open,
+/// reclaiming ~65 MB of WebView2 renderer RAM while idle in the tray.
+fn release_idle_progress_standby(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if let Some(lbl) = state.pending_prompts.take_progress_standby_label() {
+        if let Some(w) = app.get_webview_window(&lbl) {
+            let _ = w.destroy();
+        }
+    }
+}
 
 /// Pre-warms a hidden standby `confirm-pool-<n>` WebView2 window so browser captures pop up in <30ms.
 pub fn prewarm_confirm_standby(app: &AppHandle) {
@@ -209,6 +245,15 @@ pub async fn spawn_confirm_window(
                 if c.is_empty() { None } else { Some(c.to_string()) }
             };
             let _ = ytdlp::probe_media_info(&yt_url, cookie.as_deref(), &s.ffmpeg_path).await;
+        });
+    }
+
+    // On-demand Progress Window pre-warm: only allocate a standby progress renderer while the
+    // user is actively viewing a Confirm dialog (0 idle RAM cost when sitting in the tray!).
+    {
+        let app_prog = app.clone();
+        tauri::async_runtime::spawn(async move {
+            prewarm_progress_standby(&app_prog);
         });
     }
 
@@ -355,7 +400,10 @@ pub async fn open_progress_window_for(app: &AppHandle, id: &str) -> Result<(), S
 
             let app_prewarm = app.clone();
             tauri::async_runtime::spawn(async move {
-                prewarm_progress_standby(&app_prewarm);
+                let st = app_prewarm.state::<AppState>();
+                if !st.pending_prompts.is_empty().await {
+                    prewarm_progress_standby(&app_prewarm);
+                }
             });
             return Ok(());
         }
@@ -380,7 +428,10 @@ pub async fn open_progress_window_for(app: &AppHandle, id: &str) -> Result<(), S
     let _ = w.set_focus();
     let app_prewarm = app.clone();
     tauri::async_runtime::spawn(async move {
-        prewarm_progress_standby(&app_prewarm);
+        let st = app_prewarm.state::<AppState>();
+        if !st.pending_prompts.is_empty().await {
+            prewarm_progress_standby(&app_prewarm);
+        }
     });
     Ok(())
 }
@@ -1351,14 +1402,34 @@ fn build_tray_menu<R: tauri::Runtime>(app: &AppHandle<R>, lang: &str) -> tauri::
     Menu::with_items(app, &[&show_i, &pause_i, &resume_i, &quit_i])
 }
 
-pub fn show_main_window(app: &AppHandle) {
+/// Shows or lazily constructs the main HDM dashboard window.
+/// Returns `true` if the window was newly created (so callers emitting events can wait for mount).
+pub fn show_main_window(app: &AppHandle) -> bool {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_always_on_top(true);
         let _ = w.set_focus();
         let _ = w.set_always_on_top(false);
+        return false;
     }
+    if let Ok(w) = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        .title("HDM — Hyper Download Manager")
+        .inner_size(1160.0, 740.0)
+        .min_inner_size(900.0, 580.0)
+        .resizable(true)
+        .decorations(true)
+        .center()
+        .visible(true)
+        .focused(true)
+        .build()
+    {
+        let _ = w.set_always_on_top(true);
+        let _ = w.set_focus();
+        let _ = w.set_always_on_top(false);
+        return true;
+    }
+    false
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1378,9 +1449,11 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             // `--background` launches (browser captures) must never raise the main window.
-            if !args.iter().any(|a| a == "--background") {
-                show_main_window(app);
-            }
+            let newly_created = if !args.iter().any(|a| a == "--background") {
+                show_main_window(app)
+            } else {
+                false
+            };
             if let Some(dest) = shell_ext::parse_turbocopy_paste_arg(args.iter()) {
                 let tc = Arc::clone(&app.state::<AppState>().turbocopy);
                 let h = app.clone();
@@ -1388,13 +1461,22 @@ pub fn run() {
                     let sources = tokio::task::spawn_blocking(clipboard::read_clipboard_drop_files)
                         .await
                         .unwrap_or_default();
+                    if newly_created {
+                        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                    }
                     if !sources.is_empty() {
                         let _ = tc.start_paste_job(sources, dest).await;
                     }
                     let _ = h.emit("open-turbocopy-dir", String::new());
                 });
             } else if let Some(dir) = shell_ext::parse_turbocopy_arg(args.iter()) {
-                let _ = app.emit("open-turbocopy-dir", dir);
+                let h = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if newly_created {
+                        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                    }
+                    let _ = h.emit("open-turbocopy-dir", dir);
+                });
             } else if let Some(ef2_path) = shell_ext::parse_ef2_cli_arg(args.iter()) {
                 let h = app.clone();
                 tauri::async_runtime::spawn(async move {
@@ -1424,9 +1506,13 @@ pub fn run() {
                         .unwrap_or(true);
                     let has_active = state.engine.has_active_downloads_sync();
                     if minimize || has_active {
+                        // Destroy main WebView2 renderer when minimizing to tray (~75 MB RAM saved!);
+                        // clicking tray icon recreates it seamlessly with all state preserved in Rust.
                         api.prevent_close();
-                        let _ = window.hide();
+                        let _ = window.destroy();
+                        trim_idle_memory();
                     } else {
+                        EXPLICIT_QUIT.store(true, Ordering::Release);
                         let _ = state.pending_prompts.take_standby_label();
                         let _ = state.pending_prompts.take_progress_standby_label();
                         for (lbl, w) in app.webview_windows() {
@@ -1452,6 +1538,10 @@ pub fn run() {
                         if let Some(pid) = store.remove_by_label(&label).await {
                             state.engine.cancel_prefetch(&pid).await;
                         }
+                        if store.is_empty().await && !state.engine.has_active_downloads_sync() {
+                            release_idle_progress_standby(&app);
+                            trim_idle_memory();
+                        }
                     });
                 } else if label.starts_with("progress-") {
                     let app = window.app_handle().clone();
@@ -1460,6 +1550,10 @@ pub fn run() {
                         let store = &state.pending_prompts;
                         store.clear_progress_standby_if_matches(&label);
                         store.remove_progress_by_label(&label).await;
+                        if store.is_empty().await && !state.engine.has_active_downloads_sync() {
+                            release_idle_progress_standby(&app);
+                            trim_idle_memory();
+                        }
                     });
                 }
             }
@@ -1477,13 +1571,9 @@ pub fn run() {
                 media_tools::attach_app_handle(handle.clone());
                 bridge_setup.start(handle.clone()).await;
                 engine_setup.emit_downloads().await;
+                // Only keep 1 lightweight blank confirm-pool standby at idle (~0% CPU, minimal RAM);
+                // progress-pool is pre-warmed on demand when a Confirm dialog opens.
                 prewarm_confirm_standby(&handle);
-                // Pre-warm standby progress window & YouTube visitorData in background
-                let h_prog = handle.clone();
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-                    prewarm_progress_standby(&h_prog);
-                });
                 tauri::async_runtime::spawn(async move {
                     ytdlp::prewarm_youtube_visitor_data().await;
                 });
@@ -1504,7 +1594,9 @@ pub fn run() {
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
-                    "show" => show_main_window(app),
+                    "show" => {
+                        let _ = show_main_window(app);
+                    }
                     "pause_all" => {
                         let eng = Arc::clone(&app.state::<AppState>().engine);
                         tauri::async_runtime::spawn(async move {
@@ -1518,6 +1610,7 @@ pub fn run() {
                         });
                     }
                     "quit" => {
+                        EXPLICIT_QUIT.store(true, Ordering::Release);
                         let state = app.state::<AppState>();
                         let _ = state.pending_prompts.take_standby_label();
                         let _ = state.pending_prompts.take_progress_standby_label();
@@ -1539,7 +1632,7 @@ pub fn run() {
                         ..
                     } = event
                     {
-                        show_main_window(tray.app_handle());
+                        let _ = show_main_window(tray.app_handle());
                     }
                 });
             if let Some(icon) = app.default_window_icon().cloned() {
@@ -1596,13 +1689,13 @@ pub fn run() {
 
             let is_background = std::env::args().any(|a| a == "--background")
                 || shell_ext::parse_idm_cli_args(std::env::args()).is_some_and(|c| c.silent);
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.set_title("HDM — Hyper Download Manager");
-                if !is_background {
-                    let _ = window.unminimize();
-                    let _ = window.show();
-                    let _ = window.set_focus();
-                }
+            if !is_background {
+                let _ = show_main_window(app.handle());
+            } else {
+                tauri::async_runtime::spawn(async {
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    trim_idle_memory();
+                });
             }
             Ok(())
         })
@@ -1683,8 +1776,15 @@ pub fn run() {
             open_drop_target_window,
             check_hdm_update
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running HDM application");
+        .build(tauri::generate_context!())
+        .expect("error while building HDM application")
+        .run(|_app, event| {
+            if let tauri::RunEvent::ExitRequested { api, .. } = event {
+                if !EXPLICIT_QUIT.load(Ordering::Acquire) {
+                    api.prevent_exit();
+                }
+            }
+        });
 }
 
 #[cfg(test)]

@@ -203,8 +203,9 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
   }, [theme]);
 
   useEffect(() => {
+    if (isPoolMode && !prompt) return;
     void setCurrentWindowTitle(`${t("confirmWindowTitle")} — HDM`);
-  }, [t]);
+  }, [isPoolMode, prompt, t]);
 
   const hydratePrompt = useCallback(
     (
@@ -706,6 +707,12 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
   const previewResumable = isMediaUrl
     ? selectedFormat?.hasDirectUrl ?? true
     : probe?.resumable ?? (preKnownSize !== null ? true : null);
+
+  // Zero-idle-waste: keep hidden pre-warmed standby pool window completely blank
+  // (no SVG/CSS infinite `.spin` animation burning GPU/CPU at 60 FPS in background).
+  if (isPoolMode && !prompt && !error) {
+    return null;
+  }
 
   return (
     <div className="idm-standalone-win">

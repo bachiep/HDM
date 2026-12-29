@@ -11,6 +11,7 @@
   const HIDE_DELAY_MS = 1500;
   let scanTimer = null;
   let rafId = null;
+  let posIntervalId = null;
   let cachedTabHasSniffedMedia = false;
   let cachedTabStreams = [];
   let showVideoButton = true;
@@ -437,6 +438,32 @@
     };
   }
 
+  function stopPositionHeartbeat() {
+    if (posIntervalId !== null) {
+      clearInterval(posIntervalId);
+      posIntervalId = null;
+    }
+  }
+
+  function ensurePositionHeartbeat() {
+    if (posIntervalId !== null || document.hidden) return;
+    let anyVisible = false;
+    for (const entry of videoBars.values()) {
+      if (entry.visible || entry.hovered || entry.btnHovered || entry.menuOpen) {
+        anyVisible = true;
+        break;
+      }
+    }
+    if (!anyVisible) return;
+    posIntervalId = setInterval(() => {
+      if (document.hidden || videoBars.size === 0) {
+        stopPositionHeartbeat();
+        return;
+      }
+      schedulePositionUpdate();
+    }, 1200);
+  }
+
   function showFloatingIcon(video, entry) {
     if (!entry) return;
     if (
@@ -471,6 +498,7 @@
     entry.host.style.display = "block";
     entry.host.style.opacity = "1";
     entry.visible = true;
+    ensurePositionHeartbeat();
   }
 
   function scheduleHideFloatingIcon(video, entry) {
@@ -911,6 +939,7 @@
   }
 
   function handlePointerMove(e) {
+    if (videoBars.size === 0) return;
     if (!showVideoButton || document.fullscreenElement) {
       hideAllFloatingIcons();
       return;
@@ -1004,6 +1033,10 @@
       entry.host.style.right = `${pos.right}px`;
       entry.host.style.display = "block";
     }
+
+    if (placedSpots.length === 0) {
+      stopPositionHeartbeat();
+    }
   }
 
   function schedulePositionUpdate() {
@@ -1083,8 +1116,12 @@
       }
     }
 
-    refreshTabSniffedState();
-    schedulePositionUpdate();
+    if (mediaNodes.length > 0 || isKnownVideoSite(window.location.hostname)) {
+      refreshTabSniffedState();
+    }
+    if (videoBars.size > 0) {
+      schedulePositionUpdate();
+    }
 
     if (items.length > 0 && typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.id) {
       chrome.runtime
@@ -1282,27 +1319,56 @@
       }
     }
   });
-  window.addEventListener("scroll", schedulePositionUpdate, { passive: true });
-  window.addEventListener("resize", schedulePositionUpdate, { passive: true });
+  window.addEventListener("scroll", () => {
+    if (videoBars.size > 0) schedulePositionUpdate();
+  }, { passive: true });
+  window.addEventListener("resize", () => {
+    if (videoBars.size > 0) schedulePositionUpdate();
+  }, { passive: true });
   window.addEventListener("popstate", checkSpaNavigation);
   window.addEventListener("yt-navigate-finish", checkSpaNavigation);
-  document.addEventListener("fullscreenchange", () => {
-    if (document.fullscreenElement) {
-      hideAllFloatingIcons();
-    } else {
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      stopPositionHeartbeat();
+    } else if (videoBars.size > 0) {
       schedulePositionUpdate();
     }
   });
-  setInterval(schedulePositionUpdate, 1200);
+  document.addEventListener("fullscreenchange", () => {
+    if (document.fullscreenElement) {
+      hideAllFloatingIcons();
+      stopPositionHeartbeat();
+    } else if (videoBars.size > 0) {
+      schedulePositionUpdate();
+    }
+  });
+
+  function nodeHasMedia(node) {
+    if (!node || node.nodeType !== 1) return false;
+    const tag = node.tagName;
+    if (tag === "VIDEO" || tag === "AUDIO" || tag === "SOURCE") return true;
+    return typeof node.querySelector === "function" && Boolean(node.querySelector("video, audio"));
+  }
 
   if (typeof MutationObserver !== "undefined" && document.documentElement) {
     const observer = new MutationObserver((mutations) => {
       for (const m of mutations) {
-        if (m.type === "childList" && (m.addedNodes.length > 0 || m.removedNodes.length > 0)) {
-          scheduleScan();
-          return;
-        }
-        if (
+        if (m.type === "childList") {
+          for (const n of m.addedNodes) {
+            if (nodeHasMedia(n)) {
+              scheduleScan();
+              return;
+            }
+          }
+          if (videoBars.size > 0) {
+            for (const n of m.removedNodes) {
+              if (nodeHasMedia(n)) {
+                scheduleScan();
+                return;
+              }
+            }
+          }
+        } else if (
           m.type === "attributes" &&
           (m.target.tagName === "VIDEO" ||
             m.target.tagName === "AUDIO" ||

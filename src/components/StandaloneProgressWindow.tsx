@@ -213,6 +213,7 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
 
   // Dynamic native OS window title
   useEffect(() => {
+    if (isPoolMode && !item) return;
     if (!item) {
       void setCurrentWindowTitle(`${t("progressWindowTitle")} — HDM`);
       return;
@@ -226,7 +227,7 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
     } else {
       void setCurrentWindowTitle(`${pct.toFixed(1)}% — ${item.filename}`);
     }
-  }, [item, pct, showCompleteView, t]);
+  }, [isPoolMode, item, pct, showCompleteView, t]);
 
   // Auto-close or compact Download Complete (560x255) resize
   useEffect(() => {
@@ -410,6 +411,11 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
         return item.status;
     }
   };
+
+  // Zero-idle-waste: render nothing while hidden in standby pool mode.
+  if (isPoolMode && !item) {
+    return null;
+  }
 
   if (showCompleteView && item) {
     const cat = normalizeCategory(item.category);

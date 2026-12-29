@@ -1509,7 +1509,8 @@ async fn fetch_segment(
 pub struct DownloadEngine {
     pub downloads: Arc<RwLock<Vec<DownloadItem>>>,
     pub settings: Arc<RwLock<AppSettings>>,
-    controls: Arc<Mutex<HashMap<String, watch::Sender<ControlSignal>>>>,
+    controls: Arc<Mutex<HashMap<String, (u64, watch::Sender<ControlSignal>)>>>,
+    next_worker_gen: std::sync::atomic::AtomicU64,
     client: std::sync::RwLock<Client>,
     ephemeral_auth: Arc<RwLock<HashMap<String, String>>>,
     rate_limiter: Arc<RateLimiter>,
@@ -1524,6 +1525,9 @@ pub struct DownloadEngine {
     prefetch_slots: Arc<Mutex<HashMap<String, PrefetchSlot>>>,
     quota_state: Arc<Mutex<QuotaState>>,
     site_logins: Arc<RwLock<Vec<crate::site_logins::SiteLoginRecord>>>,
+    metrics_notify: Arc<tokio::sync::Notify>,
+    scheduler_notify: Arc<tokio::sync::Notify>,
+    sync_notify: Arc<tokio::sync::Notify>,
     persist_to_disk: bool,
 }
 
@@ -1682,6 +1686,7 @@ impl DownloadEngine {
             downloads,
             settings,
             controls: Arc::new(Mutex::new(HashMap::new())),
+            next_worker_gen: std::sync::atomic::AtomicU64::new(0),
             client: std::sync::RwLock::new(client),
             ephemeral_auth: Arc::new(RwLock::new(HashMap::new())),
             rate_limiter,
@@ -1695,6 +1700,9 @@ impl DownloadEngine {
             prefetch_slots: Arc::new(Mutex::new(HashMap::new())),
             quota_state: Arc::new(Mutex::new(QuotaState::default())),
             site_logins: Arc::new(RwLock::new(crate::site_logins::load_records())),
+            metrics_notify: Arc::new(tokio::sync::Notify::new()),
+            scheduler_notify: Arc::new(tokio::sync::Notify::new()),
+            sync_notify: Arc::new(tokio::sync::Notify::new()),
             persist_to_disk: true,
         })
     }
@@ -1712,6 +1720,7 @@ impl DownloadEngine {
             downloads,
             settings,
             controls: Arc::new(Mutex::new(HashMap::new())),
+            next_worker_gen: std::sync::atomic::AtomicU64::new(0),
             client: std::sync::RwLock::new(client),
             ephemeral_auth: Arc::new(RwLock::new(HashMap::new())),
             rate_limiter,
@@ -1725,6 +1734,9 @@ impl DownloadEngine {
             prefetch_slots: Arc::new(Mutex::new(HashMap::new())),
             quota_state: Arc::new(Mutex::new(QuotaState::default())),
             site_logins: Arc::new(RwLock::new(Vec::new())),
+            metrics_notify: Arc::new(tokio::sync::Notify::new()),
+            scheduler_notify: Arc::new(tokio::sync::Notify::new()),
+            sync_notify: Arc::new(tokio::sync::Notify::new()),
             persist_to_disk: false,
         })
     }
@@ -1823,16 +1835,15 @@ impl DownloadEngine {
             *slot = Some(handle);
         }
 
-        // Periodic 250ms emitter + speed/ETA calculator while any download is active.
+        // Zero-wakeup idle design: sleeps completely on `metrics_notify` when 0 downloads are
+        // active; only ticks at 250ms while at least one download is downloading/verifying.
         let engine = Arc::clone(self);
         engine.start_scheduler();
         engine.start_sync_queues_loop();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_millis(250));
             let mut ticks_since_save = 0u32;
 
             loop {
-                interval.tick().await;
                 let has_active = engine.update_live_metrics().await;
                 if has_active {
                     engine.emit_downloads().await;
@@ -1841,8 +1852,10 @@ impl DownloadEngine {
                         ticks_since_save = 0;
                         engine.persist_downloads().await;
                     }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
                 } else {
                     ticks_since_save = 0;
+                    engine.metrics_notify.notified().await;
                 }
             }
         });
@@ -1929,7 +1942,7 @@ impl DownloadEngine {
     pub async fn graceful_shutdown(&self) {
         {
             let controls = self.controls.lock().await;
-            for tx in controls.values() {
+            for (_, tx) in controls.values() {
                 let _ = tx.send(ControlSignal::Pause);
             }
         }
@@ -2315,8 +2328,13 @@ impl DownloadEngine {
             }
         };
         let (tx, rx) = watch::channel(ControlSignal::Run);
-        self.controls.lock().await.insert(id.to_string(), tx);
-        self.spawn_download_worker(id.to_string(), is_media, rx);
+        let gen = self
+            .next_worker_gen
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        self.controls.lock().await.insert(id.to_string(), (gen, tx));
+        self.metrics_notify.notify_one();
+        self.spawn_download_worker(id.to_string(), is_media, gen, rx);
     }
 
     pub async fn get_settings(&self) -> AppSettings {
@@ -2369,6 +2387,8 @@ impl DownloadEngine {
             let mut slot = self.settings.write().await;
             *slot = new_settings.clone();
         }
+        self.scheduler_notify.notify_one();
+        self.sync_notify.notify_one();
         Ok(new_settings)
     }
 
@@ -2659,7 +2679,7 @@ impl DownloadEngine {
             return Err(format!("Download '{}' not found", id));
         }
 
-        if let Some(tx) = self.controls.lock().await.get(id) {
+        if let Some((_, tx)) = self.controls.lock().await.get(id) {
             let _ = tx.send(ControlSignal::Pause);
         }
 
@@ -2713,7 +2733,7 @@ impl DownloadEngine {
         id: &str,
         delete_file: bool,
     ) -> Result<(), String> {
-        if let Some(tx) = self.controls.lock().await.remove(id) {
+        if let Some((_, tx)) = self.controls.lock().await.remove(id) {
             let _ = tx.send(ControlSignal::Cancel);
         }
 
@@ -2838,6 +2858,7 @@ impl DownloadEngine {
             (item.save_path.clone(), item.expected_hash.clone(), prev)
         };
 
+        self.metrics_notify.notify_one();
         self.emit_downloads().await;
 
         let result =
@@ -2933,7 +2954,11 @@ impl DownloadEngine {
             }
             for id in to_start {
                 let (tx, rx) = watch::channel(ControlSignal::Run);
-                self.controls.lock().await.insert(id.clone(), tx);
+                let gen = self
+                    .next_worker_gen
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    + 1;
+                self.controls.lock().await.insert(id.clone(), (gen, tx));
 
                 // Re-check status after inserting control handle so an immediate pause/cancel
                 // that raced before insertion is never lost.
@@ -2946,9 +2971,13 @@ impl DownloadEngine {
                 };
 
                 if let Some(media) = is_media {
-                    self.spawn_download_worker(id, media, rx);
+                    self.metrics_notify.notify_one();
+                    self.spawn_download_worker(id, media, gen, rx);
                 } else {
-                    self.controls.lock().await.remove(&id);
+                    let mut map = self.controls.lock().await;
+                    if map.get(&id).is_some_and(|(g, _)| *g == gen) {
+                        map.remove(&id);
+                    }
                 }
             }
         }
@@ -3056,7 +3085,7 @@ impl DownloadEngine {
         if !active_ids.is_empty() {
             let controls = self.controls.lock().await;
             for id in &active_ids {
-                if let Some(tx) = controls.get(id) {
+                if let Some((_, tx)) = controls.get(id) {
                     let _ = tx.send(ControlSignal::Pause);
                 }
             }
@@ -3275,6 +3304,7 @@ impl DownloadEngine {
         self: &Arc<Self>,
         id: String,
         is_media: bool,
+        worker_gen: u64,
         rx: watch::Receiver<ControlSignal>,
     ) {
         let engine = Arc::clone(self);
@@ -3285,9 +3315,18 @@ impl DownloadEngine {
                 engine.run_http_download(&id, rx).await
             };
 
-            {
+            let is_current_worker = {
                 let mut map = engine.controls.lock().await;
-                map.remove(&id);
+                if map.get(&id).is_some_and(|(g, _)| *g == worker_gen) {
+                    map.remove(&id);
+                    true
+                } else {
+                    false
+                }
+            };
+            if !is_current_worker {
+                // Superseded by a newer resumed worker or cancelled; never clobber its state.
+                return;
             }
 
             match outcome {
@@ -4333,10 +4372,8 @@ impl DownloadEngine {
     pub fn start_sync_queues_loop(self: &Arc<Self>) {
         let engine = Arc::clone(self);
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(60));
             let mut last_run: HashMap<String, Instant> = HashMap::new();
             loop {
-                tick.tick().await;
                 let sync_queues = {
                     let s = engine.settings.read().await;
                     s.queues
@@ -4345,6 +4382,11 @@ impl DownloadEngine {
                         .map(|q| (q.name.clone(), q.sync_interval_mins.max(1)))
                         .collect::<Vec<_>>()
                 };
+                if sync_queues.is_empty() {
+                    // Zero-wakeup while no synchronization queue is enabled
+                    engine.sync_notify.notified().await;
+                    continue;
+                }
                 for (qname, mins) in sync_queues {
                     let due = last_run
                         .get(&qname)
@@ -4354,6 +4396,10 @@ impl DownloadEngine {
                         let _ = engine.sync_queue_once(&qname).await;
                     }
                 }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                    _ = engine.sync_notify.notified() => {}
+                }
             }
         });
     }
@@ -4361,16 +4407,16 @@ impl DownloadEngine {
     pub fn start_scheduler(self: &Arc<Self>) {
         let engine = Arc::clone(self);
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(15));
             let mut prev_allowed: Option<bool> = None;
             let mut had_active = false;
 
             loop {
-                tick.tick().await;
                 let cfg = engine.settings.read().await.scheduler.clone();
                 if !cfg.enabled {
                     prev_allowed = None;
                     had_active = false;
+                    // Zero-wakeup while scheduler is disabled
+                    engine.scheduler_notify.notified().await;
                     continue;
                 }
 
@@ -4402,6 +4448,11 @@ impl DownloadEngine {
                     had_active = false;
                     engine.emit_scheduler_event("completed", &cfg.on_complete).await;
                     run_completion_action(&cfg.on_complete);
+                }
+
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(15)) => {}
+                    _ = engine.scheduler_notify.notified() => {}
                 }
             }
         });

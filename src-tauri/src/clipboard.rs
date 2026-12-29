@@ -5,10 +5,10 @@ use crate::media_parser::manifest_kind_from_url;
 use crate::models::{AppSettings, ClipboardUrlEvent};
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::RwLock;
 
-const POLL_INTERVAL_MS: u64 = 1200;
+const POLL_INTERVAL_MS: u64 = 1500;
 const MAX_CLIPBOARD_CHARS: usize = 2048;
 
 #[cfg(target_os = "windows")]
@@ -21,6 +21,11 @@ mod win {
         fn CloseClipboard() -> i32;
         fn GetClipboardData(format: u32) -> *mut c_void;
         fn IsClipboardFormatAvailable(format: u32) -> i32;
+        fn GetClipboardSequenceNumber() -> u32;
+    }
+
+    pub fn clipboard_sequence_number() -> u32 {
+        unsafe { GetClipboardSequenceNumber() }
     }
 
     #[link(name = "kernel32")]
@@ -99,6 +104,9 @@ mod win {
 
 #[cfg(not(target_os = "windows"))]
 mod win {
+    pub fn clipboard_sequence_number() -> u32 {
+        0
+    }
     pub fn read_clipboard_text(_max_chars: usize) -> Option<String> {
         None
     }
@@ -187,20 +195,31 @@ pub async fn get_clipboard_url() -> Result<Option<String>, String> {
     Ok(raw.and_then(|t| parse_clipboard_url(&t)))
 }
 
-/// Spawns the background poller. Cheap when `clipboard_watch` is disabled.
+/// Spawns the background clipboard watcher.
+/// Uses Win32 `GetClipboardSequenceNumber()` (~50ns, zero `OpenClipboard` / zero `spawn_blocking`
+/// / zero allocations when the clipboard hasn't changed, and zero work while `clipboard_watch` is off
+/// or while the main window is closed in background tray mode).
 pub fn start_clipboard_watcher(app: AppHandle, settings: Arc<RwLock<AppSettings>>) {
     tauri::async_runtime::spawn(async move {
-        // Seed with current clipboard so pre-existing content never triggers a prompt.
-        let mut last: Option<String> =
-            tokio::task::spawn_blocking(|| win::read_clipboard_text(MAX_CLIPBOARD_CHARS))
-                .await
-                .ok()
-                .flatten();
+        let mut last_seq: u32 = win::clipboard_sequence_number();
+        let mut last_text: Option<String> = None;
 
         let mut tick = tokio::time::interval(Duration::from_millis(POLL_INTERVAL_MS));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
             let watch_enabled = settings.read().await.clipboard_watch;
+            if !watch_enabled || app.get_webview_window("main").is_none() {
+                // Keep sequence synced cheaply without touching OpenClipboard
+                last_seq = win::clipboard_sequence_number();
+                continue;
+            }
+            let seq = win::clipboard_sequence_number();
+            if seq == last_seq {
+                continue;
+            }
+            last_seq = seq;
+
             let current =
                 match tokio::task::spawn_blocking(|| win::read_clipboard_text(MAX_CLIPBOARD_CHARS))
                     .await
@@ -208,19 +227,11 @@ pub fn start_clipboard_watcher(app: AppHandle, settings: Arc<RwLock<AppSettings>
                     Ok(c) => c,
                     Err(_) => continue,
                 };
-            if !watch_enabled {
-                if let Some(text) = current {
-                    last = Some(text);
-                } else {
-                    last = None;
-                }
-                continue;
-            }
             let Some(text) = current else { continue };
-            if last.as_deref() == Some(text.as_str()) {
+            if last_text.as_deref() == Some(text.as_str()) {
                 continue;
             }
-            last = Some(text.clone());
+            last_text = Some(text.clone());
             if let Some(evt) = extract_download_url(&text) {
                 let _ = app.emit("clipboard-url-detected", evt);
             }
