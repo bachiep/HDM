@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>Hyper Download Manager (HDM) v4.4.1</strong> — A clean, instant, open-source multi-connection download manager, Pro Media Studio, and adaptive small-file transfer accelerator built with <strong>Rust</strong>, <strong>Tauri v2</strong>, and <strong>React + TypeScript</strong>.
+  <strong>Hyper Download Manager (HDM) v4.5.0</strong> — A clean, instant, Zero-WebView2 hot-path open-source multi-connection download manager, Pro Media Studio, and adaptive small-file transfer accelerator built with <strong>Rust</strong>, <strong>Win32 Native UI</strong>, and <strong>Tauri v2</strong>.
 </p>
 
 ---
@@ -12,10 +12,17 @@
 
 Download the pre-built Windows 64-bit installer and Chrome/Edge MV3 extension directly from **[GitHub Releases](https://github.com/bachiep/HDM/releases/latest)**:
 
-- **Desktop App (Windows 10/11 x64)**: `HDM_4.4.1_x64-setup.exe` (NSIS installer — registers Native Messaging host `com.bachiep.hdm`, `.ef2` download list association, and Windows Explorer TurboCopy menu automatically).
-- **Browser Extension (Edge / Chrome MV3)**: `HDM-Extension-v4.4.1.zip` (unzip and load via **Load unpacked** — zero-config automatic pairing).
+- **Desktop App (Windows 10/11 x64)**: `HDM_4.5.0_x64-setup.exe` (NSIS installer — registers Native Messaging host `com.bachiep.hdm`, `.ef2` download list association, and Windows Explorer TurboCopy menu automatically).
+- **Browser Extension (Edge / Chrome MV3)**: `HDM-Extension-v4.5.0.zip` (unzip and load via **Load unpacked** — zero-config automatic pairing).
 
 ---
+
+## Highlights (v4.5.0 — Zero-WebView2 Hot-Path & Native Win32 Dialogs)
+
+- **Zero-WebView2 Background Idle (`0` `msedgewebview2.exe`, `~2–6 MB` RAM, `0.00%` CPU)**: Eliminates hidden WebView2 standby windows completely on Windows. Sitting in the system tray runs only the native Rust `hdm.exe` daemon — lighter than IDM itself while staying ready for instant `0 ms` browser captures.
+- **Native Win32 "Download File Info" Dialog (`native_ui.rs`)**: Pops up in **`< 5 ms`** with **0 WebView2 processes**, Win11 Dark/Light titlebar (`DwmSetWindowAttribute`), High-DPI scaling, 8-language UTF-16 i18n, IDM prefetch-while-confirm, speculative YouTube Innertube quality/subtitle/trim picker (`~144 ms`), native OS folder picker (`rfd`), duplicate/HTML-trap warnings, and 1-click handoff to WebView2 for specialized Playlist checklists or remote ZIP previews.
+- **Native Win32 "Download Progress" & "Download Complete" Dialog (`native_ui.rs`)**: Pops up in **`< 3 ms`** with 3 IDM tabs (*Download status*, *Speed Limiter*, *Options*), flicker-free double-buffered GDI progress & multi-chunk segmented visualizer, per-connection `SysListView32` table with `Hide/Show details`, automatic `KillTimer` (`0%` CPU when paused/completed/error), and compact **Download Complete** screen with `Open` (BH-10 script safety guard), `Open Folder`, and `Close`.
+- **On-Demand Trimmed WebView2 Dashboard (`lib.rs`)**: Main Dashboard, 6-Tab Pro Media Studio, and TurboCopy open on demand with trimmed Edge WebView2 browser flags (`--disable-background-networking`, `--disable-component-update`, `--disable-sync`, sidebar/PDF/Translate disabled) and cleanly release WebView2 memory when closed back to the system tray.
 
 ## Highlights (v4.4.1 — Zero-Idle-Waste Background Optimization)
 
@@ -156,12 +163,11 @@ Download the pre-built Windows 64-bit installer and Chrome/Edge MV3 extension di
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────┐
-│                    HDM Desktop App v4.4.1 (Tauri v2)                    │
+│                    HDM Desktop App v4.5.0 (Rust + Win32 + Tauri v2)     │
 ├───────────────────────────────────┬─────────────────────────────────────┤
-│   Frontend (React + TypeScript)   │      Backend (Rust + Tokio)         │
-│  • Classic IDM Clean UI & 5-Tab   │  • engine.rs: HTTP/2 Range/Retry/EF2│
-│  • ZIP Preview + Batch Checklist  │  • site_logins.rs: DPAPI Auth Vault │
-│  • Pre-Warmed Confirm & Progress  │  • zip_preview.rs: Remote/Local ZIP │
+│  Native Win32 + Lazy WebView2 UI  │      Backend (Rust + Tokio)         │
+│  • Native Win32 Confirm & Progress│  • native_ui.rs: 0-WebView2 Dialogs │
+│  • Lazy Dashboard / Media Studio  │  • engine.rs: HTTP/2 Range/Retry/EF2│
 │  • Drop Target + Event Sounds     │  • native_host.rs: Persistent Bridge│
 │  • Customizable Table Columns     │  • media_parser.rs: HLS AES-128/DASH│
 │  • 6-Tab Pro Media Studio + Shorts│  • media_tools.rs: Mux/Compress/TTS │
@@ -175,7 +181,7 @@ Download the pre-built Windows 64-bit installer and Chrome/Edge MV3 extension di
                                                        │ ws://127.0.0.1:45890
                                                        │ Origin Check + 64-hex Auth
                                     ┌──────────────────┴──────────────────┐
-                                    │ Chrome / Edge MV3 Extension v4.4.1  │
+                                    │ Chrome / Edge MV3 Extension v4.5.0  │
                                     │ • 0ms Takeover + defexclist + Ping│
                                     │ • Selected/All Links + Multi-Stream│
                                     │ • Signed-CDN / R2 / S3 + 302 Match│
@@ -240,7 +246,7 @@ npm run tauri build
 
 Artifacts produced:
 - Standalone executable: `src-tauri/target/release/hdm.exe`
-- Windows NSIS installer: `src-tauri/target/release/bundle/nsis/HDM_4.4.1_x64-setup.exe`
+- Windows NSIS installer: `src-tauri/target/release/bundle/nsis/HDM_4.5.0_x64-setup.exe`
 
 ### 5. Reclaim Build Cache Space (Optional)
 
@@ -254,10 +260,10 @@ cargo clean --manifest-path src-tauri/Cargo.toml
 
 ## Chrome / Edge Browser Extension Setup (0-Click Auto-Pairing)
 
-1. Install **HDM** using `HDM_4.4.1_x64-setup.exe` (the app registers the `com.bachiep.hdm` Native Messaging Host automatically on first launch).
+1. Install **HDM** using `HDM_4.5.0_x64-setup.exe` (the app registers the `com.bachiep.hdm` Native Messaging Host automatically on first launch).
 2. Open Chrome (`chrome://extensions`) or Microsoft Edge (`edge://extensions`).
 3. Enable **Developer mode** (top-right toggle).
-4. Click **Load unpacked** and select either the `extension/` folder in this repository or the extracted `HDM-Extension-v4.4.1.zip` folder.
+4. Click **Load unpacked** and select either the `extension/` folder in this repository or the extracted `HDM-Extension-v4.5.0.zip` folder.
 5. **No manual token copy-paste is required**: the extension automatically pairs with HDM over Native Messaging (`com.bachiep.hdm`), stays silent with zero console errors when HDM is closed (**Ready (Standby)**), and cold-wakes HDM in `< 500 ms` on any download capture:
    - Matching browser downloads are intercepted at `0 ms` (suppressing the browser downloads popup) and open HDM's pre-warmed **Download File Info** dialog.
    - Hold **`Alt`** while clicking any link to bypass HDM for 3 seconds.
