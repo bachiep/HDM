@@ -196,8 +196,20 @@
     const host = loc.hostname.toLowerCase();
     const path = loc.pathname || "/";
 
-    // 1. YouTube (/watch, /shorts, /live, /playlist?list=...)
-    if (host.endsWith("youtube.com") || host === "youtu.be") {
+    // 1. YouTube (/watch, /shorts, /live, /embed, /playlist?list=...)
+    if (
+      host.endsWith("youtube.com") ||
+      host.endsWith("youtube-nocookie.com") ||
+      host === "youtu.be"
+    ) {
+      const embedMatch = path.match(/^\/embed\/([A-Za-z0-9_-]{6,32})/);
+      if (embedMatch) {
+        return {
+          url: `https://www.youtube.com/watch?v=${embedMatch[1]}`,
+          title: cleanDocumentTitle(),
+          isMedia: true,
+        };
+      }
       if (
         (path === "/watch" && loc.searchParams.get("v")) ||
         path.startsWith("/shorts/") ||
@@ -264,6 +276,14 @@
     }
 
     if (host.endsWith("vimeo.com")) {
+      const playerEmbed = path.match(/^\/video\/(\d+)/);
+      if (playerEmbed) {
+        return {
+          url: `https://vimeo.com/${playerEmbed[1]}`,
+          title: cleanDocumentTitle(),
+          isMedia: true,
+        };
+      }
       if (/^\/\d+/.test(path) || /\/videos\/\d+/.test(path)) {
         return { url: loc.href, title: cleanDocumentTitle(), isMedia: true };
       }
@@ -403,8 +423,8 @@
   function computeVideoHostPosition(video) {
     const rect = video.getBoundingClientRect();
     const visible =
-      rect.width >= 240 &&
-      rect.height >= 140 &&
+      rect.width >= 200 &&
+      rect.height >= 120 &&
       rect.bottom > 40 &&
       rect.top < window.innerHeight - 20 &&
       rect.right > 40 &&
@@ -773,6 +793,9 @@
       }
 
       const filename = `${target.title || "video"}.mp4`;
+      // Instant 0ms visual feedback on click (like IDM)
+      badge.className = "badge ok";
+      badge.textContent = "…";
       if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.id) {
         chrome.runtime.sendMessage(
           {
@@ -867,6 +890,14 @@
         scheduleHideFloatingIcon(video, entry);
       }
     });
+    // IDM behavior: reveal the download button automatically as soon as a video starts playing
+    const onVideoPlayReveal = () => {
+      if (!dismissedVideos.has(video) && showVideoButton && !document.fullscreenElement) {
+        showFloatingIcon(video, entry);
+        scheduleHideFloatingIcon(video, entry);
+      }
+    };
+    video.addEventListener("playing", onVideoPlayReveal, { passive: true });
     videoBars.set(video, entry);
     return entry;
   }
@@ -896,8 +927,8 @@
 
       const rect = video.getBoundingClientRect();
       const inVideoRect =
-        rect.width >= 240 &&
-        rect.height >= 140 &&
+        rect.width >= 200 &&
+        rect.height >= 120 &&
         x >= rect.left &&
         x <= rect.right &&
         y >= rect.top &&
@@ -1181,6 +1212,24 @@
       }
       if (msg.type === "extract_all_page_links") {
         sendResponse(extractAllPageLinks());
+        return false;
+      }
+      if (msg.type === "tab_media_updated") {
+        if (Array.isArray(msg.streams)) {
+          cachedTabStreams = msg.streams;
+          cachedTabHasSniffedMedia = msg.streams.length > 0;
+          for (const [video, entry] of videoBars.entries()) {
+            if (entry.menuOpen && entry.streamMenu) {
+              // Refresh open menu live when new streams arrive
+              entry.streamMenu.style.display = "flex";
+            }
+            if (cachedTabHasSniffedMedia && !video.paused && !dismissedVideos.has(video)) {
+              showFloatingIcon(video, entry);
+            }
+          }
+          schedulePositionUpdate();
+        }
+        sendResponse({ ok: true });
         return false;
       }
       return false;

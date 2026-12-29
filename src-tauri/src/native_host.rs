@@ -300,11 +300,11 @@ pub fn with_request_id(mut reply: Value, request_id: Option<&Value>) -> Value {
 
 fn wait_for_bridge_ready(ws_port: u16) -> Result<(), String> {
     let addr = SocketAddr::from(([127, 0, 0, 1], ws_port));
-    for _ in 0..170 {
-        std::thread::sleep(Duration::from_millis(35));
-        if TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_ok() {
+    for _ in 0..320 {
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(25)).is_ok() {
             return Ok(());
         }
+        std::thread::sleep(Duration::from_millis(15));
     }
     Err("Timed out waiting for HDM desktop bridge".to_string())
 }

@@ -117,6 +117,33 @@ pub fn prewarm_confirm_standby(app: &AppHandle) {
     }
 }
 
+/// Pre-warms a hidden standby `progress-pool-<n>` WebView2 window so clicking "Start Download"
+/// opens the IDM Progress dialog in <30ms instead of cold-booting a brand-new WebView2 instance.
+pub fn prewarm_progress_standby(app: &AppHandle) {
+    let Some(label) = app
+        .state::<AppState>()
+        .pending_prompts
+        .try_reserve_progress_standby()
+    else {
+        return;
+    };
+    let url = WebviewUrl::App("index.html?window=progress-pool".into());
+    let built = WebviewWindowBuilder::new(app, &label, url)
+        .title("Download Progress")
+        .inner_size(560.0, 460.0)
+        .min_inner_size(480.0, 320.0)
+        .resizable(true)
+        .visible(false)
+        .focused(false)
+        .center()
+        .build();
+    if built.is_err() {
+        app.state::<AppState>()
+            .pending_prompts
+            .clear_progress_standby_if_matches(&label);
+    }
+}
+
 /// Opens a standalone, compact "Download File Info" OS window for a browser capture.
 /// Deduplicates by URL and caps concurrent confirm windows at 5.
 /// Never shows or focuses the main window. Returns the prompt id.
@@ -164,11 +191,26 @@ pub async fn spawn_confirm_window(
 
     let payload_for_emit = payload.clone();
     let is_media = payload.is_media;
+    let yt_preprobe_url = (is_media && ytdlp::is_youtube_host(&payload.url))
+        .then(|| payload.url.clone());
     let prefetch_src = (!is_media && !ytdlp::is_ytdlp_url(&payload.url)).then(|| {
         (payload.url.clone(), payload.filename.clone(), payload.headers.clone())
     });
     let prompt_id = state.pending_prompts.insert(payload).await;
     let target_height = if is_media { 348.0 } else { 296.0 };
+
+    // Speculative background YouTube probe: starts Innertube lookup (~170ms) in parallel with window show
+    if let Some(yt_url) = yt_preprobe_url {
+        let eng = Arc::clone(&state.engine);
+        tauri::async_runtime::spawn(async move {
+            let s = eng.get_settings().await;
+            let cookie = {
+                let c = s.cookie_source.trim();
+                if c.is_empty() { None } else { Some(c.to_string()) }
+            };
+            let _ = ytdlp::probe_media_info(&yt_url, cookie.as_deref(), &s.ffmpeg_path).await;
+        });
+    }
 
     // IDM: start downloading while the "Download File Info" dialog is still on screen.
     if let Some((p_url, p_name, p_headers)) = prefetch_src {
@@ -266,18 +308,61 @@ pub async fn open_progress_window_for(app: &AppHandle, id: &str) -> Result<(), S
         return Err("Invalid download id".to_string());
     }
     let state = app.state::<AppState>();
-    if !state.engine.get_downloads().await.iter().any(|d| d.id == id) {
+    let Some(item) = state
+        .engine
+        .get_downloads()
+        .await
+        .into_iter()
+        .find(|d| d.id == id)
+    else {
         return Err(format!("Download '{}' not found", id));
-    }
+    };
 
-    let label = format!("progress-{}", id);
-    if let Some(w) = app.get_webview_window(&label) {
+    let existing_label = state
+        .pending_prompts
+        .progress_window_label(id)
+        .await
+        .unwrap_or_else(|| format!("progress-{}", id));
+    if let Some(w) = app.get_webview_window(&existing_label) {
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
         return Ok(());
     }
 
+    // Fast path: activate pre-warmed standby WebView2 progress window (< 30ms).
+    if let Some(standby_label) = state.pending_prompts.take_ready_progress_standby() {
+        if let Some(w) = app.get_webview_window(&standby_label) {
+            let settings = state.engine.get_settings().await;
+            state
+                .pending_prompts
+                .set_progress_window_label(id, standby_label.clone())
+                .await;
+            let _ = w.emit(
+                "progress-pool-activate",
+                serde_json::json!({
+                    "targetLabel": standby_label,
+                    "downloadId": id,
+                    "item": item,
+                    "settings": settings,
+                }),
+            );
+            let _ = w.set_size(tauri::LogicalSize::new(560.0, 460.0));
+            let _ = w.center();
+            let _ = w.unminimize();
+            let _ = w.show();
+            let _ = w.set_focus();
+
+            let app_prewarm = app.clone();
+            tauri::async_runtime::spawn(async move {
+                prewarm_progress_standby(&app_prewarm);
+            });
+            return Ok(());
+        }
+    }
+
+    // Cold fallback: build a fresh progress-<id> window.
+    let label = format!("progress-{}", id);
     let url = WebviewUrl::App(format!("index.html?window=progress&id={}", id).into());
     let w = WebviewWindowBuilder::new(app, &label, url)
         .title("Download Progress")
@@ -288,7 +373,15 @@ pub async fn open_progress_window_for(app: &AppHandle, id: &str) -> Result<(), S
         .focused(true)
         .build()
         .map_err(|e| format!("Failed to open progress window: {}", e))?;
+    state
+        .pending_prompts
+        .set_progress_window_label(id, label)
+        .await;
     let _ = w.set_focus();
+    let app_prewarm = app.clone();
+    tauri::async_runtime::spawn(async move {
+        prewarm_progress_standby(&app_prewarm);
+    });
     Ok(())
 }
 
@@ -318,6 +411,14 @@ async fn remove_pending_prompt(
 #[tauri::command]
 fn confirm_pool_ready(window: tauri::Window, state: State<'_, AppState>) -> Result<(), String> {
     state.pending_prompts.mark_standby_ready(window.label());
+    Ok(())
+}
+
+#[tauri::command]
+fn progress_pool_ready(window: tauri::Window, state: State<'_, AppState>) -> Result<(), String> {
+    state
+        .pending_prompts
+        .mark_progress_standby_ready(window.label());
     Ok(())
 }
 
@@ -1327,8 +1428,9 @@ pub fn run() {
                         let _ = window.hide();
                     } else {
                         let _ = state.pending_prompts.take_standby_label();
+                        let _ = state.pending_prompts.take_progress_standby_label();
                         for (lbl, w) in app.webview_windows() {
-                            if lbl.starts_with("confirm-pool-") {
+                            if lbl.starts_with("confirm-pool-") || lbl.starts_with("progress-pool-") {
                                 let _ = w.destroy();
                             }
                         }
@@ -1351,6 +1453,14 @@ pub fn run() {
                             state.engine.cancel_prefetch(&pid).await;
                         }
                     });
+                } else if label.starts_with("progress-") {
+                    let app = window.app_handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        let state = app.state::<AppState>();
+                        let store = &state.pending_prompts;
+                        store.clear_progress_standby_if_matches(&label);
+                        store.remove_progress_by_label(&label).await;
+                    });
                 }
             }
             _ => {}
@@ -1368,6 +1478,15 @@ pub fn run() {
                 bridge_setup.start(handle.clone()).await;
                 engine_setup.emit_downloads().await;
                 prewarm_confirm_standby(&handle);
+                // Pre-warm standby progress window & YouTube visitorData in background
+                let h_prog = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                    prewarm_progress_standby(&h_prog);
+                });
+                tauri::async_runtime::spawn(async move {
+                    ytdlp::prewarm_youtube_visitor_data().await;
+                });
             });
 
             clipboard::start_clipboard_watcher(app.handle().clone(), Arc::clone(&engine.settings));
@@ -1401,8 +1520,9 @@ pub fn run() {
                     "quit" => {
                         let state = app.state::<AppState>();
                         let _ = state.pending_prompts.take_standby_label();
+                        let _ = state.pending_prompts.take_progress_standby_label();
                         for (lbl, w) in app.webview_windows() {
-                            if lbl.starts_with("confirm-pool-") {
+                            if lbl.starts_with("confirm-pool-") || lbl.starts_with("progress-pool-") {
                                 let _ = w.destroy();
                             }
                         }
@@ -1513,6 +1633,7 @@ pub fn run() {
             get_pending_prompt,
             remove_pending_prompt,
             confirm_pool_ready,
+            progress_pool_ready,
             get_clipboard_url,
             open_confirm_window,
             open_progress_window,

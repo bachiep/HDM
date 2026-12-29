@@ -474,20 +474,19 @@ export const StandaloneConfirmWindow: React.FC<StandaloneConfirmWindowProps> = (
           prefetchPromptId: !isMediaUrl && activePromptId ? activePromptId : undefined,
         });
 
+        const tasks: Promise<unknown>[] = [];
         if (speedLimitKbps > 0) {
-          try {
-            await setDownloadSpeedLimit(created.id, Math.floor(speedLimitKbps));
-          } catch {
-            // Non-fatal
-          }
+          tasks.push(
+            setDownloadSpeedLimit(created.id, Math.floor(speedLimitKbps)).catch(() => {})
+          );
         }
-
         if (!startPaused) {
-          await openProgressWindow(created.id);
+          tasks.push(openProgressWindow(created.id));
         }
         if (activePromptId) {
-          await removePendingPrompt(activePromptId);
+          tasks.push(removePendingPrompt(activePromptId).catch(() => {}));
         }
+        await Promise.all(tasks);
         await closeCurrentWindow();
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));

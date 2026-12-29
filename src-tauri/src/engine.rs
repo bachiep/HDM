@@ -2618,9 +2618,14 @@ impl DownloadEngine {
             return Ok(item);
         }
 
-        self.persist_downloads().await;
         self.emit_downloads().await;
         self.schedule_queue().await;
+        {
+            let eng = Arc::clone(self);
+            tokio::spawn(async move {
+                eng.persist_downloads().await;
+            });
+        }
 
         let updated = self
             .downloads
@@ -2919,8 +2924,13 @@ impl DownloadEngine {
         };
 
         if !to_start.is_empty() {
-            self.persist_downloads().await;
             self.emit_downloads().await;
+            {
+                let eng = Arc::clone(self);
+                tokio::spawn(async move {
+                    eng.persist_downloads().await;
+                });
+            }
             for id in to_start {
                 let (tx, rx) = watch::channel(ControlSignal::Run);
                 self.controls.lock().await.insert(id.clone(), tx);
@@ -3524,30 +3534,54 @@ impl DownloadEngine {
             }
         }
 
-        // Route video downloads (both progressive AND 1080p/2K/4K/8K adaptive video+audio)
-        // through HDM's 8-connection HTTP Range engine by default (1:1 like IDM!).
-        let wants_multi_conn = !ytdlp_opts.audio_only
+        let wants_direct_audio_m4a = ytdlp_opts.audio_only
+            && ytdlp_opts
+                .audio_format
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(|f| f.is_empty() || f.eq_ignore_ascii_case("m4a"))
             && ytdlp_opts.subtitle_lang.as_deref().is_none_or(|s| s.trim().is_empty())
             && ytdlp_opts.trim_start.as_deref().is_none_or(|s| s.trim().is_empty())
             && ytdlp_opts.trim_end.as_deref().is_none_or(|s| s.trim().is_empty())
             && !ytdlp_opts.sponsorblock;
 
-        // Skip raw reqwest `googlevideo.com` Range requests for YouTube (SABR/PoToken returns 403);
-        // route YouTube directly into yt-dlp's 8-fragment `--concurrent-fragments` engine at 0 ms!
-        if wants_multi_conn
-            && media_parser::manifest_kind_from_url(&url).is_none()
-            && !ytdlp::is_youtube_host(&url)
-        {
+        let wants_multi_conn = (!ytdlp_opts.audio_only || wants_direct_audio_m4a)
+            && ytdlp_opts.subtitle_lang.as_deref().is_none_or(|s| s.trim().is_empty())
+            && ytdlp_opts.trim_start.as_deref().is_none_or(|s| s.trim().is_empty())
+            && ytdlp_opts.trim_end.as_deref().is_none_or(|s| s.trim().is_empty())
+            && !ytdlp_opts.sponsorblock;
+
+        // Fast-path:
+        // - YouTube uses our cached pure-Rust Innertube ANDROID_VR direct Range streams (~0-170ms,
+        //   no 7s yt-dlp cold boot/EJS overhead!), falling back cleanly to yt-dlp on any HTTP error.
+        // - Non-YouTube sites resolve direct HTTPS streams via yt-dlp/native Douyin/TikTok resolvers.
+        if wants_multi_conn && media_parser::manifest_kind_from_url(&url).is_none() {
             let has_ffmpeg = ytdlp_opts.ffmpeg_location.is_some();
-            if let Ok(Some(resolved)) = ytdlp::resolve_adaptive_streams(
-                &url,
-                ytdlp_opts.media_format_id.as_deref(),
-                has_ffmpeg,
-                headers.as_ref(),
-                ytdlp_opts.cookie_source.as_deref(),
-            )
-            .await
-            {
+            let resolved_opt = if ytdlp::is_youtube_host(&url) {
+                ytdlp::resolve_youtube_innertube_streams(
+                    &url,
+                    ytdlp_opts.media_format_id.as_deref(),
+                    ytdlp_opts.audio_only,
+                    ytdlp_opts.audio_format.as_deref(),
+                    has_ffmpeg,
+                    ytdlp_opts.cookie_source.as_deref(),
+                )
+                .await
+            } else if !ytdlp_opts.audio_only {
+                ytdlp::resolve_adaptive_streams(
+                    &url,
+                    ytdlp_opts.media_format_id.as_deref(),
+                    has_ffmpeg,
+                    headers.as_ref(),
+                    ytdlp_opts.cookie_source.as_deref(),
+                )
+                .await
+                .ok()
+                .flatten()
+            } else {
+                None
+            };
+            if let Some(resolved) = resolved_opt {
                 let target_conns = self
                     .settings
                     .read()
@@ -3761,7 +3795,13 @@ impl DownloadEngine {
                                     }
                                     self.emit_downloads().await;
 
-                                    // Fast mux Video + Audio -> final .mp4
+                                    // Fast mux Video + Audio -> final container.
+                                    // Stream-copy audio when already M4A/AAC (~50ms mux instead of multi-second re-encode).
+                                    let audio_codec_arg = if audio_stream.ext.eq_ignore_ascii_case("m4a") {
+                                        "copy"
+                                    } else {
+                                        "aac"
+                                    };
                                     let mut ff = tokio::process::Command::new(&ffmpeg_exe);
                                     ff.arg("-y")
                                         .arg("-i")
@@ -3775,7 +3815,7 @@ impl DownloadEngine {
                                         .arg("-c:v")
                                         .arg("copy")
                                         .arg("-c:a")
-                                        .arg("aac")
+                                        .arg(audio_codec_arg)
                                         .arg("-movflags")
                                         .arg("+faststart")
                                         .arg("-shortest")

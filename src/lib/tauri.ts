@@ -558,6 +558,12 @@ export async function confirmPoolReady(): Promise<void> {
   }
 }
 
+export async function progressPoolReady(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke("progress_pool_ready");
+  }
+}
+
 // ---------- v2.0.0 Standalone Multi-Window & Per-Item Speed Limit IPC ----------
 
 const mockPendingPrompts = new Map<string, IncomingBrowserDownload>();
@@ -1547,8 +1553,8 @@ export async function checkHdmUpdate(): Promise<import("../types").HdmUpdateInfo
     return invoke<import("../types").HdmUpdateInfo>("check_hdm_update");
   }
   return {
-    currentVersion: "4.3.0",
-    latestVersion: "4.3.0",
+    currentVersion: "4.4.0",
+    latestVersion: "4.4.0",
     hasUpdate: false,
     releaseUrl: "https://github.com/bachiep/HDM/releases/latest",
     installerUrl: null,

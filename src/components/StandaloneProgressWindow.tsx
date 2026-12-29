@@ -1,4 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   CheckCircle2,
   ChevronDown,
@@ -29,10 +31,12 @@ import {
   closeCurrentWindow,
   getDownloads,
   getSettings,
+  isTauriRuntime,
   listenDownloadsUpdated,
   openDownloadedFile,
   openDownloadFolder,
   pauseDownload,
+  progressPoolReady,
   resumeDownload,
   setCurrentWindowSize,
   setCurrentWindowTitle,
@@ -43,13 +47,24 @@ import { ChunkBar } from "./ChunkBar";
 
 interface StandaloneProgressWindowProps {
   downloadId: string;
+  isPoolMode?: boolean;
+}
+
+interface ProgressPoolActivatePayload {
+  targetLabel: string;
+  downloadId: string;
+  item?: DownloadItem | null;
+  settings?: AppSettings | null;
 }
 
 type ProgressTab = "status" | "limiter" | "options";
 
 export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> = ({
   downloadId,
+  isPoolMode = false,
 }) => {
+  const [activeDownloadId, setActiveDownloadId] = useState<string>(downloadId);
+  const activeDownloadIdRef = useRef<string>(downloadId);
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [item, setItem] = useState<DownloadItem | null>(null);
   const [tab, setTab] = useState<ProgressTab>("status");
@@ -82,34 +97,42 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
 
   useEffect(() => {
     let active = true;
-    let unlisten: (() => void) | null = null;
+    let unlistenDownloads: (() => void) | null = null;
+    let unlistenPool: (() => void) | null = null;
+
+    const applySettings = (loadedSettings: AppSettings) => {
+      setSettings(loadedSettings);
+      setCloseOnComplete(Boolean(loadedSettings.closeProgressOnComplete ?? false));
+      setOpenOnComplete(Boolean(loadedSettings.openFileOnComplete ?? false));
+      setScanWithDefender(Boolean(loadedSettings.scanWithDefender ?? false));
+      setOnAllCompleteAction(loadedSettings.scheduler?.onComplete || "notify");
+    };
+
+    const hydrateItem = (id: string, found: DownloadItem | null) => {
+      activeDownloadIdRef.current = id;
+      setActiveDownloadId(id);
+      setItem(found);
+      setTab("status");
+      setShowDetails(true);
+      setSpeedHistory([]);
+      prevStatusRef.current = found?.status ?? null;
+      completeSizedRef.current = false;
+      if (found?.speedLimitKbps && found.speedLimitKbps > 0) {
+        setLimiterEnabled(true);
+        setLimitKbps(found.speedLimitKbps);
+      } else {
+        setLimiterEnabled(false);
+        setLimitKbps(1024);
+      }
+    };
 
     (async () => {
       try {
-        const [loadedSettings, list] = await Promise.all([
-          getSettings(),
-          getDownloads(),
-        ]);
-        if (!active) return;
-        setSettings(loadedSettings);
-        setCloseOnComplete(Boolean(loadedSettings.closeProgressOnComplete ?? false));
-        setOpenOnComplete(Boolean(loadedSettings.openFileOnComplete ?? false));
-        setScanWithDefender(Boolean(loadedSettings.scanWithDefender ?? false));
-        setOnAllCompleteAction(loadedSettings.scheduler?.onComplete || "notify");
-        const found = list.find((d) => d.id === downloadId) ?? null;
-        setItem(found);
-        if (found?.speedLimitKbps && found.speedLimitKbps > 0) {
-          setLimiterEnabled(true);
-          setLimitKbps(found.speedLimitKbps);
-        }
-      } catch {
-        // Ignore initial load error
-      }
-
-      try {
-        unlisten = await listenDownloadsUpdated((items) => {
+        unlistenDownloads = await listenDownloadsUpdated((items) => {
           if (!active) return;
-          const found = items.find((d) => d.id === downloadId) ?? null;
+          const targetId = activeDownloadIdRef.current;
+          if (!targetId) return;
+          const found = items.find((d) => d.id === targetId) ?? null;
           setItem(found);
           if (found && found.status === "downloading") {
             setSpeedHistory((prev) => [...prev.slice(-39), found.speedBytesPerSec || 0]);
@@ -118,13 +141,69 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
       } catch {
         // Ignore listener error
       }
+
+      if (isPoolMode) {
+        try {
+          const loadedSettings = await getSettings();
+          if (!active) return;
+          applySettings(loadedSettings);
+          const currentLabel = isTauriRuntime() ? getCurrentWindow().label : "";
+          if (isTauriRuntime()) {
+            unlistenPool = await listen<ProgressPoolActivatePayload>(
+              "progress-pool-activate",
+              (event) => {
+                if (!active) return;
+                const data = event.payload;
+                if (!data || (currentLabel && data.targetLabel !== currentLabel)) {
+                  return;
+                }
+                if (data.settings) {
+                  applySettings(data.settings);
+                }
+                hydrateItem(data.downloadId, data.item ?? null);
+                if (!data.item) {
+                  void getDownloads()
+                    .then((list) => {
+                      if (!active || activeDownloadIdRef.current !== data.downloadId) return;
+                      const found = list.find((d) => d.id === data.downloadId) ?? null;
+                      if (found) setItem(found);
+                    })
+                    .catch(() => {});
+                }
+              }
+            );
+          }
+          if (active) {
+            await progressPoolReady();
+          }
+        } catch {
+          // Ignore initial pool load error
+        }
+        return;
+      }
+
+      try {
+        activeDownloadIdRef.current = downloadId;
+        setActiveDownloadId(downloadId);
+        const [loadedSettings, list] = await Promise.all([
+          getSettings(),
+          getDownloads(),
+        ]);
+        if (!active) return;
+        applySettings(loadedSettings);
+        const found = list.find((d) => d.id === downloadId) ?? null;
+        hydrateItem(downloadId, found);
+      } catch {
+        // Ignore initial load error
+      }
     })();
 
     return () => {
       active = false;
-      unlisten?.();
+      unlistenDownloads?.();
+      unlistenPool?.();
     };
-  }, [downloadId]);
+  }, [downloadId, isPoolMode]);
 
   const pct = item ? getItemProgressPercent(item) : 0;
   const isDownloading = item?.status === "downloading";
@@ -263,7 +342,7 @@ export const StandaloneProgressWindow: React.FC<StandaloneProgressWindowProps> =
     setLimiterSaved(false);
     try {
       const value = limiterEnabled ? Math.max(1, Math.floor(limitKbps || 0)) : 0;
-      await setDownloadSpeedLimit(downloadId, value);
+      await setDownloadSpeedLimit(activeDownloadId, value);
       setLimiterSaved(true);
       window.setTimeout(() => setLimiterSaved(false), 2000);
     } catch (err) {

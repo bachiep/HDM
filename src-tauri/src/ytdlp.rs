@@ -4,7 +4,8 @@ use futures_util::StreamExt;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Duration, SystemTime};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::watch;
@@ -1405,6 +1406,647 @@ pub fn apply_common_ytdlp_flags(cmd: &mut Command) {
     }
 }
 
+/// Lightweight flags for `yt-dlp --dump-single-json` metadata probes: skips the slow
+/// `--remote-components ejs:github` network check (~3.7s overhead) that is only needed
+/// when solving JS challenges during a full `yt-dlp` download.
+fn apply_probe_ytdlp_flags(cmd: &mut Command) {
+    cmd.arg("--trim-filenames")
+        .arg("150")
+        .arg("--socket-timeout")
+        .arg("15");
+}
+
+// ── Fast Pure-Rust YouTube Innertube Resolver (ANDROID_VR, ~150-200ms vs 7.2s yt-dlp) ───────────
+
+const YT_ANDROID_VR_UA: &str =
+    "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+const YT_ANDROID_VR_VERSION: &str = "1.65.10";
+const YT_VISITOR_TTL: Duration = Duration::from_secs(30 * 60);
+const YT_CACHE_TTL: Duration = Duration::from_secs(12 * 60);
+const MEDIA_PROBE_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Debug, Clone)]
+pub struct YoutubeInnertubeFormat {
+    pub itag: u64,
+    pub url: String,
+    pub mime_type: String,
+    pub ext: String,
+    pub height: u64,
+    pub bitrate: u64,
+    pub filesize: Option<u64>,
+    pub is_video: bool,
+    pub is_audio: bool,
+    pub has_audio: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CachedYoutubeInnertube {
+    pub fetched_at: Instant,
+    pub title: String,
+    pub probe: MediaProbeResult,
+    pub formats: Vec<YoutubeInnertubeFormat>,
+}
+
+static YT_VISITOR_CACHE: OnceLock<Mutex<Option<(Instant, String)>>> = OnceLock::new();
+static YT_INNERTUBE_CACHE: OnceLock<Mutex<HashMap<String, CachedYoutubeInnertube>>> = OnceLock::new();
+static MEDIA_PROBE_CACHE: OnceLock<Mutex<HashMap<String, (Instant, MediaProbeResult)>>> = OnceLock::new();
+static YT_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn youtube_http_client() -> &'static reqwest::Client {
+    YT_HTTP_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(6))
+            .timeout(Duration::from_secs(10))
+            .pool_max_idle_per_host(8)
+            .tcp_nodelay(true)
+            .redirect(safe_redirect_policy())
+            .build()
+            .expect("Failed creating YouTube Innertube HTTP client")
+    })
+}
+
+/// Extracts the 11-char (or valid) YouTube video id from `/watch?v=`, `/shorts/`, `/live/`, `/embed/`, `youtu.be/`.
+pub fn extract_youtube_video_id(url: &url::Url) -> Option<String> {
+    let host = url.host_str()?.to_ascii_lowercase();
+    if host == "youtu.be" {
+        let seg = url.path().trim_matches('/').split('/').next()?;
+        return is_valid_youtube_video_id(seg).then(|| seg.to_string());
+    }
+    if !(host == "youtube.com"
+        || host.ends_with(".youtube.com")
+        || host == "youtube-nocookie.com"
+        || host.ends_with(".youtube-nocookie.com"))
+    {
+        return None;
+    }
+    for (k, v) in url.query_pairs() {
+        if k == "v" && is_valid_youtube_video_id(&v) {
+            return Some(v.to_string());
+        }
+    }
+    let segs: Vec<&str> = url.path().trim_matches('/').split('/').collect();
+    if segs.len() >= 2 && matches!(segs[0], "shorts" | "live" | "embed" | "v") {
+        if is_valid_youtube_video_id(segs[1]) {
+            return Some(segs[1].to_string());
+        }
+    }
+    None
+}
+
+/// Parses `visitorData` from YouTube's `/sw.js_data` JSON payload (prefixed with `)]}'`).
+pub fn parse_sw_js_visitor_data(body: &str) -> Option<String> {
+    let trimmed = body.trim_start();
+    let json_str = trimmed
+        .strip_prefix(")]}'")
+        .map(str::trim_start)
+        .unwrap_or(trimmed);
+    let val: serde_json::Value = serde_json::from_str(json_str).ok()?;
+    let candidate = val
+        .get(0)?
+        .get(2)?
+        .get(0)?
+        .get(0)?
+        .get(13)?
+        .as_str()?
+        .trim();
+    if candidate.len() >= 12 && candidate.len() <= 1024 && !candidate.chars().any(|c| c.is_control()) {
+        Some(candidate.to_string())
+    } else {
+        None
+    }
+}
+
+async fn fetch_youtube_visitor_data() -> Option<String> {
+    let cache = YT_VISITOR_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ts, ref v)) = *guard {
+            if ts.elapsed() < YT_VISITOR_TTL && !v.is_empty() {
+                return Some(v.clone());
+            }
+        }
+    }
+    let resp = youtube_http_client()
+        .get("https://www.youtube.com/sw.js_data")
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        )
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = resp.text().await.ok()?;
+    let visitor = parse_sw_js_visitor_data(&body)?;
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), visitor.clone()));
+    }
+    Some(visitor)
+}
+
+/// Background warm-up called at app startup so the very first YouTube click resolves in ~150ms.
+pub async fn prewarm_youtube_visitor_data() {
+    let _ = fetch_youtube_visitor_data().await;
+}
+
+/// Parses an Innertube `/youtubei/v1/player` JSON response into `MediaProbeResult` + direct streams.
+pub fn parse_youtube_innertube_response(
+    raw: &str,
+    has_list_param: bool,
+    ffmpeg_available: bool,
+) -> Result<(MediaProbeResult, Vec<YoutubeInnertubeFormat>), String> {
+    let val: serde_json::Value = serde_json::from_str(raw.trim())
+        .map_err(|e| format!("Invalid Innertube JSON: {}", e))?;
+
+    let status = val
+        .get("playabilityStatus")
+        .and_then(|p| p.get("status"))
+        .and_then(|s| s.as_str())
+        .unwrap_or("");
+    if status != "OK" {
+        return Err(format!("Innertube playabilityStatus={}", status));
+    }
+
+    let vd = val.get("videoDetails");
+    let title = vd
+        .and_then(|v| v.get("title"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("YouTube Video")
+        .to_string();
+    let uploader = vd
+        .and_then(|v| v.get("author"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let duration_secs = vd
+        .and_then(|v| v.get("lengthSeconds"))
+        .and_then(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()));
+    let thumbnail = vd
+        .and_then(|v| v.get("thumbnail"))
+        .and_then(|t| t.get("thumbnails"))
+        .and_then(|a| a.as_array())
+        .and_then(|a| a.last())
+        .and_then(|t| t.get("url"))
+        .and_then(|u| u.as_str())
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+        .map(String::from);
+
+    let mut direct_formats: Vec<YoutubeInnertubeFormat> = Vec::new();
+    let streaming = val
+        .get("streamingData")
+        .ok_or_else(|| "Innertube response missing streamingData".to_string())?;
+
+    let mut collect_arr = |field: &str, progressive: bool| {
+        let Some(arr) = streaming.get(field).and_then(|v| v.as_array()) else {
+            return;
+        };
+        for f in arr {
+            let Some(f_url) = f.get("url").and_then(|v| v.as_str()).map(str::trim) else {
+                continue;
+            };
+            let Ok(parsed_url) = validate_url(f_url) else {
+                continue;
+            };
+            if crate::engine::is_internal_or_private_url(&parsed_url) {
+                continue;
+            }
+            let mime = f
+                .get("mimeType")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let mime_lc = mime.to_ascii_lowercase();
+            let is_video = mime_lc.starts_with("video/");
+            let is_audio = mime_lc.starts_with("audio/");
+            if !is_video && !is_audio {
+                continue;
+            }
+            let ext = if mime_lc.starts_with("video/mp4") {
+                "mp4"
+            } else if mime_lc.starts_with("video/webm") {
+                "webm"
+            } else if mime_lc.starts_with("audio/mp4") {
+                "m4a"
+            } else if mime_lc.starts_with("audio/webm") {
+                "webm"
+            } else if is_audio {
+                "m4a"
+            } else {
+                "mp4"
+            }
+            .to_string();
+            let itag = f.get("itag").and_then(|v| v.as_u64()).unwrap_or(0);
+            let height = f.get("height").and_then(|v| v.as_u64()).unwrap_or(0);
+            let bitrate = f
+                .get("bitrate")
+                .or_else(|| f.get("averageBitrate"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let filesize = f
+                .get("contentLength")
+                .and_then(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()))
+                .filter(|&sz| sz > 0);
+            direct_formats.push(YoutubeInnertubeFormat {
+                itag,
+                url: parsed_url.to_string(),
+                mime_type: mime,
+                ext,
+                height,
+                bitrate,
+                filesize,
+                is_video,
+                is_audio,
+                has_audio: progressive || is_audio,
+            });
+        }
+    };
+
+    collect_arr("formats", true);
+    collect_arr("adaptiveFormats", false);
+
+    if direct_formats.is_empty() {
+        return Err("Innertube returned 0 direct stream URLs".to_string());
+    }
+
+    let best_audio_size = direct_formats
+        .iter()
+        .filter(|f| f.is_audio)
+        .max_by_key(|f| (f.ext == "m4a", f.bitrate))
+        .and_then(|f| f.filesize);
+
+    let best_prog = direct_formats
+        .iter()
+        .filter(|f| f.is_video && f.has_audio)
+        .max_by_key(|f| (f.ext == "mp4", f.height, f.bitrate));
+
+    let best_1080 = direct_formats
+        .iter()
+        .filter(|f| f.is_video && f.height > 0 && f.height <= 1080)
+        .max_by_key(|f| (f.height, f.ext == "mp4", f.bitrate));
+
+    let mut formats_out: Vec<MediaFormatOption> = Vec::new();
+    let (default_res, default_sz) = if ffmpeg_available {
+        if let Some(v) = best_1080 {
+            let combined = v.filesize.map(|vs| vs.saturating_add(best_audio_size.unwrap_or(0)));
+            (format!("{}p", v.height), combined)
+        } else if let Some(p) = best_prog {
+            (format!("{}p", p.height), p.filesize)
+        } else {
+            ("Best".to_string(), None)
+        }
+    } else if let Some(p) = best_prog {
+        (format!("{}p", p.height), p.filesize)
+    } else {
+        ("Best".to_string(), None)
+    };
+
+    formats_out.push(MediaFormatOption {
+        format_id: "b[ext=mp4]/b".to_string(),
+        label: format!("Best MP4 ({}) — 8-Conn Direct", default_res),
+        resolution: default_res,
+        ext: "mp4".to_string(),
+        filesize: default_sz,
+        audio_only: false,
+        needs_ffmpeg: false,
+        has_direct_url: true,
+    });
+
+    for (bucket_h, label_prefix) in [
+        (4320u64, "8K 4320p"),
+        (2160u64, "4K 2160p"),
+        (1440u64, "2K 1440p"),
+        (1080u64, "1080p HD"),
+        (720u64, "720p HD"),
+        (480u64, "480p"),
+        (360u64, "360p"),
+    ] {
+        if let Some(best_v) = direct_formats
+            .iter()
+            .filter(|f| f.is_video && f.height >= bucket_h.saturating_sub(40) && f.height <= bucket_h + 80)
+            .max_by_key(|f| {
+                let prefer_mp4 = if bucket_h <= 1080 { f.ext == "mp4" } else { false };
+                (prefer_mp4, f.height, f.bitrate)
+            })
+        {
+            let needs_ff = !best_v.has_audio;
+            let combined = best_v.filesize.map(|vs| {
+                if needs_ff {
+                    vs.saturating_add(best_audio_size.unwrap_or(0))
+                } else {
+                    vs
+                }
+            });
+            formats_out.push(MediaFormatOption {
+                format_id: format!("bv*[height<={}]+ba/b[height<={}]", best_v.height, best_v.height),
+                label: label_prefix.to_string(),
+                resolution: format!("{}p", best_v.height),
+                ext: "mp4".to_string(),
+                filesize: combined,
+                audio_only: false,
+                needs_ffmpeg: needs_ff,
+                has_direct_url: true,
+            });
+        }
+    }
+
+    formats_out.push(MediaFormatOption {
+        format_id: "ba[ext=m4a]/ba".to_string(),
+        label: "Audio Only (M4A)".to_string(),
+        resolution: "Audio".to_string(),
+        ext: "m4a".to_string(),
+        filesize: best_audio_size,
+        audio_only: true,
+        needs_ffmpeg: false,
+        has_direct_url: true,
+    });
+    formats_out.push(MediaFormatOption {
+        format_id: "ba/b".to_string(),
+        label: "Audio Only (MP3)".to_string(),
+        resolution: "Audio".to_string(),
+        ext: "mp3".to_string(),
+        filesize: best_audio_size,
+        audio_only: true,
+        needs_ffmpeg: true,
+        has_direct_url: false,
+    });
+
+    let mut subtitles_out: Vec<MediaSubtitleOption> = Vec::new();
+    let mut seen_langs: HashSet<String> = HashSet::new();
+    if let Some(tracks) = val
+        .get("captions")
+        .and_then(|c| c.get("playerCaptionsTracklistRenderer"))
+        .and_then(|r| r.get("captionTracks"))
+        .and_then(|t| t.as_array())
+    {
+        for tr in tracks {
+            if subtitles_out.len() >= 25 {
+                break;
+            }
+            let Some(lang) = tr.get("languageCode").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if validate_subtitle_lang(lang).is_err() || !seen_langs.insert(lang.to_string()) {
+                continue;
+            }
+            let auto_gen = tr
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .is_some_and(|k| k == "asr");
+            subtitles_out.push(MediaSubtitleOption {
+                lang: lang.to_string(),
+                label: if auto_gen {
+                    format!("{} (Auto)", lang)
+                } else {
+                    lang.to_string()
+                },
+                auto_generated: auto_gen,
+            });
+        }
+    }
+
+    let probe = MediaProbeResult {
+        title,
+        uploader,
+        duration_secs,
+        thumbnail,
+        is_playlist: has_list_param,
+        playlist_count: None,
+        formats: formats_out,
+        subtitles: subtitles_out,
+        ffmpeg_available,
+    };
+
+    Ok((probe, direct_formats))
+}
+
+async fn probe_youtube_innertube(
+    validated_url: &url::Url,
+    configured_ffmpeg: &str,
+) -> Result<CachedYoutubeInnertube, String> {
+    let video_id = extract_youtube_video_id(validated_url)
+        .ok_or_else(|| "Not a single YouTube video URL".to_string())?;
+
+    let cache = YT_INNERTUBE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(&video_id) {
+            if hit.fetched_at.elapsed() < YT_CACHE_TTL {
+                return Ok(hit.clone());
+            }
+        }
+    }
+
+    let visitor = fetch_youtube_visitor_data()
+        .await
+        .ok_or_else(|| "Failed to fetch YouTube visitorData".to_string())?;
+
+    let body = serde_json::json!({
+        "videoId": video_id,
+        "context": {
+            "client": {
+                "clientName": "ANDROID_VR",
+                "clientVersion": YT_ANDROID_VR_VERSION,
+                "androidSdkVersion": 32,
+                "deviceMake": "Oculus",
+                "deviceModel": "Quest 3",
+                "osName": "Android",
+                "osVersion": "12L",
+                "hl": "en",
+                "gl": "US"
+            }
+        },
+        "contentCheckOk": true,
+        "racyCheckOk": true
+    });
+
+    let resp = youtube_http_client()
+        .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+        .header("Content-Type", "application/json")
+        .header("User-Agent", YT_ANDROID_VR_UA)
+        .header("X-Goog-Visitor-Id", &visitor)
+        .header("X-YouTube-Client-Name", "28")
+        .header("X-YouTube-Client-Version", YT_ANDROID_VR_VERSION)
+        .body(body.to_string())
+        .send()
+        .await
+        .map_err(|e| format!("Innertube request failed: {}", e))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Innertube returned HTTP {}", resp.status()));
+    }
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("Innertube read failed: {}", e))?;
+
+    let has_list_param = validated_url.query_pairs().any(|(k, v)| k == "list" && !v.is_empty());
+    let ffmpeg_avail = resolve_ffmpeg_path(configured_ffmpeg).is_some()
+        && resolve_ffprobe_path(configured_ffmpeg).is_some();
+
+    let (probe, formats) = parse_youtube_innertube_response(&text, has_list_param, ffmpeg_avail)?;
+    let entry = CachedYoutubeInnertube {
+        fetched_at: Instant::now(),
+        title: probe.title.clone(),
+        probe,
+        formats,
+    };
+
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 64 {
+            guard.retain(|_, v| v.fetched_at.elapsed() < YT_CACHE_TTL);
+            if guard.len() >= 64 {
+                if let Some(oldest_k) = guard
+                    .iter()
+                    .min_by_key(|(_, v)| v.fetched_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_k);
+                }
+            }
+        }
+        guard.insert(video_id, entry.clone());
+    }
+
+    Ok(entry)
+}
+
+/// Selects the best direct Range-capable `(video, audio)` pair from cached Innertube formats.
+pub fn select_youtube_innertube_streams(
+    cached: &CachedYoutubeInnertube,
+    requested_fmt: Option<&str>,
+    audio_only: bool,
+    audio_format: Option<&str>,
+    has_ffmpeg: bool,
+) -> Option<ResolvedAdaptiveStreams> {
+    let mut vr_headers = HashMap::new();
+    vr_headers.insert("User-Agent".to_string(), YT_ANDROID_VR_UA.to_string());
+
+    let to_resolved = |f: &YoutubeInnertubeFormat| ResolvedStream {
+        url: f.url.clone(),
+        title: cached.title.clone(),
+        ext: f.ext.clone(),
+        filesize: f.filesize,
+        headers: vr_headers.clone(),
+    };
+
+    if audio_only {
+        let af = audio_format
+            .map(str::trim)
+            .unwrap_or("m4a")
+            .to_ascii_lowercase();
+        if af != "m4a" && !af.is_empty() {
+            // MP3/OPUS transcode requires yt-dlp + FFmpeg postprocessor
+            return None;
+        }
+        let best_a = cached
+            .formats
+            .iter()
+            .filter(|f| f.is_audio && f.ext == "m4a")
+            .max_by_key(|f| f.bitrate)?;
+        return Some(ResolvedAdaptiveStreams {
+            title: cached.title.clone(),
+            video: to_resolved(best_a),
+            audio: None,
+        });
+    }
+
+    if !has_ffmpeg {
+        let best_prog = cached
+            .formats
+            .iter()
+            .filter(|f| f.is_video && f.has_audio)
+            .max_by_key(|f| (f.ext == "mp4", f.height, f.bitrate))?;
+        return Some(ResolvedAdaptiveStreams {
+            title: cached.title.clone(),
+            video: to_resolved(best_prog),
+            audio: None,
+        });
+    }
+
+    let raw = requested_fmt.map(str::trim).unwrap_or("");
+    let height_cap: u64 = if let Some(idx) = raw.find("height<=") {
+        let digits: String = raw[idx + "height<=".len()..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        digits.parse::<u64>().unwrap_or(1080)
+    } else if raw.is_empty() || raw == "b[ext=mp4]/b" || raw == "best" {
+        1080
+    } else {
+        4320
+    };
+
+    // Prefer MP4 (avc1/av01) for <=1080p so `-c:v copy -c:a copy` produces universal MP4 instantly.
+    let best_v = cached
+        .formats
+        .iter()
+        .filter(|f| f.is_video && f.height > 0 && f.height <= height_cap)
+        .max_by_key(|f| {
+            let mime_lc = f.mime_type.to_ascii_lowercase();
+            let mp4_avc = mime_lc.starts_with("video/mp4") && mime_lc.contains("avc1");
+            let mp4_any = f.ext == "mp4";
+            let codec_rank: u8 = if height_cap <= 1080 {
+                if mp4_avc { 3 } else if mp4_any { 2 } else { 1 }
+            } else if mp4_any {
+                2
+            } else {
+                1
+            };
+            (f.height, codec_rank, f.bitrate)
+        })
+        .or_else(|| {
+            cached
+                .formats
+                .iter()
+                .filter(|f| f.is_video)
+                .max_by_key(|f| (f.height, f.bitrate))
+        })?;
+
+    if best_v.has_audio {
+        return Some(ResolvedAdaptiveStreams {
+            title: cached.title.clone(),
+            video: to_resolved(best_v),
+            audio: None,
+        });
+    }
+
+    let best_a = cached
+        .formats
+        .iter()
+        .filter(|f| f.is_audio)
+        .max_by_key(|f| (f.ext == "m4a", f.bitrate))?;
+
+    Some(ResolvedAdaptiveStreams {
+        title: cached.title.clone(),
+        video: to_resolved(best_v),
+        audio: Some(to_resolved(best_a)),
+    })
+}
+
+/// Fast-path resolver for YouTube downloads: hits the in-memory Innertube cache (0ms)
+/// or fetches via pure-Rust Innertube (~170ms) so HDM starts 8-connection download immediately.
+pub async fn resolve_youtube_innertube_streams(
+    url: &str,
+    requested_fmt: Option<&str>,
+    audio_only: bool,
+    audio_format: Option<&str>,
+    has_ffmpeg: bool,
+    cookie_source: Option<&str>,
+) -> Option<ResolvedAdaptiveStreams> {
+    if cookie_source.is_some_and(|c| !c.trim().is_empty()) {
+        return None;
+    }
+    let validated_url = validate_url(url).ok()?;
+    if !is_youtube_host(validated_url.as_str()) {
+        return None;
+    }
+    let cached = probe_youtube_innertube(&validated_url, "").await.ok()?;
+    select_youtube_innertube_streams(&cached, requested_fmt, audio_only, audio_format, has_ffmpeg)
+}
+
 pub fn build_playlist_range_args(start: Option<u32>, end: Option<u32>) -> (u32, u32) {
     let s = start.unwrap_or(1).max(1);
     let default_e = s.saturating_add(49);
@@ -2127,12 +2769,42 @@ pub async fn probe_media_info(
     let validated_url = validate_url(url)?;
     validate_media_target(&validated_url)?;
 
+    let cache_key = format!(
+        "{}|{}",
+        validated_url.as_str(),
+        cookie_source.unwrap_or("").trim()
+    );
+    let probe_cache = MEDIA_PROBE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = probe_cache.lock() {
+        if let Some((ts, cached)) = guard.get(&cache_key) {
+            if ts.elapsed() < MEDIA_PROBE_CACHE_TTL {
+                return Ok(cached.clone());
+            }
+        }
+    }
+
+    // Fast path for YouTube: pure-Rust Innertube ANDROID_VR (~170ms vs ~7,200ms yt-dlp + EJS)
+    if is_youtube_host(validated_url.as_str())
+        && cookie_source.map_or(true, |c| c.trim().is_empty())
+        && extract_youtube_video_id(&validated_url).is_some()
+    {
+        if let Ok(yt) = probe_youtube_innertube(&validated_url, configured_ffmpeg).await {
+            if let Ok(mut guard) = probe_cache.lock() {
+                if guard.len() >= 64 {
+                    guard.retain(|_, (ts, _)| ts.elapsed() < MEDIA_PROBE_CACHE_TTL);
+                }
+                guard.insert(cache_key, (Instant::now(), yt.probe.clone()));
+            }
+            return Ok(yt.probe);
+        }
+    }
+
     if is_douyin_url(&validated_url) && cookie_source.map_or(true, |c| c.trim().is_empty()) {
         if let Ok(item) = fetch_douyin_share_item(&validated_url).await {
             if !item.images.is_empty() {
                 let ffmpeg_avail = resolve_ffmpeg_path(configured_ffmpeg).is_some()
                     && resolve_ffprobe_path(configured_ffmpeg).is_some();
-                return Ok(MediaProbeResult {
+                let res = MediaProbeResult {
                     title: item.title,
                     uploader: item.author,
                     duration_secs: None,
@@ -2151,10 +2823,18 @@ pub async fn probe_media_info(
                     }],
                     subtitles: Vec::new(),
                     ffmpeg_available: ffmpeg_avail,
-                });
+                };
+                if let Ok(mut guard) = probe_cache.lock() {
+                    guard.insert(cache_key, (Instant::now(), res.clone()));
+                }
+                return Ok(res);
             }
             if let Some(tk) = douyin_item_to_fallback(item) {
-                return Ok(short_video_probe_result(tk, configured_ffmpeg));
+                let res = short_video_probe_result(tk, configured_ffmpeg);
+                if let Ok(mut guard) = probe_cache.lock() {
+                    guard.insert(cache_key, (Instant::now(), res.clone()));
+                }
+                return Ok(res);
             }
         }
     }
@@ -2163,7 +2843,7 @@ pub async fn probe_media_info(
     cmd.arg("--dump-single-json")
         .arg("--no-warnings")
         .arg("--no-playlist");
-    apply_common_ytdlp_flags(&mut cmd);
+    apply_probe_ytdlp_flags(&mut cmd);
     apply_cookie_arg(&mut cmd, cookie_source);
     cmd.arg("--").arg(validated_url.as_str());
     cmd.stdout(Stdio::piped())
@@ -2190,7 +2870,11 @@ pub async fn probe_media_info(
     if !output.status.success() {
         if is_tiktok_or_douyin_url(&validated_url) {
             if let Some(tk) = resolve_tikwm_fallback(&validated_url).await {
-                return Ok(short_video_probe_result(tk, configured_ffmpeg));
+                let res = short_video_probe_result(tk, configured_ffmpeg);
+                if let Ok(mut guard) = probe_cache.lock() {
+                    guard.insert(cache_key, (Instant::now(), res.clone()));
+                }
+                return Ok(res);
             }
         }
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -2200,7 +2884,14 @@ pub async fn probe_media_info(
     let ffmpeg_avail = resolve_ffmpeg_path(configured_ffmpeg).is_some()
         && resolve_ffprobe_path(configured_ffmpeg).is_some();
     let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_media_probe_json(&stdout, ffmpeg_avail)
+    let parsed = parse_media_probe_json(&stdout, ffmpeg_avail)?;
+    if let Ok(mut guard) = probe_cache.lock() {
+        if guard.len() >= 64 {
+            guard.retain(|_, (ts, _)| ts.elapsed() < MEDIA_PROBE_CACHE_TTL);
+        }
+        guard.insert(cache_key, (Instant::now(), parsed.clone()));
+    }
+    Ok(parsed)
 }
 
 fn short_video_stream(tk: TikwmFallback, prefer_sd: bool) -> Option<ResolvedStream> {
@@ -3207,5 +3898,79 @@ mod tests {
             stream.title
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_v44_youtube_innertube_parser_and_stream_selector() {
+        let u1 = url::Url::parse("https://www.youtube.com/watch?v=41gwhFFPU0g&list=PL123").unwrap();
+        let u2 = url::Url::parse("https://youtu.be/LXb3EKWsInQ").unwrap();
+        let u3 = url::Url::parse("https://www.youtube.com/shorts/5GYQDQ5Dbko").unwrap();
+        assert_eq!(extract_youtube_video_id(&u1).as_deref(), Some("41gwhFFPU0g"));
+        assert_eq!(extract_youtube_video_id(&u2).as_deref(), Some("LXb3EKWsInQ"));
+        assert_eq!(extract_youtube_video_id(&u3).as_deref(), Some("5GYQDQ5Dbko"));
+
+        let sw = ")]}'\n\n[[\"yt.sw.adr\",null,[[[\"vi\",\"VN\",null,\"1.2.3.4\",null,null,null,null,null,null,null,\"\",\"\",\"CgtJYTVxbDRlMkxqYyix683ZBjIK\"]]]]]";
+        assert_eq!(
+            parse_sw_js_visitor_data(sw).as_deref(),
+            Some("CgtJYTVxbDRlMkxqYyix683ZBjIK")
+        );
+
+        let sample = r#"{
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": {
+                "title": "Test 4K Clip",
+                "author": "HDM Channel",
+                "lengthSeconds": "125",
+                "thumbnail": { "thumbnails": [{ "url": "https://i.ytimg.com/vi/abc/hqdefault.jpg" }] }
+            },
+            "streamingData": {
+                "formats": [
+                    { "itag": 18, "url": "https://rr1.googlevideo.com/videoplayback?itag=18", "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"", "height": 360, "bitrate": 500000, "contentLength": "8000000" }
+                ],
+                "adaptiveFormats": [
+                    { "itag": 137, "url": "https://rr1.googlevideo.com/videoplayback?itag=137", "mimeType": "video/mp4; codecs=\"avc1.640028\"", "height": 1080, "bitrate": 4500000, "contentLength": "70000000" },
+                    { "itag": 313, "url": "https://rr1.googlevideo.com/videoplayback?itag=313", "mimeType": "video/webm; codecs=\"vp9\"", "height": 2160, "bitrate": 18000000, "contentLength": "250000000" },
+                    { "itag": 140, "url": "https://rr1.googlevideo.com/videoplayback?itag=140", "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "bitrate": 130000, "contentLength": "2000000" },
+                    { "itag": 251, "url": "https://rr1.googlevideo.com/videoplayback?itag=251", "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 145000, "contentLength": "2100000" },
+                    { "itag": 999, "url": "http://127.0.0.1/ssrf.mp4", "mimeType": "video/mp4", "height": 4320, "bitrate": 99999999 }
+                ]
+            },
+            "captions": {
+                "playerCaptionsTracklistRenderer": {
+                    "captionTracks": [
+                        { "languageCode": "vi", "kind": "asr" },
+                        { "languageCode": "en" }
+                    ]
+                }
+            }
+        }"#;
+
+        let (probe, fmts) = parse_youtube_innertube_response(sample, true, true).unwrap();
+        assert_eq!(probe.title, "Test 4K Clip");
+        assert!(probe.is_playlist);
+        assert_eq!(probe.duration_secs, Some(125));
+        assert_eq!(probe.subtitles.len(), 2);
+        assert!(!fmts.iter().any(|f| f.url.contains("127.0.0.1")), "SSRF loopback must be dropped");
+
+        let cached = CachedYoutubeInnertube {
+            fetched_at: Instant::now(),
+            title: probe.title.clone(),
+            probe,
+            formats: fmts,
+        };
+        let sel_1080 = select_youtube_innertube_streams(&cached, Some("b[ext=mp4]/b"), false, None, true).unwrap();
+        assert!(sel_1080.video.url.contains("itag=137"));
+        assert_eq!(sel_1080.audio.as_ref().unwrap().ext, "m4a");
+        assert!(sel_1080.audio.as_ref().unwrap().url.contains("itag=140"));
+
+        let sel_4k = select_youtube_innertube_streams(&cached, Some("bv*[height<=2160]+ba/b[height<=2160]"), false, None, true).unwrap();
+        assert!(sel_4k.video.url.contains("itag=313"));
+
+        let sel_m4a = select_youtube_innertube_streams(&cached, Some("ba[ext=m4a]/ba"), true, Some("m4a"), true).unwrap();
+        assert!(sel_m4a.audio.is_none());
+        assert_eq!(sel_m4a.video.ext, "m4a");
+
+        // MP3 requires transcode -> returns None so caller falls back to yt-dlp
+        assert!(select_youtube_innertube_streams(&cached, Some("ba/b"), true, Some("mp3"), true).is_none());
     }
 }

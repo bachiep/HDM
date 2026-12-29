@@ -34,6 +34,10 @@ function renderRoot(): React.ReactNode {
     return <StandaloneConfirmWindow promptId={promptId} />;
   }
 
+  if (windowKind === "progress-pool") {
+    return <StandaloneProgressWindow downloadId="" isPoolMode />;
+  }
+
   if (windowKind === "progress") {
     const id = params.get("id") ?? "";
     return <StandaloneProgressWindow downloadId={id} />;

@@ -11,6 +11,7 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 static POOL_COUNTER: AtomicU64 = AtomicU64::new(0);
+static PROGRESS_POOL_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 pub struct PromptStore {
@@ -18,6 +19,9 @@ pub struct PromptStore {
     active_windows: RwLock<HashMap<String, String>>,
     standby_label: Mutex<Option<String>>,
     standby_ready: AtomicBool,
+    active_progress_windows: RwLock<HashMap<String, String>>,
+    progress_standby_label: Mutex<Option<String>>,
+    progress_standby_ready: AtomicBool,
 }
 
 impl PromptStore {
@@ -117,6 +121,71 @@ impl PromptStore {
         let mut guard = self.standby_label.lock().unwrap();
         self.standby_ready.store(false, Ordering::Release);
         guard.take()
+    }
+
+    pub fn try_reserve_progress_standby(&self) -> Option<String> {
+        let mut guard = self.progress_standby_label.lock().unwrap();
+        if guard.is_some() {
+            return None;
+        }
+        let n = PROGRESS_POOL_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
+        let label = format!("progress-pool-{}", n);
+        self.progress_standby_ready.store(false, Ordering::Release);
+        *guard = Some(label.clone());
+        Some(label)
+    }
+
+    pub fn mark_progress_standby_ready(&self, label: &str) -> bool {
+        let guard = self.progress_standby_label.lock().unwrap();
+        if guard.as_deref() == Some(label) {
+            self.progress_standby_ready.store(true, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn take_ready_progress_standby(&self) -> Option<String> {
+        let mut guard = self.progress_standby_label.lock().unwrap();
+        if self.progress_standby_ready.swap(false, Ordering::AcqRel) {
+            guard.take()
+        } else {
+            None
+        }
+    }
+
+    pub fn clear_progress_standby_if_matches(&self, label: &str) {
+        let mut guard = self.progress_standby_label.lock().unwrap();
+        if guard.as_deref() == Some(label) {
+            self.progress_standby_ready.store(false, Ordering::Release);
+            *guard = None;
+        }
+    }
+
+    pub fn take_progress_standby_label(&self) -> Option<String> {
+        let mut guard = self.progress_standby_label.lock().unwrap();
+        self.progress_standby_ready.store(false, Ordering::Release);
+        guard.take()
+    }
+
+    pub async fn set_progress_window_label(&self, download_id: &str, label: String) {
+        self.active_progress_windows
+            .write()
+            .await
+            .insert(download_id.to_string(), label);
+    }
+
+    pub async fn progress_window_label(&self, download_id: &str) -> Option<String> {
+        self.active_progress_windows
+            .read()
+            .await
+            .get(download_id)
+            .cloned()
+    }
+
+    pub async fn remove_progress_by_label(&self, label: &str) {
+        let mut guard = self.active_progress_windows.write().await;
+        guard.retain(|_, v| v.as_str() != label);
     }
 
     pub async fn find_by_url(&self, url: &str) -> Option<String> {
@@ -225,6 +294,19 @@ mod tests {
         store.clear_standby_if_matches(&standby2);
         assert!(store.take_ready_standby().is_none());
         assert!(store.try_reserve_standby().is_some());
+
+        // Progress window standby pool lifecycle
+        let p_standby = store.try_reserve_progress_standby().unwrap();
+        assert!(p_standby.starts_with("progress-pool-"));
+        assert!(store.try_reserve_progress_standby().is_none());
+        assert!(store.take_ready_progress_standby().is_none());
+        assert!(store.mark_progress_standby_ready(&p_standby));
+        assert_eq!(store.take_ready_progress_standby().as_deref(), Some(p_standby.as_str()));
+        assert!(store.take_ready_progress_standby().is_none());
+        store.set_progress_window_label("dl-1", p_standby.clone()).await;
+        assert_eq!(store.progress_window_label("dl-1").await.as_deref(), Some(p_standby.as_str()));
+        store.remove_progress_by_label(&p_standby).await;
+        assert!(store.progress_window_label("dl-1").await.is_none());
     }
 
     #[test]

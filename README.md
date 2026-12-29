@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>Hyper Download Manager (HDM) v4.3.0</strong> — A clean, instant, open-source multi-connection download manager, Pro Media Studio, and adaptive small-file transfer accelerator built with <strong>Rust</strong>, <strong>Tauri v2</strong>, and <strong>React + TypeScript</strong>.
+  <strong>Hyper Download Manager (HDM) v4.4.0</strong> — A clean, instant, open-source multi-connection download manager, Pro Media Studio, and adaptive small-file transfer accelerator built with <strong>Rust</strong>, <strong>Tauri v2</strong>, and <strong>React + TypeScript</strong>.
 </p>
 
 ---
@@ -12,10 +12,16 @@
 
 Download the pre-built Windows 64-bit installer and Chrome/Edge MV3 extension directly from **[GitHub Releases](https://github.com/bachiep/HDM/releases/latest)**:
 
-- **Desktop App (Windows 10/11 x64)**: `HDM_4.3.0_x64-setup.exe` (NSIS installer — registers Native Messaging host `com.bachiep.hdm`, `.ef2` download list association, and Windows Explorer TurboCopy menu automatically).
-- **Browser Extension (Edge / Chrome MV3)**: `HDM-Extension-v4.3.0.zip` (unzip and load via **Load unpacked** — zero-config automatic pairing).
+- **Desktop App (Windows 10/11 x64)**: `HDM_4.4.0_x64-setup.exe` (NSIS installer — registers Native Messaging host `com.bachiep.hdm`, `.ef2` download list association, and Windows Explorer TurboCopy menu automatically).
+- **Browser Extension (Edge / Chrome MV3)**: `HDM-Extension-v4.4.0.zip` (unzip and load via **Load unpacked** — zero-config automatic pairing).
 
 ---
+
+## Highlights (v4.4.0)
+
+- **Pure-Rust YouTube Innertube Fast Resolver & 8-Conn Direct Adaptive Download (`ytdlp.rs`, `engine.rs`)**: Probes YouTube videos (144p–4K 2160p, audio, captions, exact byte sizes) in **~170 ms** instead of ~7.2 s (`yt-dlp` cold unpack + EJS), caches direct Range-capable streams, downloads via HDM's 8-connection engine with zero-reencode M4A `-c:a copy` muxing, and falls back seamlessly to `yt-dlp` on login/age-gated/special jobs.
+- **Pre-Warmed Progress Window Pool & Instant Start Download (`prompts.rs`, `lib.rs`, `StandaloneProgressWindow.tsx`, `StandaloneConfirmWindow.tsx`)**: Pre-warms a standby `progress-pool` WebView2 window alongside `confirm-pool` and moves `state.json` writes off the click critical path so clicking **Start Download** transitions in `< 30 ms`.
+- **IDM-Grade Browser Link & Media Capture (`extension/manifest.json`, `extension/background.js`, `extension/content.js`)**: Enables `all_frames: true` for embedded `<iframe>` players, adds MV3 `"extraHeaders"` for full `Cookie`/`Referer`/`Content-Disposition` capture, parses `Content-Range` for HTTP `206 Partial Content` videos, blocks `.ts`/`.m4s` segment noise from displacing master `.m3u8`/`.mpd` playlists, protects header/metadata caches from static image/CSS/JS eviction, pushes live `tab_media_updated` events to auto-reveal the video download button, and expands file interception to cover Office documents, unknown-size downloads, and small generic binaries.
 
 ## Highlights (v4.3.0)
 
@@ -143,7 +149,7 @@ Download the pre-built Windows 64-bit installer and Chrome/Edge MV3 extension di
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────┐
-│                    HDM Desktop App v4.3.0 (Tauri v2)                    │
+│                    HDM Desktop App v4.4.0 (Tauri v2)                    │
 ├───────────────────────────────────┬─────────────────────────────────────┤
 │   Frontend (React + TypeScript)   │      Backend (Rust + Tokio)         │
 │  • Classic IDM Clean UI & 5-Tab   │  • engine.rs: HTTP/2 Range/Retry/EF2│
@@ -157,12 +163,12 @@ Download the pre-built Windows 64-bit installer and Chrome/Edge MV3 extension di
 │  • 8-Language i18n + Auto-Updater │  • clipboard.rs & shell_ext.rs (CLI)│
 │                                   │  • hasher.rs & turbocopy.rs         │
 │           Tauri v2 IPC            │  • storage.rs: Atomic JSON state    │
-│    (67 commands + 8 events) ◄────►│  • ws_bridge.rs: 127.0.0.1 WS       │
+│    (68 commands + 8 events) ◄────►│  • ws_bridge.rs: 127.0.0.1 WS       │
 └───────────────────────────────────┴──────────────────▲──────────────────┘
                                                        │ ws://127.0.0.1:45890
                                                        │ Origin Check + 64-hex Auth
                                     ┌──────────────────┴──────────────────┐
-                                    │ Chrome / Edge MV3 Extension v4.3.0  │
+                                    │ Chrome / Edge MV3 Extension v4.4.0  │
                                     │ • 0ms Takeover + defexclist + Ping│
                                     │ • Selected/All Links + Multi-Stream│
                                     │ • Signed-CDN / R2 / S3 + 302 Match│
@@ -227,7 +233,7 @@ npm run tauri build
 
 Artifacts produced:
 - Standalone executable: `src-tauri/target/release/hdm.exe`
-- Windows NSIS installer: `src-tauri/target/release/bundle/nsis/HDM_4.3.0_x64-setup.exe`
+- Windows NSIS installer: `src-tauri/target/release/bundle/nsis/HDM_4.4.0_x64-setup.exe`
 
 ### 5. Reclaim Build Cache Space (Optional)
 
@@ -241,10 +247,10 @@ cargo clean --manifest-path src-tauri/Cargo.toml
 
 ## Chrome / Edge Browser Extension Setup (0-Click Auto-Pairing)
 
-1. Install **HDM** using `HDM_4.3.0_x64-setup.exe` (the app registers the `com.bachiep.hdm` Native Messaging Host automatically on first launch).
+1. Install **HDM** using `HDM_4.4.0_x64-setup.exe` (the app registers the `com.bachiep.hdm` Native Messaging Host automatically on first launch).
 2. Open Chrome (`chrome://extensions`) or Microsoft Edge (`edge://extensions`).
 3. Enable **Developer mode** (top-right toggle).
-4. Click **Load unpacked** and select either the `extension/` folder in this repository or the extracted `HDM-Extension-v4.3.0.zip` folder.
+4. Click **Load unpacked** and select either the `extension/` folder in this repository or the extracted `HDM-Extension-v4.4.0.zip` folder.
 5. **No manual token copy-paste is required**: the extension automatically pairs with HDM over Native Messaging (`com.bachiep.hdm`), stays silent with zero console errors when HDM is closed (**Ready (Standby)**), and cold-wakes HDM in `< 500 ms` on any download capture:
    - Matching browser downloads are intercepted at `0 ms` (suppressing the browser downloads popup) and open HDM's pre-warmed **Download File Info** dialog.
    - Hold **`Alt`** while clicking any link to bypass HDM for 3 seconds.

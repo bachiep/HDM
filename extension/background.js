@@ -3,11 +3,14 @@
 const LEGACY_DEFAULT_EXTENSIONS =
   ".zip,.rar,.7z,.tar,.gz,.exe,.msi,.dmg,.iso,.img,.mp4,.mkv,.webm,.avi,.mov,.mp3,.flac,.wav,.pdf,.docx,.xlsx,.pptx,.apk";
 
-const DEFAULT_EXTENSIONS =
+const LEGACY_DEFAULT_EXTENSIONS_V2 =
   ".zip,.rar,.7z,.tar,.gz,.bz2,.xz,.zst,.cab,.exe,.msi,.msix,.appx,.dmg,.pkg,.deb,.rpm,.iso,.img,.vhd,.vhdx,.ova,.bin,.torrent,.mp4,.mkv,.webm,.avi,.mov,.ts,.mp3,.m4a,.flac,.wav,.opus,.ogg,.pdf,.epub,.docx,.xlsx,.pptx,.apk";
 
+const DEFAULT_EXTENSIONS =
+  ".zip,.rar,.7z,.tar,.gz,.tgz,.bz2,.tbz2,.xz,.txz,.zst,.cab,.001,.r01,.exe,.msi,.msix,.appx,.dmg,.pkg,.deb,.rpm,.appimage,.iso,.img,.vhd,.vhdx,.ova,.bin,.hex,.rom,.torrent,.mp4,.m4v,.mkv,.webm,.avi,.mov,.flv,.wmv,.3gp,.mp3,.m4a,.m4b,.aac,.flac,.wav,.opus,.ogg,.wma,.aiff,.pdf,.epub,.mobi,.azw3,.djvu,.chm,.cbr,.cbz,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.csv,.rtf,.odt,.ods,.odp,.apk,.xapk,.apks,.obb,.ipa,.jar,.war,.whl,.nupkg,.vsix,.crx,.xpi,.psd,.ai,.dwg,.blend,.ttf,.otf";
+
 const DEFAULT_CONFIG = {
-  configSchemaVersion: 2,
+  configSchemaVersion: 3,
   wsPort: 45890,
   wsToken: "",
   autoIntercept: true,
@@ -31,8 +34,10 @@ const MEDIA_CONTENT_TYPES = [
   "audio/",
 ];
 
-const MEDIA_URL_REGEX = /\.(m3u8|mpd|mp4|webm|mkv|ts|m4s|mp3|m4a|aac|ogg|opus)(\?|#|$)/i;
-const STREAM_MANIFEST_REGEX = /\.(m3u8|mpd)(\?|#|$)/i;
+const MEDIA_URL_REGEX = /\.(m3u8|mpd|mp4|m4v|webm|mkv|flv|mov|mp3|m4a|aac|ogg|opus|flac|wav)(\?|#|$)/i;
+const STREAM_MANIFEST_REGEX = /(\.(m3u8|mpd)(\?|#|$)|\/manifest\([^)]*format=(m3u8|mpd)|\/(master|playlist|index|chunklist)[^/?#]*\.m3u8)/i;
+const MEDIA_SEGMENT_REGEX =
+  /(\.(ts|m4s|cmfv|cmfa)(\?|#|$)|\/(seg|segment|chunk|frag|part)[-_]?\d+|[?&](sq|seg|segment|chunk)=\d+)/i;
 
 let config = { ...DEFAULT_CONFIG };
 let ws = null;
@@ -53,16 +58,16 @@ const tabMediaMap = new Map();
 
 // Recent request headers cache for forwarding Referer / User-Agent / Cookie: Map<url, { headers, ts }>
 const recentRequestHeaders = new Map();
-const MAX_HEADER_CACHE = 150;
+const MAX_HEADER_CACHE = 500;
 const HEADER_TTL_MS = 5 * 60 * 1000;
 
 // Bounded LRU cache for onHeadersReceived metadata: Map<url, { contentLength, contentType, filename, isAttachment, statusCode, ts }>
 const responseMetadataCache = new Map();
-const MAX_METADATA_CACHE = 200;
+const MAX_METADATA_CACHE = 600;
 
 // Bounded map for 302/303 redirect chains: Map<redirectUrl, originalUrl>
 const redirectOriginMap = new Map();
-const MAX_REDIRECT_MAP = 200;
+const MAX_REDIRECT_MAP = 300;
 
 // Pre-existing download ID filtering (cold-wake race-safe)
 const swInitTimeMs = Date.now();
@@ -731,7 +736,7 @@ function getCachedHeadersForUrl(url, fallbackReferrer) {
   return out;
 }
 
-async function buildHeadersWithCookies(
+function buildHeadersWithCookies(
   url,
   fallbackReferrer,
   extraHeaders = null,
@@ -745,35 +750,48 @@ async function buildHeadersWithCookies(
       }
     }
   }
-  if (chrome.cookies && typeof chrome.cookies.getAll === "function") {
-    const getCookiesFor = (target) =>
-      new Promise((resolve) => {
-        try {
-          chrome.cookies.getAll({ url: target }, (list) => {
-            if (chrome.runtime?.lastError || !Array.isArray(list)) {
-              resolve([]);
-            } else {
-              resolve(list);
-            }
-          });
-        } catch {
-          resolve([]);
-        }
-      });
+  if (!chrome.cookies || typeof chrome.cookies.getAll !== "function") {
+    return Promise.resolve(headers);
+  }
+  const getCookiesFor = (target) =>
+    new Promise((resolve) => {
+      let settled = false;
+      const done = (list) => {
+        if (settled) return;
+        settled = true;
+        resolve(Array.isArray(list) ? list : []);
+      };
+      const timer = setTimeout(() => done([]), 150);
+      try {
+        chrome.cookies.getAll({ url: target }, (list) => {
+          clearTimeout(timer);
+          if (chrome.runtime?.lastError) {
+            done([]);
+          } else {
+            done(list);
+          }
+        });
+      } catch {
+        clearTimeout(timer);
+        done([]);
+      }
+    });
 
-    try {
-      const primary = await getCookiesFor(url);
+  const needOriginCookies = Boolean(
+    originalUrl &&
+      originalUrl !== url &&
+      isValidHttpUrl(originalUrl) &&
+      sharesSameRootDomain(url, originalUrl)
+  );
+
+  return Promise.all([
+    getCookiesFor(url),
+    needOriginCookies ? getCookiesFor(originalUrl) : Promise.resolve([]),
+  ])
+    .then(([primary, originCookies]) => {
       const merged = new Map();
-      if (
-        originalUrl &&
-        originalUrl !== url &&
-        isValidHttpUrl(originalUrl) &&
-        sharesSameRootDomain(url, originalUrl)
-      ) {
-        const originCookies = await getCookiesFor(originalUrl);
-        for (const c of originCookies) {
-          if (c && c.name) merged.set(c.name, c.value ?? "");
-        }
+      for (const c of originCookies) {
+        if (c && c.name) merged.set(c.name, c.value ?? "");
       }
       for (const c of primary) {
         if (c && c.name) merged.set(c.name, c.value ?? "");
@@ -786,11 +804,9 @@ async function buildHeadersWithCookies(
           headers["Cookie"] = cookieStr;
         }
       }
-    } catch {
-      // ignore cookie read failure
-    }
-  }
-  return headers;
+      return headers;
+    })
+    .catch(() => headers);
 }
 
 let nativePort = null;
@@ -852,7 +868,12 @@ function sendViaNativeHost(payload, { reconnectWs = true, timeoutMs = 8000 } = {
   const handleSuccess = (resp) => {
     if (reconnectWs && payload?.action !== "ping") {
       reconnectAttempts = 0;
-      setTimeout(() => connectWebSocket(), 650);
+      // App is guaranteed awake now -> connect persistent WS quickly so next actions are <2ms
+      setTimeout(() => {
+        if (connectionState !== "connected") {
+          connectWebSocket({ skipPing: true });
+        }
+      }, 150);
     }
     return { ok: true, via: "native", ...resp };
   };
@@ -1161,16 +1182,18 @@ async function loadConfig() {
     "configSchemaVersion",
   ]);
   const rawExts =
-    !stored.interceptExtensions || stored.interceptExtensions === LEGACY_DEFAULT_EXTENSIONS
+    !stored.interceptExtensions ||
+    stored.interceptExtensions === LEGACY_DEFAULT_EXTENSIONS ||
+    stored.interceptExtensions === LEGACY_DEFAULT_EXTENSIONS_V2
       ? DEFAULT_EXTENSIONS
       : stored.interceptExtensions;
-  const needsMigration =
-    !stored.configSchemaVersion || Number(stored.configSchemaVersion) < 2;
-  const autoIntercept = needsMigration ? true : stored.autoIntercept !== false;
+  const schemaVer = Number(stored.configSchemaVersion) || 0;
+  const needsMigration = schemaVer < 3;
+  const autoIntercept = schemaVer < 2 ? true : stored.autoIntercept !== false;
   config = {
     ...DEFAULT_CONFIG,
     ...stored,
-    configSchemaVersion: 2,
+    configSchemaVersion: 3,
     interceptExtensions: rawExts,
     autoIntercept,
     showVideoButton: stored.showVideoButton !== false,
@@ -1179,7 +1202,7 @@ async function loadConfig() {
   if (needsMigration && typeof chrome !== "undefined" && chrome.storage?.local?.set) {
     try {
       await chrome.storage.local.set({
-        configSchemaVersion: 2,
+        configSchemaVersion: 3,
         autoIntercept: config.autoIntercept,
         interceptExtensions: config.interceptExtensions,
       });
@@ -1256,6 +1279,77 @@ function updateTabBadge(tabId) {
   }
 }
 
+const tabPushTimers = new Map();
+
+function buildFormattedTabStreams(tabId) {
+  const rawItems =
+    typeof tabId === "number" && tabMediaMap.has(tabId)
+      ? Array.from(tabMediaMap.get(tabId).values())
+          .sort((a, b) => {
+            const rankA = a.type === "HLS" || a.type === "DASH" ? 2 : a.type === "VIDEO" ? 1 : 0;
+            const rankB = b.type === "HLS" || b.type === "DASH" ? 2 : b.type === "VIDEO" ? 1 : 0;
+            if (rankB !== rankA) return rankB - rankA;
+            if ((b.size || 0) !== (a.size || 0)) return (b.size || 0) - (a.size || 0);
+            return (b.detectedAt || 0) - (a.detectedAt || 0);
+          })
+          .slice(0, 12)
+      : [];
+  return rawItems.map((m) => {
+    const isManifest = m.type === "HLS" || m.type === "DASH" || STREAM_MANIFEST_REGEX.test(m.url);
+    const resMatch = m.url.match(/(?:^|[^0-9])(2160p|1440p|1080p|720p|480p|360p)(?:[^0-9a-z]|$)/i);
+    const resSuffix = resMatch ? ` ${resMatch[1].toLowerCase()}` : "";
+    let label = m.type || "MEDIA";
+    if (m.type === "HLS") label = `HLS Stream${resSuffix} (M3U8)`;
+    else if (m.type === "DASH") label = `DASH Stream${resSuffix} (MPD)`;
+    else if (m.mimeType && m.mimeType.startsWith("video/")) {
+      label = `${m.mimeType.slice(6).toUpperCase()} Video${resSuffix}`;
+    } else if (m.mimeType && m.mimeType.startsWith("audio/")) {
+      label = `${m.mimeType.slice(6).toUpperCase()} Audio`;
+    }
+    return {
+      url: m.url,
+      contentType: m.mimeType || "",
+      size: typeof m.size === "number" && m.size > 0 ? m.size : 0,
+      isManifest,
+      label,
+    };
+  });
+}
+
+function schedulePushTabMedia(tabId) {
+  if (typeof tabId !== "number" || tabId < 0) return;
+  if (!chrome.tabs || typeof chrome.tabs.sendMessage !== "function") return;
+  if (tabPushTimers.has(tabId)) return;
+  const timer = setTimeout(() => {
+    tabPushTimers.delete(tabId);
+    const streams = buildFormattedTabStreams(tabId);
+    try {
+      const p = chrome.tabs.sendMessage(tabId, {
+        type: "tab_media_updated",
+        streams,
+        hasMedia: streams.length > 0,
+      });
+      if (p && typeof p.catch === "function") p.catch(() => {});
+    } catch {
+      // tab closed or content script not attached
+    }
+  }, 150);
+  tabPushTimers.set(tabId, timer);
+}
+
+function normalizeMediaCacheKey(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    // Deduplicate repeated HTTP Range requests for the exact same video stream
+    for (const p of ["range", "rn", "rbuf", "bytestart", "byteend"]) {
+      u.searchParams.delete(p);
+    }
+    return u.toString();
+  } catch {
+    return rawUrl;
+  }
+}
+
 function recordTabMedia(tabId, item) {
   if (typeof tabId !== "number" || tabId < 0) return;
   if (!isValidHttpUrl(item.url)) return;
@@ -1266,29 +1360,94 @@ function recordTabMedia(tabId, item) {
     tabMediaMap.set(tabId, mediaMap);
   }
 
-  if (mediaMap.size >= 40 && !mediaMap.has(item.url)) {
-    const oldestKey = mediaMap.keys().next().value;
-    if (oldestKey) mediaMap.delete(oldestKey);
+  const key = normalizeMediaCacheKey(item.url);
+
+  if (mediaMap.size >= 40 && !mediaMap.has(key)) {
+    // Evict oldest non-manifest item first so HLS/DASH master playlists are never displaced
+    let evictKey = null;
+    for (const [k, v] of mediaMap.entries()) {
+      if (v.type !== "HLS" && v.type !== "DASH") {
+        evictKey = k;
+        break;
+      }
+    }
+    if (!evictKey) {
+      evictKey = mediaMap.keys().next().value;
+    }
+    if (evictKey) mediaMap.delete(evictKey);
   }
 
-  const existing = mediaMap.get(item.url);
-  mediaMap.set(item.url, {
+  const existing = mediaMap.get(key);
+  const nextSize = Math.max(Number(item.size) || 0, Number(existing?.size) || 0);
+  mediaMap.set(key, {
     url: item.url,
     type: item.type || existing?.type || "media",
     mimeType: item.mimeType || existing?.mimeType || "",
-    size: item.size || existing?.size || 0,
+    size: nextSize,
     filename: item.filename || existing?.filename || extractFilenameFromUrl(item.url),
     source: item.source || existing?.source || "network",
     detectedAt: existing?.detectedAt || Date.now(),
   });
 
   updateTabBadge(tabId);
+  schedulePushTabMedia(tabId);
 }
 
-// Cache selected request headers so intercepted downloads can forward Referer / Cookie / UA
-chrome.webRequest.onBeforeSendHeaders.addListener(
+function parseContentRangeTotal(headerValue) {
+  if (!headerValue || typeof headerValue !== "string") return 0;
+  // e.g. "bytes 0-65535/125829120" -> 125829120
+  const m = headerValue.match(/bytes\s+\d+-\d+\/(\d+)/i);
+  if (!m || !m[1]) return 0;
+  const total = parseInt(m[1], 10);
+  return Number.isFinite(total) && total > 0 ? total : 0;
+}
+
+function isMediaSegmentNoise(rawUrl, contentType) {
+  const lower = String(rawUrl || "").toLowerCase();
+  const ct = String(contentType || "").toLowerCase();
+  if (STREAM_MANIFEST_REGEX.test(lower) || ct.includes("mpegurl") || ct.includes("dash+xml")) {
+    return false;
+  }
+  // Ignore YouTube/Googlevideo adaptive DASH range fragments in tab sniffer
+  // (YouTube videos are resolved cleanly via Innertube 1080p/4K with full audio+video mux)
+  if (lower.includes("googlevideo.com/videoplayback")) {
+    return true;
+  }
+  if (ct === "video/mp2t" || ct === "application/mp2t") {
+    return true;
+  }
+  return MEDIA_SEGMENT_REGEX.test(lower);
+}
+
+function registerWebRequestListener(eventObj, fn, filter, extraInfoSpec) {
+  if (!eventObj || typeof eventObj.addListener !== "function") return;
+  try {
+    eventObj.addListener(fn, filter, extraInfoSpec);
+  } catch {
+    // Fallback for browsers that reject "extraHeaders"
+    const fallback = extraInfoSpec.filter((s) => s !== "extraHeaders");
+    eventObj.addListener(fn, filter, fallback);
+  }
+}
+
+// Cache selected request headers so intercepted downloads & streams can forward Referer / Cookie / UA / Origin
+registerWebRequestListener(
+  chrome.webRequest?.onBeforeSendHeaders,
   (details) => {
     if (!isValidHttpUrl(details.url) || !Array.isArray(details.requestHeaders)) {
+      return;
+    }
+    // Skip noisy static page assets so download & media headers never get evicted
+    const reqType = String(details.type || "").toLowerCase();
+    if (
+      (reqType === "image" ||
+        reqType === "stylesheet" ||
+        reqType === "font" ||
+        reqType === "ping" ||
+        reqType === "csp_report") &&
+      !MEDIA_URL_REGEX.test(details.url) &&
+      !STREAM_MANIFEST_REGEX.test(details.url)
+    ) {
       return;
     }
     const captured = {};
@@ -1300,12 +1459,18 @@ chrome.webRequest.onBeforeSendHeaders.addListener(
         captured["User-Agent"] = h.value;
       } else if (lower === "cookie" && h.value) {
         captured["Cookie"] = h.value;
+      } else if (lower === "origin" && h.value) {
+        captured["Origin"] = h.value;
       }
     }
     if (Object.keys(captured).length > 0) {
-      if (recentRequestHeaders.size >= MAX_HEADER_CACHE) {
+      if (recentRequestHeaders.has(details.url)) {
+        recentRequestHeaders.delete(details.url);
+      }
+      while (recentRequestHeaders.size >= MAX_HEADER_CACHE) {
         const firstKey = recentRequestHeaders.keys().next().value;
-        if (firstKey) recentRequestHeaders.delete(firstKey);
+        if (!firstKey) break;
+        recentRequestHeaders.delete(firstKey);
       }
       recentRequestHeaders.set(details.url, {
         headers: captured,
@@ -1314,7 +1479,7 @@ chrome.webRequest.onBeforeSendHeaders.addListener(
     }
   },
   { urls: ["<all_urls>"] },
-  ["requestHeaders"]
+  ["requestHeaders", "extraHeaders"]
 );
 
 function handleHeadersReceivedDetails(details) {
@@ -1323,6 +1488,7 @@ function handleHeadersReceivedDetails(details) {
 
   let contentType = "";
   let contentLength = 0;
+  let contentRangeTotal = 0;
   let contentDispositionRaw = "";
 
   if (Array.isArray(details.responseHeaders)) {
@@ -1332,24 +1498,16 @@ function handleHeadersReceivedDetails(details) {
         contentType = h.value.split(";")[0].trim().toLowerCase();
       } else if (name === "content-length" && h.value) {
         contentLength = parseInt(h.value, 10) || 0;
+      } else if (name === "content-range" && h.value) {
+        contentRangeTotal = parseContentRangeTotal(h.value);
       } else if (name === "content-disposition" && h.value) {
         contentDispositionRaw = h.value;
       }
     }
   }
 
+  const effectiveLength = contentRangeTotal > 0 ? contentRangeTotal : contentLength;
   const disp = parseContentDisposition(contentDispositionRaw);
-  setCachedResponseMetadata(details.url, {
-    contentLength,
-    contentType,
-    filename: disp.filename,
-    isAttachment: disp.isAttachment,
-    statusCode: details.statusCode || 200,
-  });
-
-  if (details.tabId < 0) return;
-  if (isBuiltInExcludedUrl(details.url)) return;
-
   const isStreamManifest = STREAM_MANIFEST_REGEX.test(details.url);
   const isHlsOrDashMime =
     contentType.includes("mpegurl") || contentType.includes("dash+xml");
@@ -1357,18 +1515,73 @@ function handleHeadersReceivedDetails(details) {
     contentType.startsWith(prefix)
   );
   const isMediaUrl = MEDIA_URL_REGEX.test(details.url);
+  const isDownloadableMime =
+    isBinaryArchiveOrMediaMime(contentType) || isOfficeOrDocMime(contentType);
 
-  if (!isStreamManifest && !isMediaMime && !isMediaUrl) return;
+  // Only cache metadata for download/media/document-transition responses — never let
+  // 200+ static PNG/CSS/JS/font page subresources evict real download headers!
+  const reqType = String(details.type || "").toLowerCase();
+  const isStaticNoiseAsset =
+    (reqType === "image" ||
+      reqType === "stylesheet" ||
+      reqType === "font" ||
+      reqType === "script" ||
+      reqType === "ping" ||
+      contentType.startsWith("image/") ||
+      contentType.startsWith("font/") ||
+      contentType === "text/css" ||
+      contentType === "text/javascript" ||
+      contentType === "application/javascript") &&
+    !disp.isAttachment;
 
-  // Ignore tiny non-manifest media snippets (< 100 KB) such as UI sound effects
-  if (!isStreamManifest && !isHlsOrDashMime && contentLength > 0 && contentLength < 102400) {
+  if (
+    !isStaticNoiseAsset &&
+    (disp.isAttachment ||
+      Boolean(disp.filename) ||
+      isDownloadableMime ||
+      isMediaMime ||
+      isStreamManifest ||
+      effectiveLength >= 100 * 1024 ||
+      reqType === "main_frame" ||
+      reqType === "sub_frame")
+  ) {
+    setCachedResponseMetadata(details.url, {
+      contentLength: effectiveLength,
+      contentType,
+      filename: disp.filename,
+      isAttachment: disp.isAttachment,
+      statusCode: details.statusCode || 200,
+    });
+  }
+
+  if (details.tabId < 0) return;
+  if (isBuiltInExcludedUrl(details.url)) return;
+
+  if (!isStreamManifest && !isHlsOrDashMime && !isMediaMime && !isMediaUrl) return;
+
+  // Never pollute the tab's media list with individual .ts / .m4s / videoplayback chunks
+  if (isMediaSegmentNoise(details.url, contentType)) {
+    return;
+  }
+
+  // Ignore tiny non-manifest media snippets (< 100 KB) such as UI sound effects,
+  // using Content-Range total size so 206 Partial Content 64KB probes of 120MB videos pass!
+  if (!isStreamManifest && !isHlsOrDashMime && effectiveLength > 0 && effectiveLength < 102400) {
     return;
   }
 
   let kind = "media";
-  if (details.url.toLowerCase().includes(".m3u8") || contentType.includes("mpegurl")) {
+  if (
+    details.url.toLowerCase().includes(".m3u8") ||
+    details.url.toLowerCase().includes("format=m3u8") ||
+    contentType.includes("mpegurl")
+  ) {
     kind = "HLS";
-  } else if (details.url.toLowerCase().includes(".mpd") || contentType.includes("dash+xml")) {
+  } else if (
+    details.url.toLowerCase().includes(".mpd") ||
+    details.url.toLowerCase().includes("format=mpd") ||
+    contentType.includes("dash+xml")
+  ) {
     kind = "DASH";
   } else if (contentType.startsWith("video/")) {
     kind = "VIDEO";
@@ -1380,17 +1593,18 @@ function handleHeadersReceivedDetails(details) {
     url: details.url,
     type: kind,
     mimeType: contentType,
-    size: contentLength,
+    size: effectiveLength,
     filename: disp.filename || extractFilenameFromUrl(details.url),
     source: "network",
   });
 }
 
 // Metadata cache + Media sniffer via webRequest.onHeadersReceived
-chrome.webRequest.onHeadersReceived.addListener(
+registerWebRequestListener(
+  chrome.webRequest?.onHeadersReceived,
   handleHeadersReceivedDetails,
   { urls: ["<all_urls>"] },
-  ["responseHeaders"]
+  ["responseHeaders", "extraHeaders"]
 );
 
 // Track 302/303 redirect chains so metadata & same-site cookies survive redirects
@@ -1580,13 +1794,29 @@ function isBinaryArchiveOrMediaMime(mime) {
   );
 }
 
+function isOfficeOrDocMime(mime) {
+  const m = String(mime || "").toLowerCase();
+  if (!m) return false;
+  return (
+    m === "application/msword" ||
+    m === "application/rtf" ||
+    m === "text/csv" ||
+    m.startsWith("application/vnd.ms-") ||
+    m.startsWith("application/vnd.openxmlformats-") ||
+    m.startsWith("application/vnd.oasis.opendocument.") ||
+    m.startsWith("application/x-mobipocket") ||
+    m.startsWith("image/vnd.djvu") ||
+    m.startsWith("font/")
+  );
+}
+
 function matchesCachedMetadata(meta) {
   if (!meta || typeof meta !== "object") return false;
   if (meta.isAttachment) return true;
   const mime = String(meta.contentType || "").toLowerCase();
   if (isWebDocumentMime(mime)) return false;
-  if (isBinaryArchiveOrMediaMime(mime)) return true;
-  if (typeof meta.contentLength === "number" && meta.contentLength >= 256 * 1024) {
+  if (isBinaryArchiveOrMediaMime(mime) || isOfficeOrDocMime(mime)) return true;
+  if (typeof meta.contentLength === "number" && meta.contentLength >= 100 * 1024) {
     return true;
   }
   return false;
@@ -1732,12 +1962,12 @@ function tryInterceptBrowserDownload(downloadItem, resolvedFilename, options = {
     effectiveMime.startsWith("application/download");
 
   const isSpecificArchiveOrAppMime =
-    isBinaryArchiveOrMediaMime(effectiveMime) &&
+    (isBinaryArchiveOrMediaMime(effectiveMime) || isOfficeOrDocMime(effectiveMime)) &&
     !isGenericOctetOrForceMime &&
     !effectiveMime.startsWith("application/pdf");
 
   if (phase === "created") {
-    const hasUrlPathExt = matchesInterceptExtension(targetUrl, "", downloadItem.url);
+    const hasUrlPathExt = matchesInterceptExtension(targetUrl, filename, downloadItem.url);
     const isDirectGDrive =
       isDirectGDriveDownloadUrl(targetUrl) ||
       isDirectGDriveDownloadUrl(downloadItem.url);
@@ -1749,11 +1979,13 @@ function tryInterceptBrowserDownload(downloadItem, resolvedFilename, options = {
       );
     const isImmediateOctetBinary =
       isGenericOctetOrForceMime &&
-      (effectiveSize >= 256 * 1024 || Boolean(meta?.isAttachment));
+      (effectiveSize >= 64 * 1024 ||
+        Boolean(meta?.isAttachment) ||
+        Boolean(filename && /\.[a-z0-9]{1,8}$/i.test(filename)));
     const isImmediateLargeBinary =
       !isWebDocumentMime(effectiveMime) &&
-      ((effectiveMime !== "" && effectiveSize >= 1024 * 1024) ||
-        effectiveSize >= 5 * 1024 * 1024);
+      ((effectiveMime !== "" && effectiveSize >= 512 * 1024) ||
+        effectiveSize >= 2 * 1024 * 1024);
 
     if (
       !hasUrlPathExt &&
@@ -1766,21 +1998,37 @@ function tryInterceptBrowserDownload(downloadItem, resolvedFilename, options = {
       return false;
     }
   } else {
+    // onDeterminingFilename: Chrome/Edge has already decided this response is a file download.
+    // Match IDM behavior: capture all genuine downloads (even unknown size -1 or small binaries/docs),
+    // while strictly skipping web pages (text/html, JS, CSS, JSON) and small inline web images.
+    if (isWebDocumentMime(effectiveMime) && !meta?.isAttachment) {
+      return false;
+    }
+    const isSmallNonAttachmentImage =
+      effectiveMime.startsWith("image/") &&
+      !meta?.isAttachment &&
+      effectiveSize > 0 &&
+      effectiveSize < 256 * 1024;
+    if (isSmallNonAttachmentImage) {
+      return false;
+    }
+
     const hasKnownExt = matchesInterceptExtension(targetUrl, filename, downloadItem.url);
-    const isGenericBinaryLarge =
-      (isGenericOctetOrForceMime || effectiveMime.startsWith("application/pdf")) &&
-      (effectiveSize >= 256 * 1024 || Boolean(meta?.isAttachment));
-    const isLargeFile =
-      !isWebDocumentMime(effectiveMime) && effectiveSize >= 1024 * 1024;
+    const isBinaryOrDoc =
+      isGenericOctetOrForceMime ||
+      isSpecificArchiveOrAppMime ||
+      effectiveMime.startsWith("application/pdf");
+    const isNonEmptyDownload =
+      !isWebDocumentMime(effectiveMime) &&
+      (effectiveSize >= 100 * 1024 || effectiveSize === -1);
     const isGDrive =
       isGoogleDriveUrl(targetUrl) || isGoogleDriveUrl(downloadItem.url);
     const hasMetaMatch = matchesCachedMetadata(meta);
 
     if (
       !hasKnownExt &&
-      !isSpecificArchiveOrAppMime &&
-      !isGenericBinaryLarge &&
-      !isLargeFile &&
+      !isBinaryOrDoc &&
+      !isNonEmptyDownload &&
       !isGDrive &&
       !hasMetaMatch
     ) {
@@ -2072,7 +2320,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const patch = msg.config && typeof msg.config === "object" ? msg.config : {};
     const nextConfig = {
       ...config,
-      configSchemaVersion: 2,
+      configSchemaVersion: 3,
       wsPort: sanitizePort(patch.wsPort ?? config.wsPort),
       wsToken: String(patch.wsToken ?? config.wsToken).trim(),
       autoIntercept:
@@ -2164,30 +2412,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse({ ok: false, streams: [] });
       return false;
     }
-    const rawItems = tabMediaMap.has(tabId)
-      ? Array.from(tabMediaMap.get(tabId).values())
-          .sort((a, b) => (b.detectedAt || 0) - (a.detectedAt || 0))
-          .slice(0, 12)
-      : [];
-    const streams = rawItems.map((m) => {
-      const isManifest = m.type === "HLS" || m.type === "DASH" || STREAM_MANIFEST_REGEX.test(m.url);
-      let label = m.type || "MEDIA";
-      if (m.type === "HLS") label = "HLS Stream (M3U8)";
-      else if (m.type === "DASH") label = "DASH Stream (MPD)";
-      else if (m.mimeType && m.mimeType.startsWith("video/")) {
-        label = `${m.mimeType.slice(6).toUpperCase()} Video`;
-      } else if (m.mimeType && m.mimeType.startsWith("audio/")) {
-        label = `${m.mimeType.slice(6).toUpperCase()} Audio`;
-      }
-      return {
-        url: m.url,
-        contentType: m.mimeType || "",
-        size: typeof m.size === "number" && m.size > 0 ? m.size : 0,
-        isManifest,
-        label,
-      };
-    });
-    sendResponse({ ok: true, streams });
+    sendResponse({ ok: true, streams: buildFormattedTabStreams(tabId) });
     return false;
   }
 
@@ -2315,7 +2540,7 @@ async function reinjectContentScriptIntoOpenTabs() {
     for (const tab of tabs) {
       if (typeof tab.id === "number") {
         chrome.scripting
-          .executeScript({ target: { tabId: tab.id }, files: ["content.js"] })
+          .executeScript({ target: { tabId: tab.id, allFrames: true }, files: ["content.js"] })
           .catch(() => {});
       }
     }
